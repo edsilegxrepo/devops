@@ -66,12 +66,17 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   This path can be customized by setting the `RUST_PERSISTENT_TOOLS_DIR` environment variable.
 5.  **Process-Optimized Detection Engine:**
     *   Process spawning (forking) is extremely slow in Windows shell emulation environments.
-    *   During `--detect`, linter version queries are run in parallel background subshells.
-    *   Instead of calling heavy POSIX external commands like `head`, `tr`, and `sed` to slice strings, the script parses version outputs using 100% native Bash builtins (such as `read -r` and regex pattern matching `BASH_REMATCH`), reducing process spawns by over 80%.
+    *   During `--detect`, core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, C compiler resolution/version) and all linter version queries run concurrently in parallel background subshells.
+    *   Instead of calling heavy POSIX external commands like `head`, `tr`, `grep`, `cut`, `cat`, and `sed`, the script parses version outputs, component manifests, and JSON escapes using 100% native Bash builtins (`read -r`, parameter expansion, and `BASH_REMATCH`), significantly reducing process spawns.
 6.  **LTO and Parallel Codegen Acceleration (`--no-lto`):**
     *   Compiling large Rust tools in release mode defaults to single-threaded code generation and expensive Link-Time Optimization (LTO) to produce highly optimized binaries.
     *   Passing the `--no-lto` flag overrides these defaults by exporting `CARGO_PROFILE_RELEASE_LTO="false"` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` in the environment.
     *   This forces the compiler to parallelize code generation across all CPU cores and skip the slow LTO phase, reducing `rustc` compilation times by up to 50% with minimal runtime speed impact.
+7.  **Parallel Linter Workpool (`--jobs` / `-j`) & Parallel Staging:**
+    *   Instead of running `cargo install` sequentially across all 9 third-party tools, uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
+    *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker so concurrent builds do not oversubscribe CPU or memory.
+    *   During `--build`, package extraction, `citools` archive creation, and disjoint staging directory copies (`bin`, `lib`, `share`, `etc`, `libexec`) execute in parallel.
+    *   During `--deploy`, the archive is staged on the same filesystem as `--target-dir` when possible so directory swaps are O(1) NTFS renames executed in parallel rather than cross-drive copies.
 
 ### 2.2. Architectural Assumptions
 *   **MinGW-w64 GCC Runtime:** The host compiler must target `x86_64-pc-windows-gnu` and requires a working MinGW-w64 C compiler (`gcc.exe`) to link native libraries. MSVC toolchains are not supported.
@@ -235,6 +240,7 @@ The script parsing logic processes the following CLI parameters:
 | `--force` | Flag | `false` | Forces build/deploy actions even if versions match, and forces linter recompilation from source (ignoring cached archives). |
 | `--core-components` | Flag | `false` | Limits deployment strictly to core compiler binaries and libraries (excludes docs). |
 | `--no-lto` | Flag | `false` | Disables Link-Time Optimization (LTO) and forces 256 parallel codegen units to speed up Cargo compilation times. |
+| `--jobs`, `-j` | Integer | Auto | Number of parallel linter build workers (auto-scaled from CPU cores, or set via `RUST_BUILD_JOBS`). |
 | `--log` | String | `""` | Redirects script output to the specified log file path. |
 
 ---

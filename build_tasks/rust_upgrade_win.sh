@@ -79,19 +79,23 @@ GLOBAL_EXCLUDE_COMPONENTS=(
 # Resolve system temporary directory via shared detect_temp_root
 SYS_TMP_DIR="$(detect_temp_root)"
 
+# Resolve host logical CPU count once for parallel pools and thread budgeting
+HOST_CPUS=$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")
+[[ "${HOST_CPUS}" =~ ^[0-9]+$ ]] && [ "${HOST_CPUS}" -ge 1 ] || HOST_CPUS=4
+
 # Staged variables for traps
 TEMP_WORKSPACE=""
 DETECT_TMP_DIR=""
+DEPLOY_STAGING=""
 
 # Persistent directory to cache compiled tools across runs (DRY & speed optimization)
 # Can be overridden via RUST_PERSISTENT_TOOLS_DIR environment variable
 PERSISTENT_TOOLS_DIR=$(to_unix_path "${RUST_PERSISTENT_TOOLS_DIR:-${SYS_TMP_DIR}/devops/cargo_compiled_tools}")
-mkdir -p "${PERSISTENT_TOOLS_DIR}"
 
 # Persistent isolated CARGO_HOME to cache registry indexes and crates across runs
 # Can be overridden via RUST_CARGO_CACHE_DIR environment variable
 BOOTSTRAP_CARGO_HOME=$(to_unix_path "${RUST_CARGO_CACHE_DIR:-${SYS_TMP_DIR}/devops/cargo_cache}")
-mkdir -p "${BOOTSTRAP_CARGO_HOME}"
+mkdir -p "${PERSISTENT_TOOLS_DIR}" "${BOOTSTRAP_CARGO_HOME}"
 CARGO_HOME=$(to_win_path "${BOOTSTRAP_CARGO_HOME}")
 export CARGO_HOME
 
@@ -110,7 +114,7 @@ function safe_delete() {
 
 # shellcheck disable=SC2329 # Chained onto EXIT trap
 cleanup() {
-  safe_delete "${TEMP_WORKSPACE:-}" "${DETECT_TMP_DIR:-}"
+  safe_delete "${TEMP_WORKSPACE:-}" "${DETECT_TMP_DIR:-}" "${DEPLOY_STAGING:-}"
   cleanup_workspace
 }
 trap cleanup EXIT
@@ -126,13 +130,14 @@ function configure_compiler_env() {
   local cc_path="$1"
   [ -z "${cc_path}" ] && return 0
 
-  CC=$(to_win_path "${cc_path}")
+  local cc_win
+  cc_win=$(to_win_path "${cc_path}")
+  CC="${cc_win}"
   export CC
-  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$(to_win_path "${cc_path}")
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${cc_win}"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
 
-  local cc_dir
-  cc_dir=$(dirname "${cc_path}")
+  local cc_dir="${cc_path%/*}"
   if [ -f "${cc_dir}/ld.lld.exe" ] || [ -f "${cc_dir}/lld.exe" ] || command -v lld.exe &>/dev/null; then
     if [[ -z "${RUSTFLAGS:-}" ]]; then
       export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
@@ -160,13 +165,14 @@ function register_manifest_components() {
   local manifest_file="$2"
   [ -d "${root_dir}" ] || return 0
 
+  local comp_path comp_name
   for comp_path in "${root_dir}"/*/; do
     if [ -d "${comp_path}" ]; then
-      local comp_name
-      comp_name=$(basename "${comp_path%/}")
-      echo "${comp_name}" >> "${manifest_file}"
+      comp_name="${comp_path%/}"
+      comp_name="${comp_name##*/}"
+      printf '%s\n' "${comp_name}"
     fi
-  done
+  done >> "${manifest_file}"
 }
 
 # -----------------------------------------------------------------------------
@@ -184,20 +190,25 @@ function update_windows_path() {
   
   # Normalize target path to add (use backslashes, strip trailing slashes)
   local norm_add
-  # shellcheck disable=SC2001
-  norm_add=$(to_win_path "${path_to_add}" | sed 's|\\*$||')
+  norm_add=$(to_win_path "${path_to_add}")
+  while [[ "${norm_add}" == *\\ ]]; do
+    norm_add="${norm_add%\\}"
+  done
   
   local current_val
-  current_val=$(powershell.exe -Command "[Environment]::GetEnvironmentVariable('Path', '${target_scope}')" | tr -d '\r')
+  current_val=$(powershell.exe -Command "[Environment]::GetEnvironmentVariable('Path', '${target_scope}')")
+  current_val="${current_val//$'\r'/}"
+  current_val="${current_val%$'\n'}"
   
   # Compare case-insensitively and normalize existing paths in split registry value
   local path_exists="false"
   local ORIG_IFS="${IFS}"
   IFS=';'
   for p in ${current_val}; do
-    local norm_p
-    # shellcheck disable=SC2001
-    norm_p=$(echo "${p}" | sed 's|\\*$||')
+    local norm_p="${p}"
+    while [[ "${norm_p}" == *\\ ]]; do
+      norm_p="${norm_p%\\}"
+    done
     if [ "${norm_p,,}" == "${norm_add,,}" ]; then
       path_exists="true"
       break
@@ -252,6 +263,7 @@ function show_help() {
   echo "  --core-components    Deploy core compiler only (exclude docs, preview components)."
   echo "  --no-lto             Disable Link-Time Optimization (LTO) and use parallel codegen"
   echo "                       units to speed up Cargo compilation (release build speedup)."
+  echo "  --jobs, -j <n>       Number of parallel linter build workers (default: auto from CPU cores)."
   echo "  --log [file]         Redirect stdout/stderr to a log file (default: /var/log/rust_upgrade_win.log)."
   echo "  --help, -h           Show this help message and exit."
   echo ""
@@ -279,6 +291,7 @@ PACKAGE_CITOOLS_NAME=""
 HAS_LINTERS="false"
 LINTERS_ARCHIVE=""
 NO_LTO="false"
+PARALLEL_JOBS="${RUST_BUILD_JOBS:-}"
 SHOW_HELP="false"
 
 while [ $# -gt 0 ]; do
@@ -364,6 +377,8 @@ while [ $# -gt 0 ]; do
       if [ -n "${2:-}" ] && [[ "$2" != -* ]]; then
         LOG_FILE=$(to_unix_path "$2")
         shift 2
+      else
+        shift
       fi
       ;;
     --package-citools)
@@ -386,6 +401,21 @@ while [ $# -gt 0 ]; do
       ;;
     --no-lto)
       NO_LTO="true"
+      shift
+      ;;
+    -j|--jobs)
+      if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -lt 1 ]; then
+        echo "ERROR: $1 requires a positive integer." && exit 1
+      fi
+      PARALLEL_JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      val="${1#--jobs=}"
+      if [ -z "${val}" ] || ! [[ "${val}" =~ ^[0-9]+$ ]] || [ "${val}" -lt 1 ]; then
+        echo "ERROR: --jobs requires a positive integer." && exit 1
+      fi
+      PARALLEL_JOBS="${val}"
       shift
       ;;
     -h|--help)
@@ -624,45 +654,176 @@ function install_linters() {
     fi
   fi
 
-  # Run cargo installs
+  # Run cargo installs (parallelized workpool with isolated staging roots)
   echo -e "\n>> Compiling third-party tools/linters..."
   local ORIGINAL_PATH="${PATH}"
   local cc_dir=""
-  [ -n "${CC_PATH:-}" ] && cc_dir=$(dirname "${CC_PATH}")
+  [ -n "${CC_PATH:-}" ] && cc_dir="${CC_PATH%/*}"
   export PATH="${PERSISTENT_TOOLS_DIR}/bin:${BIN_DIR}:${cc_dir}:${PATH}"
 
   configure_compiler_env "${CC_PATH}"
+  export CARGO_REGISTRIES_CRATES_IO_PROTOCOL="${CARGO_REGISTRIES_CRATES_IO_PROTOCOL:-sparse}"
+
+  mkdir -p "${PERSISTENT_TOOLS_DIR}/bin"
 
   local CARGO_TOOLS=("${GLOBAL_CARGO_TOOLS[@]}")
-
-  local failed_tools=()
+  local pending_tools=()
+  local tool
   for tool in "${CARGO_TOOLS[@]}"; do
     # Check if binary already exists in PERSISTENT_TOOLS_DIR/bin to bypass redundant installation checks
     if [ "${FORCE_INSTALL}" != "true" ] && [ -f "${PERSISTENT_TOOLS_DIR}/bin/${tool}.exe" ]; then
       echo "   [+] ${tool} is already installed (cached), skipping."
-      continue
-    fi
-
-    echo "   [+] Installing ${tool}..."
-    local install_args=("--root" "$(to_win_path "${PERSISTENT_TOOLS_DIR}")" "--locked")
-    [ "${FORCE_INSTALL}" == "true" ] && install_args+=("--force")
-    
-    local install_success="true"
-    if [ "${tool}" == "cargo-audit" ]; then
-      cargo install "${install_args[@]}" cargo-audit || install_success="false"
-    elif [ "${tool}" == "cargo-udeps" ]; then
-      RUSTC_BOOTSTRAP=1 cargo install "${install_args[@]}" cargo-udeps || install_success="false"
     else
-      cargo install "${install_args[@]}" "${tool}" || install_success="false"
-    fi
-
-    if [ "${install_success}" == "true" ]; then
-      echo "      OK"
-    else
-      echo "      ERROR: failed to install [${tool}]"
-      failed_tools+=("${tool}")
+      pending_tools+=("${tool}")
     fi
   done
+
+  local failed_tools=()
+  if [ ${#pending_tools[@]} -gt 0 ]; then
+    local worker_count
+    if [ -n "${PARALLEL_JOBS:-}" ]; then
+      worker_count="${PARALLEL_JOBS}"
+    elif [ "${HOST_CPUS}" -ge 8 ]; then
+      worker_count=4
+    elif [ "${HOST_CPUS}" -ge 4 ]; then
+      worker_count=2
+    else
+      worker_count=1
+    fi
+    [ "${worker_count}" -gt "${#pending_tools[@]}" ] && worker_count="${#pending_tools[@]}"
+    [ "${worker_count}" -lt 1 ] && worker_count=1
+
+    local cargo_jobs_per_worker="${CARGO_BUILD_JOBS:-}"
+    if [ -z "${cargo_jobs_per_worker}" ]; then
+      cargo_jobs_per_worker=$(( (HOST_CPUS + worker_count - 1) / worker_count ))
+      [ "${cargo_jobs_per_worker}" -lt 1 ] && cargo_jobs_per_worker=1
+    fi
+
+    if [ "${worker_count}" -eq 1 ]; then
+      local win_persistent_root
+      win_persistent_root=$(to_win_path "${PERSISTENT_TOOLS_DIR}")
+      for tool in "${pending_tools[@]}"; do
+        echo "   [+] Installing ${tool}..."
+        local install_args=("--root" "${win_persistent_root}" "--locked")
+        [ "${FORCE_INSTALL}" == "true" ] && install_args+=("--force")
+
+        local install_success="true"
+        if [ "${tool}" == "cargo-udeps" ]; then
+          CARGO_BUILD_JOBS="${cargo_jobs_per_worker}" RUSTC_BOOTSTRAP=1 "${CARGO_BIN}" install "${install_args[@]}" "${tool}" || install_success="false"
+        else
+          CARGO_BUILD_JOBS="${cargo_jobs_per_worker}" "${CARGO_BIN}" install "${install_args[@]}" "${tool}" || install_success="false"
+        fi
+
+        if [ "${install_success}" == "true" ]; then
+          echo "      OK"
+        else
+          echo "      ERROR: failed to install [${tool}]"
+          failed_tools+=("${tool}")
+        fi
+      done
+    else
+      echo "   [+] Parallel build pool: ${worker_count} workers (${cargo_jobs_per_worker} cargo jobs/worker, ${#pending_tools[@]} tools queued)"
+      local work_root
+      work_root=$(mktemp -d -p "${TEMP_WORKSPACE:-${SYS_TMP_DIR}}" rust-linters-work-XXXXXX)
+
+      local running_jobs=0
+      declare -A job_pids=()
+      declare -A job_tools=()
+      declare -A job_stages=()
+      declare -A job_logs=()
+
+      reap_linter_job() {
+        local finished_pid=""
+        local job_exit=0
+
+        if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+          if wait -n -p finished_pid; then
+            job_exit=0
+          else
+            job_exit=$?
+          fi
+        else
+          while [ -z "${finished_pid}" ]; do
+            local pid
+            for pid in "${!job_pids[@]}"; do
+              if ! kill -0 "${pid}" 2>/dev/null; then
+                finished_pid="${pid}"
+                if wait "${pid}"; then
+                  job_exit=0
+                else
+                  job_exit=$?
+                fi
+                break
+              fi
+            done
+            [ -z "${finished_pid}" ] && sleep 0.2
+          done
+        fi
+
+        if [ -n "${finished_pid}" ] && [ -n "${job_tools[${finished_pid}]:-}" ]; then
+          local t_name="${job_tools[${finished_pid}]}"
+          local t_stage="${job_stages[${finished_pid}]}"
+          local t_log="${job_logs[${finished_pid}]}"
+
+          if [ "${job_exit}" -eq 0 ]; then
+            shopt -s nullglob
+            local built_bins=("${t_stage}/bin"/*.exe)
+            shopt -u nullglob
+            if [ ${#built_bins[@]} -gt 0 ]; then
+              mv -f "${built_bins[@]}" "${PERSISTENT_TOOLS_DIR}/bin/"
+            fi
+            echo "   [OK] ${t_name} installed."
+          else
+            echo "   [ERROR] Failed to install [${t_name}] (exit=${job_exit}). Last 30 log lines:" >&2
+            tail -n 30 "${t_log}" >&2 || true
+            failed_tools+=("${t_name}")
+          fi
+
+          safe_delete "${t_stage}" "${t_log}"
+          unset "job_pids[${finished_pid}]" "job_tools[${finished_pid}]" "job_stages[${finished_pid}]" "job_logs[${finished_pid}]"
+          running_jobs=$((running_jobs - 1))
+        fi
+      }
+
+      for tool in "${pending_tools[@]}"; do
+        while [ "${running_jobs}" -ge "${worker_count}" ]; do
+          reap_linter_job
+        done
+
+        local tool_stage="${work_root}/stage_${tool}"
+        local tool_log="${work_root}/${tool}.log"
+        mkdir -p "${tool_stage}"
+        local win_stage
+        win_stage=$(to_win_path "${tool_stage}")
+
+        local install_args=("--root" "${win_stage}" "--locked")
+        [ "${FORCE_INSTALL}" == "true" ] && install_args+=("--force")
+
+        echo "   [>>] Queuing ${tool}..."
+        (
+          export CARGO_BUILD_JOBS="${cargo_jobs_per_worker}"
+          if [ "${tool}" == "cargo-udeps" ]; then
+            RUSTC_BOOTSTRAP=1 "${CARGO_BIN}" install "${install_args[@]}" "${tool}"
+          else
+            "${CARGO_BIN}" install "${install_args[@]}" "${tool}"
+          fi
+        ) > "${tool_log}" 2>&1 &
+        local child_pid=$!
+
+        job_pids["${child_pid}"]=1
+        job_tools["${child_pid}"]="${tool}"
+        job_stages["${child_pid}"]="${tool_stage}"
+        job_logs["${child_pid}"]="${tool_log}"
+        running_jobs=$((running_jobs + 1))
+      done
+
+      while [ "${running_jobs}" -gt 0 ]; do
+        reap_linter_job
+      done
+
+      safe_delete "${work_root}"
+    fi
+  fi
 
   if [ ${#failed_tools[@]} -gt 0 ]; then
     echo -e "\n*** ERROR15: Failed to compile or install one or more tools: ${failed_tools[*]}"
@@ -670,10 +831,21 @@ function install_linters() {
   fi
 
   # Link/copy the compiled tools from PERSISTENT_TOOLS_DIR/bin to install_root/bin
-  # Use CP_CMD (which resolves to cp -rlf) for instant staging
+  # Use CP_CMD (which resolves to cp -rlf) for instant staging, with cross-device fallback
   mkdir -p "${install_root}/bin"
   if [ -d "${PERSISTENT_TOOLS_DIR}/bin" ]; then
-    ${CP_CMD:-cp -rlf} "${PERSISTENT_TOOLS_DIR}/bin"/* "${install_root}/bin/"
+    if [ "$(cd "${PERSISTENT_TOOLS_DIR}" && pwd)" != "$(cd "${install_root}" && pwd)" ]; then
+      shopt -s nullglob
+      local cached_bins=("${PERSISTENT_TOOLS_DIR}/bin"/*)
+      shopt -u nullglob
+      if [ ${#cached_bins[@]} -gt 0 ]; then
+        if [ -n "${CP_CMD:-}" ]; then
+          ${CP_CMD} "${cached_bins[@]}" "${install_root}/bin/" 2>/dev/null || cp -Rf "${cached_bins[@]}" "${install_root}/bin/"
+        else
+          cp -Rlf "${cached_bins[@]}" "${install_root}/bin/" 2>/dev/null || cp -Rf "${cached_bins[@]}" "${install_root}/bin/"
+        fi
+      fi
+    fi
   fi
 
   export PATH="${ORIGINAL_PATH}"
@@ -743,70 +915,66 @@ if [ "${RUN_DETECT}" == "true" ]; then
     exit 0
   fi
 
-  BIN_DIR=$(dirname "${RUSTC_PATH}")
-  SYSROOT=$("${RUSTC_PATH}" --print sysroot 2>/dev/null | tr -d '\r')
-  SYSROOT_UNIX=$(to_unix_path "${SYSROOT}")
-  RUSTC_VER=$("${RUSTC_PATH}" --version 2>/dev/null | tr -d '\r')
-  
+  BIN_DIR="${RUSTC_PATH%/*}"
   CARGO_PATH=""
   if [ -x "${BIN_DIR}/cargo.exe" ]; then
     CARGO_PATH="${BIN_DIR}/cargo.exe"
   fi
-  CARGO_VER=""
+
+  DETECT_TMP_DIR=$(mktemp -d -p "${SYS_TMP_DIR}" rust-detect-XXXXXX)
+
+  # Run core toolchain probes (sysroot, rustc -vV, cargo, CC) in parallel with linter probes
+  (
+    sr=$("${RUSTC_PATH}" --print sysroot 2>/dev/null) || sr=""
+    sr="${sr//$'\r'/}"
+    printf '%s\n' "${sr}" > "${DETECT_TMP_DIR}/sysroot"
+  ) &
+
+  (
+    vv=""
+    first_line=""
+    host_t=""
+    line=""
+    vv=$("${RUSTC_PATH}" -vV 2>/dev/null) || vv=""
+    while IFS= read -r line; do
+      line="${line//$'\r'/}"
+      [ -z "${first_line}" ] && first_line="${line}"
+      if [[ "${line}" == host:\ * ]]; then
+        host_t="${line#host: }"
+      fi
+    done <<< "${vv}"
+    printf '%s\n' "${first_line}" > "${DETECT_TMP_DIR}/rustc_ver"
+    printf '%s\n' "${host_t}" > "${DETECT_TMP_DIR}/host_target"
+  ) &
+
   if [ -n "${CARGO_PATH}" ]; then
-    CARGO_VER=$("${CARGO_PATH}" --version 2>/dev/null | tr -d '\r')
+    (
+      cv=$("${CARGO_PATH}" --version 2>/dev/null) || cv=""
+      read -r cv <<< "${cv}"
+      printf '%s\n' "${cv//$'\r'/}" > "${DETECT_TMP_DIR}/cargo_ver"
+    ) &
+  else
+    printf '\n' > "${DETECT_TMP_DIR}/cargo_ver"
   fi
 
-  # Resolve C Compiler path and version
-  CC_PATH=$(resolve_cc)
-  CC_PATH_WIN="Not Found"
-  CC_VER="-"
-  if [ -n "${CC_PATH}" ]; then
-    CC_PATH_WIN=$(to_win_path "${CC_PATH}")
-    CC_VER=$("${CC_PATH}" --version 2>/dev/null | head -n 1 | tr -d '\r')
-  fi
-
-  # Extract components from registry if present
-  COMPONENTS_FILE="${SYSROOT_UNIX}/lib/rustlib/components"
-  STD_TARGETS=()
-  TOOL_COMPONENTS=()
-  if [ -f "${COMPONENTS_FILE}" ]; then
-    while IFS= read -r line || [ -n "${line}" ]; do
-      line_clean=$(echo "${line}" | tr -d '\r')
-      if [[ "${line_clean}" == rust-std-* ]]; then
-        STD_TARGETS+=("${line_clean#rust-std-}")
-      elif [ -n "${line_clean}" ]; then
-        TOOL_COMPONENTS+=("${line_clean}")
-      fi
-    done < "${COMPONENTS_FILE}"
-  fi
-
-  HOST_TARGET=$("${RUSTC_PATH}" -vV 2>/dev/null | grep "host:" | cut -d' ' -f2 | tr -d '\r')
-
-  # Check status of core components that could be excluded via --core-components
-  OPT_COMPONENTS_STATUS=()
-  for opt_c in "${OPTIONAL_COMPONENTS[@]}"; do
-    found="false"
-    for c in "${TOOL_COMPONENTS[@]}"; do
-      if [ "${c}" == "${opt_c}" ]; then
-        found="true"
-        break
-      fi
-    done
-
-    if [ "${found}" == "true" ]; then
-      OPT_COMPONENTS_STATUS+=("Installed")
-    else
-      OPT_COMPONENTS_STATUS+=("Excluded")
+  (
+    cc_p=""
+    cc_v="-"
+    cc_p=$(resolve_cc)
+    if [ -n "${cc_p}" ]; then
+      cc_out=$("${cc_p}" --version 2>/dev/null) || cc_out=""
+      read -r cc_v <<< "${cc_out}"
+      cc_v="${cc_v//$'\r'/}"
+      [ -z "${cc_v}" ] && cc_v="-"
     fi
-  done
+    printf '%s\n' "${cc_p}" > "${DETECT_TMP_DIR}/cc_path"
+    printf '%s\n' "${cc_v}" > "${DETECT_TMP_DIR}/cc_ver"
+  ) &
 
   # Linter detection (Parallelized for Windows speed)
   LINTERS=("${GLOBAL_CARGO_TOOLS[@]}" "clippy" "rust-analyzer" "rustfmt")
   LINTER_STATUS=()
   LINTER_VERSION=()
-
-  DETECT_TMP_DIR=$(mktemp -d -p "${SYS_TMP_DIR}" rust-detect-XXXXXX)
 
   for i in "${!LINTERS[@]}"; do
     linter="${LINTERS[$i]}"
@@ -848,25 +1016,83 @@ if [ "${RUN_DETECT}" == "true" ]; then
           clean_ver="${first_line}"
         fi
         
-        echo "Installed" > "${DETECT_TMP_DIR}/${i}.status"
-        echo "${clean_ver:-Unknown}" > "${DETECT_TMP_DIR}/${i}.version"
+        printf 'Installed\n' > "${DETECT_TMP_DIR}/${i}.status"
+        printf '%s\n' "${clean_ver:-Unknown}" > "${DETECT_TMP_DIR}/${i}.version"
       ) &
     else
-      echo "Not Installed" > "${DETECT_TMP_DIR}/${i}.status"
-      echo "-" > "${DETECT_TMP_DIR}/${i}.version"
+      printf 'Not Installed\n' > "${DETECT_TMP_DIR}/${i}.status"
+      printf '-\n' > "${DETECT_TMP_DIR}/${i}.version"
     fi
   done
 
-  # Wait for all parallel background version queries to complete
+  # Wait for all parallel background probes and version queries to complete
   wait
 
-  # Read outputs back
+  # Read core probe outputs back without spawning external processes
+  SYSROOT=""
+  RUSTC_VER=""
+  HOST_TARGET=""
+  CARGO_VER=""
+  CC_PATH=""
+  CC_VER="-"
+  IFS= read -r SYSROOT < "${DETECT_TMP_DIR}/sysroot" || true
+  IFS= read -r RUSTC_VER < "${DETECT_TMP_DIR}/rustc_ver" || true
+  IFS= read -r HOST_TARGET < "${DETECT_TMP_DIR}/host_target" || true
+  IFS= read -r CARGO_VER < "${DETECT_TMP_DIR}/cargo_ver" || true
+  IFS= read -r CC_PATH < "${DETECT_TMP_DIR}/cc_path" || true
+  IFS= read -r CC_VER < "${DETECT_TMP_DIR}/cc_ver" || true
+
+  SYSROOT_UNIX=$(to_unix_path "${SYSROOT}")
+  CC_PATH_WIN="Not Found"
+  if [ -n "${CC_PATH}" ]; then
+    CC_PATH_WIN=$(to_win_path "${CC_PATH}")
+  fi
+
+  # Extract components from registry if present
+  COMPONENTS_FILE="${SYSROOT_UNIX}/lib/rustlib/components"
+  STD_TARGETS=()
+  TOOL_COMPONENTS=()
+  if [ -f "${COMPONENTS_FILE}" ]; then
+    while IFS= read -r line || [ -n "${line}" ]; do
+      line_clean="${line//$'\r'/}"
+      if [[ "${line_clean}" == rust-std-* ]]; then
+        STD_TARGETS+=("${line_clean#rust-std-}")
+      elif [ -n "${line_clean}" ]; then
+        TOOL_COMPONENTS+=("${line_clean}")
+      fi
+    done < "${COMPONENTS_FILE}"
+  fi
+
+  # Check status of core components that could be excluded via --core-components
+  OPT_COMPONENTS_STATUS=()
+  for opt_c in "${OPTIONAL_COMPONENTS[@]}"; do
+    found="false"
+    for c in "${TOOL_COMPONENTS[@]}"; do
+      if [ "${c}" == "${opt_c}" ]; then
+        found="true"
+        break
+      fi
+    done
+
+    if [ "${found}" == "true" ]; then
+      OPT_COMPONENTS_STATUS+=("Installed")
+    else
+      OPT_COMPONENTS_STATUS+=("Excluded")
+    fi
+  done
+
+  # Read linter outputs back without spawning cat/tr
   for i in "${!LINTERS[@]}"; do
-    LINTER_STATUS+=("$(cat "${DETECT_TMP_DIR}/${i}.status" | tr -d '\r')")
-    LINTER_VERSION+=("$(cat "${DETECT_TMP_DIR}/${i}.version" | tr -d '\r')")
+    st=""
+    vr=""
+    IFS= read -r st < "${DETECT_TMP_DIR}/${i}.status" || true
+    IFS= read -r vr < "${DETECT_TMP_DIR}/${i}.version" || true
+    LINTER_STATUS+=("${st//$'\r'/}")
+    LINTER_VERSION+=("${vr//$'\r'/}")
   done
 
   safe_delete "${DETECT_TMP_DIR}"
+  DETECT_TMP_DIR=""
 
   # Output Formats
   if [ "${DETECT_FORMAT}" == "text" ]; then
@@ -913,8 +1139,12 @@ if [ "${RUN_DETECT}" == "true" ]; then
     done
     printf "=========================================================================\n\n"
   else
-    # Output JSON
-    json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    # Output JSON (pure bash escaping, 0 sed forks)
+    json_str() {
+      local s="${1//\\/\\\\}"
+      s="${s//\"/\\\"}"
+      printf '%s' "${s}"
+    }
     printf $'{\n'
     printf $'  "status": "found",\n'
     printf $'  "rustc": {\n'
@@ -991,7 +1221,7 @@ if [ "${RUN_DETECT}" == "true" ]; then
       fi
       printf $'    "%s": {\n' "${LINTERS[$i]}"
       printf $'      "status": "%s",\n' "${val}"
-      printf $'      "version": "%s"\n' "${LINTER_VERSION[$i]}"
+      printf $'      "version": "%s"\n' "$(json_str "${LINTER_VERSION[$i]}")"
       if [ "$i" -lt $(( ${#LINTERS[@]} - 1 )) ]; then printf $'    },\n'; else printf $'    }\n'; fi
     done
     printf $'  }\n}\n'
@@ -1087,7 +1317,8 @@ if [ "${RUN_BUILD}" == "true" ]; then
   ORIG_PWD=$(pwd)
   cd "${DOWNLOAD_CACHE_DIR}"
   
-  curl -sSfL --parallel -C - -O "${RUST_URL_BASE}/${RUST_MAIN_ARCH}" \
+  curl -sSfL --parallel --connect-timeout 15 --retry 3 --retry-delay 2 \
+             -C - -O "${RUST_URL_BASE}/${RUST_MAIN_ARCH}" \
              -C - -O "${RUST_URL_BASE}/${RUST_STD_LINUX_ARCH}"
   
   if [ ! -s "${RUST_MAIN_ARCH}" ] || [ ! -s "${RUST_STD_LINUX_ARCH}" ]; then
@@ -1096,14 +1327,15 @@ if [ "${RUN_BUILD}" == "true" ]; then
   
   cd "${ORIG_PWD}"
  
-  # 2. Extract into staging area
+  # 2. Extract into staging area (parallel decompression, verify both exit codes)
   echo -e "\n>> 2. Extracting package components..."
   STAGING_DIR=$(mktemp -d -p "${TEMP_WORKSPACE}" rust-stage-XXXXXX)
   tar --force-local -I "${XZ_OPTS}" -xf "${DOWNLOAD_CACHE_DIR}/${RUST_MAIN_ARCH}" -C "${STAGING_DIR}" &
   pid1=$!
   tar --force-local -I "${XZ_OPTS}" -xf "${DOWNLOAD_CACHE_DIR}/${RUST_STD_LINUX_ARCH}" -C "${STAGING_DIR}" &
   pid2=$!
-  wait $pid1 $pid2
+  wait "$pid1"
+  wait "$pid2"
  
   EXTRACTED_ROOT="${STAGING_DIR}/${RUST_MAIN_PKG}"
  
@@ -1164,7 +1396,7 @@ if [ "${RUN_BUILD}" == "true" ]; then
   # Prepend the bootstrapped rustc/cargo to path so cargo is invoked from our sandbox
   ORIGINAL_PATH="${PATH}"
   cc_dir=""
-  [ -n "${CC_PATH:-}" ] && cc_dir=$(dirname "${CC_PATH}")
+  [ -n "${CC_PATH:-}" ] && cc_dir="${CC_PATH%/*}"
   export PATH="${BOOTSTRAP_BIN_DIR}/bin:${cc_dir}:${PATH}"
   
   # Setup compiler variables for cargo build-scripts to compile C dependencies
@@ -1180,40 +1412,55 @@ if [ "${RUN_BUILD}" == "true" ]; then
   # 6. Package everything into a custom unified archive
   echo -e "\n>> 6. Packaging unified custom Rust + linters toolchain package..."
   
+  # If packaging of linters is requested, run it in background from BOOTSTRAP_BIN_DIR
+  # concurrently while PACKAGE_STAGING directories are assembled.
+  local_citools_pid=""
+  local_citools_log=""
+  if [ "${HAS_PACKAGE_CITOOLS}" == "true" ]; then
+    local_citools_log="${TEMP_WORKSPACE}/package_citools.log"
+    package_linters "${BOOTSTRAP_BIN_DIR}" "${PACKAGE_CITOOLS_NAME}" > "${local_citools_log}" 2>&1 &
+    local_citools_pid=$!
+  fi
+
   # Re-arrange the target into standard unified format
   # Staging structure in temporary staging folder
   PACKAGE_STAGING=$(mktemp -d -p "${TEMP_WORKSPACE}" rust-pkg-stage-XXXXXX)
-  mkdir -p "${PACKAGE_STAGING}/bin"
-  mkdir -p "${PACKAGE_STAGING}/lib"
-  mkdir -p "${PACKAGE_STAGING}/share"
-  mkdir -p "${PACKAGE_STAGING}/etc"
-  mkdir -p "${PACKAGE_STAGING}/libexec"
+  mkdir -p "${PACKAGE_STAGING}/bin" "${PACKAGE_STAGING}/lib" "${PACKAGE_STAGING}/share" "${PACKAGE_STAGING}/etc" "${PACKAGE_STAGING}/libexec"
 
-  # Move standard and built components from our bootstrap directory
-  ${CP_CMD} "${BOOTSTRAP_BIN_DIR}/bin"/* "${PACKAGE_STAGING}/bin/"
-  ${CP_CMD} "${BOOTSTRAP_BIN_DIR}/lib"/* "${PACKAGE_STAGING}/lib/"
-  [ -d "${BOOTSTRAP_BIN_DIR}/share" ] && ${CP_CMD} "${BOOTSTRAP_BIN_DIR}/share"/* "${PACKAGE_STAGING}/share/"
-  [ -d "${BOOTSTRAP_BIN_DIR}/etc" ] && ${CP_CMD} "${BOOTSTRAP_BIN_DIR}/etc"/* "${PACKAGE_STAGING}/etc/"
-  [ -d "${BOOTSTRAP_BIN_DIR}/libexec" ] && ${CP_CMD} "${BOOTSTRAP_BIN_DIR}/libexec"/* "${PACKAGE_STAGING}/libexec/"
+  # Copy disjoint top-level directories from bootstrap sandbox to PACKAGE_STAGING in parallel
+  copy_pids=()
+  for subdir in bin lib share etc libexec; do
+    if [ -d "${BOOTSTRAP_BIN_DIR}/${subdir}" ]; then
+      (
+        shopt -s nullglob
+        items=("${BOOTSTRAP_BIN_DIR}/${subdir}"/*)
+        shopt -u nullglob
+        if [ ${#items[@]} -gt 0 ]; then
+          ${CP_CMD} "${items[@]}" "${PACKAGE_STAGING}/${subdir}/"
+        fi
+      ) &
+      copy_pids+=("$!")
+    fi
+  done
 
-  # Create the component manifest registry manually
-  # This matches the names of folders in the original package plus the extra linters
+  # Create the component manifest registry concurrently while files link/copy
   MANIFEST_DIR="${PACKAGE_STAGING}/lib/rustlib"
   mkdir -p "${MANIFEST_DIR}"
-  
-  # List all standard components copied from original packages
   register_manifest_components "${EXTRACTED_ROOT}" "${MANIFEST_DIR}/components"
-  
   if [ -d "${STAGING_DIR}/${RUST_STD_LINUX_PKG}" ]; then
     register_manifest_components "${STAGING_DIR}/${RUST_STD_LINUX_PKG}" "${MANIFEST_DIR}/components"
   fi
-  
-  # Also append the custom linters component name
   echo "rust-linters-custom" >> "${MANIFEST_DIR}/components"
 
-  # If packaging of linters is requested, package them from BOOTSTRAP_BIN_DIR before it is cleaned up
-  if [ "${HAS_PACKAGE_CITOOLS}" == "true" ]; then
-    package_linters "${BOOTSTRAP_BIN_DIR}" "${PACKAGE_CITOOLS_NAME}"
+  for cpid in "${copy_pids[@]}"; do
+    wait "${cpid}"
+  done
+
+  # Wait for citools packaging before running xz -T0 on FINAL_BUNDLE_PATH or cleaning BOOTSTRAP_BIN_DIR
+  if [ -n "${local_citools_pid}" ]; then
+    wait "${local_citools_pid}"
+    cat "${local_citools_log}"
+    safe_delete "${local_citools_log}"
   fi
 
   # Compile package
@@ -1265,13 +1512,15 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
     fi
   fi
 
-  # 3. Extract and stage toolchain files in a temporary location
+  # 3. Extract and stage toolchain files on the same drive as TARGET_DIR when possible
+  # so the final mv is an instant O(1) NTFS directory rename rather than a cross-drive copy.
   echo -e "\n>> 2. Extracting toolchain files to staging area..."
-  DEPLOY_STAGING=$(mktemp -d -p "${TEMP_WORKSPACE}" rust-deploy-stage-XXXXXX)
+  DEPLOY_STAGING=$(mktemp -d -p "${TARGET_DIR}" .rust-deploy-stage-XXXXXX 2>/dev/null || mktemp -d -p "${TEMP_WORKSPACE}" rust-deploy-stage-XXXXXX)
   
   if ! tar --force-local -I "${XZ_OPTS}" -xf "${ACTIVE_ARCHIVE}" -C "${DEPLOY_STAGING}"; then
     echo "*** ERROR16: Failed to extract toolchain archive."
     safe_delete "${DEPLOY_STAGING}"
+    DEPLOY_STAGING=""
     exit 16
   fi
 
@@ -1279,16 +1528,12 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
   if [ "${CORE_COMPONENTS}" == "true" ]; then
     echo "   Filtering core compiler components..."
     # Strip linters and optional tools
-    opt_tools=()
+    opt_tool_paths=()
     for tool in "${GLOBAL_BUILTIN_TOOLS[@]}" "${GLOBAL_CARGO_TOOLS[@]}"; do
-      opt_tools+=("${tool}.exe")
+      opt_tool_paths+=("${DEPLOY_STAGING}/bin/${tool}.exe")
     done
-    for tool in "${opt_tools[@]}"; do
-      safe_delete "${DEPLOY_STAGING}/bin/${tool}"
-    done
-
-    # Delete analysis files and preview linker
-    safe_delete "${DEPLOY_STAGING}/lib/rustlib/x86_64-pc-windows-gnu/analysis" \
+    safe_delete "${opt_tool_paths[@]}" \
+                "${DEPLOY_STAGING}/lib/rustlib/x86_64-pc-windows-gnu/analysis" \
                 "${DEPLOY_STAGING}/lib/rustlib/x86_64-unknown-linux-gnu/analysis" \
                 "${DEPLOY_STAGING}/bin/llvm-bitcode-linker.exe"
 
@@ -1309,18 +1554,24 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
     safe_delete "${TARGET_DIR}/bin" "${TARGET_DIR}/lib" "${TARGET_DIR}/share" "${TARGET_DIR}/etc" "${TARGET_DIR}/libexec"
   fi
 
-  # Move folders from staging area to target
+  # Move folders from staging area to target in parallel (instant O(1) rename on same drive)
   mkdir -p "${TARGET_DIR}"
+  move_pids=()
   for dir in bin lib share etc libexec; do
     if [ -d "${DEPLOY_STAGING}/${dir}" ]; then
-      mv "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/" 2>/dev/null || {
-        cp -Rf "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/"
-      }
+      (
+        mv "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/" 2>/dev/null || cp -Rf "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/"
+      ) &
+      move_pids+=("$!")
     fi
+  done
+  for mpid in "${move_pids[@]}"; do
+    wait "${mpid}"
   done
 
   # Clean up staging area
   safe_delete "${DEPLOY_STAGING}"
+  DEPLOY_STAGING=""
 
   # Generate default Cargo config.toml to enable rust-lld for cross-compilation
   mkdir -p "${TARGET_DIR}/.cargo"
