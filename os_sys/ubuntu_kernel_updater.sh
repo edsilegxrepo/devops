@@ -17,9 +17,10 @@
 #   --detect          : Scan system and print all operations that would be performed without executing writes or deletions (dry-run).
 #
 # Foundation Library:
-#   Sourced from lib/debian_sys.sh for centralized logging, root enforcement, OS
-#   validation, version sort detection, storage capacity safeguards, 4-point APT/dpkg
-#   lock inspection, GRUB recovery hardening, and boot symlink synchronization.
+#   Sourced from lib/system.sh (auto-routing to lib/debian_sys.sh) for centralized
+#   logging, root enforcement, OS validation, version sort detection, storage
+#   capacity safeguards, 4-point APT/dpkg lock inspection, GRUB recovery hardening,
+#   and boot symlink synchronization.
 #
 # PURGE MODULE OVERVIEW:
 # ------------------------------------------------------------------------------
@@ -90,7 +91,7 @@ fi
 source "${LIB_SYSTEM}"
 
 # Initialize logging architecture
-init_debian_logging "${LOG_FILE}"
+init_system_logging "${LOG_FILE}"
 
 # ==============================================================================
 # UTILITY: HELP MATRIX DISPLAY
@@ -192,7 +193,7 @@ resolve_version_sort_cmd
 # ------------------------------------------------------------------------------
 # Aligned with DRY Architecture Framework & dnf_check.sh safety standards:
 # Storage capacity metrics, lock contention inspection, GRUB hardening,
-# and boot symlink management are provided by lib/debian.sys.sh.
+# and boot symlink management are provided by lib/system.sh and lib/debian_sys.sh.
 # ==============================================================================
 BOOT_MIN_FREE_MB=150
 ROOT_MIN_FREE_MB=2560
@@ -319,7 +320,7 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
             
             if [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" = true ]; then
                 # Find packages matching the flavor version (e.g. linux-*-6.8.0-120-generic)
-                pkgs=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "linux-*-$kver" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
+                pkgs=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "linux-*-$kver" 2>/dev/null | awk '$1 !~ /^u/ {print $2}' || true)
                 for pkg in $pkgs; do
                     PACKAGES_TO_PURGE+=("$pkg")
                 done
@@ -331,13 +332,13 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
                     other_flavor_installed=false
                     for other_kver in $PACKAGED_KERNELS; do
                         if [ "$other_kver" = "$kver" ]; then continue; fi
-                        if [[ "$other_kver" == "$base_ver"* ]]; then
+                        if [[ "$other_kver" == "${base_ver}-"* || "$other_kver" == "${base_ver}" ]]; then
                             other_flavor_installed=true
                             break
                         fi
                     done
                     if [ "$other_flavor_installed" = false ]; then
-                        base_pkgs=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "linux-*-$base_ver" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
+                        base_pkgs=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "linux-*-$base_ver" 2>/dev/null | awk '$1 !~ /^u/ {print $2}' || true)
                         for pkg in $base_pkgs; do
                             PACKAGES_TO_PURGE+=("$pkg")
                         done
@@ -491,6 +492,16 @@ if [[ "$CURRENT_KERNEL" == *"${LATEST_VERSION#v}"* ]]; then
     fi
 fi
 
+mark_reboot_required() {
+    local kver="$1"
+    if [[ -n "${kver}" && "${kver}" != "$(uname -r)" ]]; then
+        printf '*** System restart required ***\n' > /run/reboot-required
+        if ! grep -qxF "linux-image-${kver}" /run/reboot-required.pkgs 2>/dev/null; then
+            printf 'linux-image-%s\n' "${kver}" >> /run/reboot-required.pkgs
+        fi
+    fi
+}
+
 # Check if target version is already installed on disk (e.g. pending reboot)
 TARGET_VER="${LATEST_VERSION#v}"
 INSTALLED_FILE=""
@@ -514,6 +525,7 @@ if [ -n "$INSTALLED_FILE" ]; then
             log_info "[DETECT] System reboot is required to activate. No deployment would be performed."
             exit 0
         else
+            mark_reboot_required "$(basename "$INSTALLED_FILE" | sed 's/^vmlinuz-//')"
             log_warn "Kernel version ${TARGET_VER} is already installed on disk (found: $(basename "$INSTALLED_FILE")) but not yet active."
             log_warn "Please run 'sudo reboot' to activate the new kernel. Aborting safely."
             exit 0
@@ -565,7 +577,7 @@ if [ "$DETECT_MODE" = true ]; then
     log_info "[DETECT] Would run depmod -a ${TARGET_VER}-generic to rebuild hardware module maps."
     log_info "[DETECT] Would run dkms autoinstall (if DKMS is registered)"
     log_info "[DETECT] Would compile initial RAM disk boot environment for version: ${TARGET_VER}-generic"
-    harden_grub_config
+    harden_grub_config "$DETECT_MODE"
     log_info "[DETECT] Would update system boot symlinks (/boot/vmlinuz -> vmlinuz-${TARGET_VER}-generic, etc.)"
     log_info "[DETECT] Would update GRUB boot options (update-grub)"
     exit 0
@@ -628,11 +640,11 @@ log_info "Dynamic Module Target Resolved: ${MODULE_DIR_NAME}"
 # 9. Deployment Phase: Stage 1 (Modules & Headers)
 # Copies kernel module folders and headers into global system trees.
 log_info "Stage 1: Deploying system modules and development headers..."
-cp -r "${PAYLOAD_MODULES_ROOT}/${MODULE_DIR_NAME}" /lib/modules/
+cp -R "${PAYLOAD_MODULES_ROOT}/${MODULE_DIR_NAME}" /lib/modules/
 
 for header_path in "$EXTRACT_DIR/usr/src/"*; do
     if [ -d "$header_path" ]; then
-        cp -r "$header_path" /usr/src/
+        cp -R "$header_path" /usr/src/
     fi
 done
 
@@ -669,6 +681,7 @@ update-initramfs -c -k "${MODULE_DIR_NAME}" || update-initramfs -u -k "${MODULE_
 # 12. Bootloader Configuration Updates
 harden_grub_config "$DETECT_MODE"
 update_boot_symlinks
+mark_reboot_required "${MODULE_DIR_NAME}"
 log_info "Updating GRUB boot options..."
 update-grub 9>&-
 

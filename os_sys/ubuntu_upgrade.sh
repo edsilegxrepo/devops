@@ -21,8 +21,9 @@
 #
 # CORE COMPONENTS & FUNCTIONAL MODULES:
 # ------------------------------------------------------------------------------
-#   - Shared Foundation Library: Sourced from lib/debian_sys.sh for centralized logging,
-#     root enforcement, OS checks, storage capacity guards, lock inspection, and auto-upgrades.
+#   - Shared Foundation Library: Sourced from lib/system.sh (auto-routing to
+#     lib/debian_sys.sh) for centralized logging, root enforcement, OS checks,
+#     storage capacity guards, lock inspection, and auto-upgrades.
 #   - Privilege & Platform Guard: Validates that the runner is root and OS is supported.
 #   - Environment Source: Sourced settings.sh and sysenv.sh to import PATH and variables.
 #   - Parallel Job Spawner: Detects Flatpak and upgrades Flatpak runtimes in the background.
@@ -142,7 +143,7 @@ fi
 source "${LIB_SYSTEM}"
 
 # Initialize logging architecture
-init_debian_logging "/var/log/ubuntu_upgrade.log"
+init_system_logging "/var/log/ubuntu_upgrade.log"
 
 # Enforce administrator context and platform restrictions
 require_root
@@ -219,7 +220,7 @@ ROOT_MIN_FREE_MB=1024
 # Flatpak update operates on its own sandboxed repository database and doesn't lock APT frontend.
 # We execute it in parallel to minimize total upgrade run time.
 FLATPAK_PID=""
-if command -v flatpak >/dev/null 2>&1; then
+if [ "$ONLY_DISABLE_AUTOUPGRADES" = false ] && command -v flatpak >/dev/null 2>&1; then
     log_file="/var/log/flatpak_upgrade.log"
     log_info "Starting background Flatpak updates (logging to ${log_file})..."
     flatpak upgrade -y >"${log_file}" 2>&1 &
@@ -299,7 +300,7 @@ clean_apt_cache_and_orphans false
 purge_residual_configs false
 
 # Remove unwanted package (crashes xorg if 3d acceleration is not available)
-if dpkg-query -W -f='${Status}\n' gstreamer1.0-vaapi 2>/dev/null | grep -q "ok installed"; then
+if [[ "$(dpkg-query -W -f='${Status}' gstreamer1.0-vaapi 2>/dev/null || true)" == *"ok installed"* ]]; then
     apt-get "${APT_OPTS[@]}" remove gstreamer1.0-vaapi
 fi
 

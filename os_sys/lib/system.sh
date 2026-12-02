@@ -347,7 +347,8 @@ get_active_pkg_managers() {
     if command -v pgrep >/dev/null 2>&1; then
         procs="$(pgrep -a -x "apt|apt-get|dpkg|dpkg-deb|aptitude|synaptic|dnf|dnf-3|dnf5|yum|rpm|rpmdb" 2>/dev/null || true)"
         local bg_procs
-        bg_procs="$(pgrep -a -f "unattended-upgr|apt\.systemd\.daily|packagekitd|dnf-automatic" 2>/dev/null || true)"
+        # Exclude persistent D-Bus daemons like packagekitd; actual lock contention from them is caught by get_lock_pids().
+        bg_procs="$(pgrep -a -f "unattended-upgr|apt\.systemd\.daily|dnf-automatic" 2>/dev/null || true)"
         if [[ -n "${bg_procs}" ]]; then
             if [[ -n "${procs}" ]]; then
                 procs="${procs}"$'\n'"${bg_procs}"

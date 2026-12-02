@@ -249,47 +249,38 @@ _sync_boot_symlink_pair() {
     fi
 }
 
-update_boot_symlinks() {
-    log_info "Updating system boot symlinks..."
-
+_get_sorted_boot_kernels() {
+    local warn_missing="${1:-false}"
     resolve_version_sort_cmd
 
-    # 1. Gather all kernel versions where BOTH vmlinuz and initrd.img exist
     local -a versions=()
     local f kver
     for f in /boot/vmlinuz-*; do
         [[ -e "${f}" ]] || continue
         if [[ -f "${f}" && ! -L "${f}" && "${f}" != *.tmp && "${f}" != *.bak ]]; then
-            kver="$(basename "${f}" | sed 's/^vmlinuz-//')"
+            kver="$(basename "${f}")"
+            kver="${kver#vmlinuz-}"
             if [[ -f "/boot/initrd.img-${kver}" ]]; then
                 versions+=("${kver}")
-            else
+            elif [[ "${warn_missing}" == "true" ]]; then
                 log_warn "Kernel image /boot/vmlinuz-${kver} exists, but matching /boot/initrd.img-${kver} is missing. Ignoring this version for symlink safety."
             fi
         fi
     done
 
-    local num_kernels=${#versions[@]}
-    if [[ ${num_kernels} -eq 0 ]]; then
-        log_warn "No valid kernel versions (with matching initrd) found in /boot. Skipping symlink updates."
-        return 0
-    fi
+    [[ ${#versions[@]} -gt 0 ]] || return 0
+    printf "%s\n" "${versions[@]}" | "${SORT_CMD[@]}" | tac | uniq
+}
 
-    # 2. Sort versions in descending order (newest first)
-    local sorted_versions
-    sorted_versions="$(printf "%s\n" "${versions[@]}" | "${SORT_CMD[@]}" | tac | uniq)"
+update_boot_symlinks() {
+    log_info "Updating system boot symlinks..."
 
     local -a sorted_arr=()
-    local line
-    while read -r line; do
-        if [[ -n "${line}" ]]; then
-            sorted_arr+=("${line}")
-        fi
-    done <<< "${sorted_versions}"
+    mapfile -t sorted_arr < <(_get_sorted_boot_kernels true)
 
     local num_sorted=${#sorted_arr[@]}
     if [[ ${num_sorted} -eq 0 ]]; then
-        log_warn "No sorted kernel versions resolved. Skipping symlink updates."
+        log_warn "No valid kernel versions (with matching initrd) found in /boot. Skipping symlink updates."
         return 0
     fi
 
@@ -362,7 +353,33 @@ repair_unconfigured_packages() {
 
     local rc=0
     if [[ "${dry_run}" == "false" ]]; then
-        _run_apt_logged dpkg --configure -a || rc=$?
+        local attempt=0
+        local max_attempts=3
+        local tmp_out
+        tmp_out="$(mktemp)"
+        while [[ ${attempt} -lt ${max_attempts} ]]; do
+            attempt=$((attempt + 1))
+            if declare -F inspect_and_wait_for_package_locks >/dev/null 2>&1; then
+                inspect_and_wait_for_package_locks 120 false || { rm -f "${tmp_out}"; return 1; }
+            fi
+            rc=0
+            : > "${tmp_out}"
+            if _is_log_writable; then
+                dpkg --configure -a 2>&1 | tee -a "${LOG_FILE}" "${tmp_out}" || rc=$?
+            else
+                dpkg --configure -a 2>&1 | tee "${tmp_out}" || rc=$?
+            fi
+            if [[ ${rc} -eq 0 ]]; then
+                break
+            fi
+            if grep -qiE "lock was locked|unable to lock|frontend lock" "${tmp_out}" && [[ ${attempt} -lt ${max_attempts} ]]; then
+                log_warn "dpkg --configure -a encountered transient lock contention (attempt ${attempt}/${max_attempts}). Waiting and retrying..."
+                sleep 2
+                continue
+            fi
+            break
+        done
+        rm -f "${tmp_out}"
     fi
 
     if command -v dpkg-query >/dev/null 2>&1; then
@@ -415,6 +432,10 @@ check_system_reboot_status() {
     local target_kernel="${1:-}"
     local running_kver
     running_kver="$(uname -r)"
+
+    if [[ -z "${target_kernel}" ]]; then
+        target_kernel="$(_get_sorted_boot_kernels false | head -n1 || true)"
+    fi
 
     local reboot_required=false
     local reason=""
