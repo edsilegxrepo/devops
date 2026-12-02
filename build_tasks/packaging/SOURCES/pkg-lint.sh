@@ -231,6 +231,60 @@ else
   echo "    (Zig not present in current PATH; skipped Rust/CGO template rpmspec smoke test)"
 fi
 
+C_ISO_TMPL="${TEMPLATE_ROOT}/SPECS/pkg-c-isolation-template-xg.spec"
+if [ -f "$C_ISO_TMPL" ]; then
+  if [ -f /etc/rpm/includes/macros-cs.inc ]; then
+    echo "==> [3d/4] Smoke-testing pkg-c-isolation-template-xg.spec (library + dependent-libs binary)..."
+    C_ISO_LIB="${TMP_RENDER}/SPECS/lintcisolib-xg.spec"
+    C_ISO_BIN="${TMP_RENDER}/SPECS/lintcisobin-xg.spec"
+    sed \
+      -e 's/^%global has_bins        1/%global has_bins        0/' \
+      -e 's/^%global has_mans        1/%global has_mans        0/' \
+      -e 's/^%global use_bsymbolic   0/%global use_bsymbolic   1/' \
+      -e 's/<name>/lintcisolib/g' \
+      -e 's/<version>/1.0.0/g' \
+      -e 's/<release_num>/10/g' \
+      -e 's/<summary>/Isolated C library smoke test/g' \
+      -e 's/<description>/Isolated C library package smoke test./g' \
+      -e 's/<license>/MIT/g' \
+      -e 's|<url>|https://example.org/lintcisolib|g' \
+      -e 's/<libsoname_regex>/%{nil}/g' \
+      -e 's/<libdep1>/%{nil}/g' \
+      -e 's/<libpkg1>/%{nil}/g' \
+      -e 's/<libdep2>/%{nil}/g' \
+      -e 's/<libpkg2>/%{nil}/g' \
+      -e 's/<changelog_date>/Tue Dec 01 2026/g' \
+      -e 's/<maintainer>/Test Maintainer <test@example.org>/g' \
+      "$C_ISO_TMPL" > "$C_ISO_LIB"
+    check_rpmspec "$C_ISO_LIB" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
+    sed \
+      -e 's/^%global is_library      1/%global is_library      0/' \
+      -e 's/^%global use_iso_deps    0/%global use_iso_deps    1/' \
+      -e 's/^# %%define with_symlink 1/%define with_symlink 1/' \
+      -e 's/^%global with_static     0/%global with_static     1/' \
+      -e 's/^%global with_docs       0/%global with_docs       1/' \
+      -e 's/^%global with_tests      0/%global with_tests      1/' \
+      -e 's/<name>/lintcisobin/g' \
+      -e 's/<version>/1.0.0/g' \
+      -e 's/<release_num>/10/g' \
+      -e 's/<summary>/Isolated C binary smoke test/g' \
+      -e 's/<description>/Isolated C binary depending on isolated libraries./g' \
+      -e 's/<license>/MIT/g' \
+      -e 's|<url>|https://example.org/lintcisobin|g' \
+      -e 's/<libsoname_regex>/libsqlite3.*|libssl.*|libcrypto.*/g' \
+      -e 's/<libdep1>/sqlite/g' \
+      -e 's/<libpkg1>/sqlite3/g' \
+      -e 's/<libdep2>/openssl/g' \
+      -e 's/<libpkg2>/openssl/g' \
+      -e 's/<changelog_date>/Tue Dec 01 2026/g' \
+      -e 's/<maintainer>/Test Maintainer <test@example.org>/g' \
+      "$C_ISO_TMPL" > "$C_ISO_BIN"
+    check_rpmspec "$C_ISO_BIN" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
+  else
+    echo "    (/etc/rpm/includes/macros-cs.inc not present; skipped C isolation template smoke test)"
+  fi
+fi
+
 # ------------------------------------------------------------------------------
 # 6. Stage [4/4]: Spec (rpmlint), Rust, Go, Debian (lintian) & Artifact Scans
 # ------------------------------------------------------------------------------
