@@ -74,18 +74,20 @@
 %global doc_pkg_files   README.md
 
 # Prevent RPM from advertising isolated libraries as system packages or
-# auto-requiring isolated SONAMEs / internal pkgconfig(<name>*) deps
+# auto-requiring isolated SONAMEs, internal pkgconfig(<name>*), or EL10 empty perl(:MODULE_COMPAT_)
 %global __provides_exclude_from ^%{srcprefix}/.*$
 %global libsoname_regex <libsoname_regex>
 %if %{is_library}
 %if "%{?libsoname_regex}" != ""
-%global __requires_exclude ^(%{libsoname_regex}|pkgconfig\\(%{srcname}.*\\))$
+%global __requires_exclude ^(%{libsoname_regex}|pkgconfig\\(%{srcname}.*\\)|perl\\(:MODULE_COMPAT_.*)$
 %else
-%global __requires_exclude ^pkgconfig\\(%{srcname}.*\\)$
+%global __requires_exclude ^(pkgconfig\\(%{srcname}.*\\)|perl\\(:MODULE_COMPAT_.*)$
 %endif
 %else
 %if "%{?libsoname_regex}" != ""
-%global __requires_exclude ^(%{libsoname_regex})$
+%global __requires_exclude ^(%{libsoname_regex}|perl\\(:MODULE_COMPAT_.*)$
+%else
+%global __requires_exclude ^perl\\(:MODULE_COMPAT_.*$
 %endif
 %endif
 
