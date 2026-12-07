@@ -1,0 +1,72 @@
+# Reusable Docker Compose template for E2E integration dependencies.
+# Copy to <repo>/test/compose.yaml and customize services to match your application.
+#
+# Conventions enforced by devops/diags/e2e/docker_stack.sh:
+#   - Bind published ports on "${E2E_PUBLISH_BIND:-127.0.0.1}::<container_port>" so Docker
+#     assigns ephemeral host ports (zero collisions across parallel CI jobs/worktrees).
+#   - Apply the project E2E label so cleanup_e2e_containers / cleanup_e2e_all always catch orphans.
+#   - Define healthcheck blocks so `docker compose up -d --wait` guarantees services are warm
+#     before `go test` starts.
+#   - Put optional fixture-seeding helpers under `profiles: ["setup"]` so `up -d` skips them
+#     while `pull`, `run`, and `down --rmi all` still include them.
+
+name: ${E2E_PROJECT:-app-e2e}
+
+services:
+  # Optional one-shot fixture generator/seeder (invoked explicitly via e2e_prepare_stack hook).
+  init:
+    image: alpine:3.21
+    profiles: ["setup"]
+    labels:
+      "${E2E_LABEL:-app-e2e.e2e=true}": "true"
+    volumes:
+      - e2e-data:/e2e
+
+  # Example HTTP backend dependency
+  http:
+    image: nginx:1.27-alpine
+    labels:
+      "${E2E_LABEL:-app-e2e.e2e=true}": "true"
+    ports:
+      - "${E2E_PUBLISH_BIND:-127.0.0.1}::80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  # Example PostgreSQL database dependency
+  pg:
+    image: postgres:17-alpine
+    labels:
+      "${E2E_LABEL:-app-e2e.e2e=true}": "true"
+    ports:
+      - "${E2E_PUBLISH_BIND:-127.0.0.1}::5432"
+    environment:
+      POSTGRES_USER: "${E2E_DB_USER:-testuser}"
+      POSTGRES_PASSWORD: "${E2E_DB_PASS:-E2eTestPass2026!}"
+      POSTGRES_DB: "${E2E_DB_NAME:-testdb}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 1s
+      timeout: 3s
+      retries: 45
+
+  # Example Redis cache/queue dependency
+  redis:
+    image: redis:7-alpine
+    labels:
+      "${E2E_LABEL:-app-e2e.e2e=true}": "true"
+    ports:
+      - "${E2E_PUBLISH_BIND:-127.0.0.1}::6379"
+    command: ["redis-server", "--requirepass", "${E2E_REDIS_PASS:-E2eRedisPass2026!}"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${E2E_REDIS_PASS:-E2eRedisPass2026!}", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  e2e-data:
+    labels:
+      "${E2E_LABEL:-app-e2e.e2e=true}": "true"
