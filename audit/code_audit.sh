@@ -64,13 +64,17 @@ setup_environment() {
   AUDIT_START_TIME=$(date +%s) # Performance marker for duration analytics.
 
   # Configuration Persistence: Baseline state for audit operations.
-  TARGET_PATH="."          # Baseline directory for all audit operations.
-  PROCESS_PYTHON=true      # Flag to enable/disable Python toolset.
-  PROCESS_GENERAL=true     # Flag for language-agnostic security tools.
-  PROCESS_GOLANG=true      # Flag to enable/disable Go toolset.
-  PROCESS_NODEJS=true      # Flag to enable/disable Node.js toolset.
-  PROCESS_BASH=true        # Flag to enable/disable Bash toolset.
-  PROCESS_POWERSHELL=true  # Flag to enable/disable PowerShell toolset.
+  TARGET_PATH="."         # Baseline directory for all audit operations.
+  PROCESS_PYTHON=true     # Flag to enable/disable Python toolset.
+  PROCESS_GENERAL=true    # Flag for language-agnostic security tools.
+  PROCESS_GOLANG=true     # Flag to enable/disable Go toolset.
+  PROCESS_NODEJS=true     # Flag to enable/disable Node.js toolset.
+  PROCESS_BASH=true       # Flag to enable/disable Bash toolset.
+  PROCESS_POWERSHELL=true # Flag to enable/disable PowerShell toolset.
+  NODE_HAS_OXFMT_CFG=false
+  NODE_HAS_BIOME_CFG=false
+  NODE_HAS_ESLINT_CFG=false
+  NODE_HAS_OXLINT_CFG=false
   PROCESS_AUTO=false       # When true, script uses heuristic file detection.
   PROCESS_DETECT=false     # Diagnostic mode to verify installed binaries.
   PROCESS_EXTENDED=false   # Enables high-depth quality tools (Standalone + Extra Lints).
@@ -108,7 +112,7 @@ setup_environment() {
   # Tool Ecosystem Registries: Centralized checklists for audit tools.
   AUDIT_PYTHON_TOOLS=("bandit" "pip-audit" "pyright" "radon" "ruff" "vulture")
   AUDIT_GOLANG_TOOLS=("go" "gofumpt" "golangci-lint" "gosec" "govulncheck" "nilaway" "nilness")
-  AUDIT_NODEJS_TOOLS=("oxlint" "oxfmt" "biome" "npm" "node")
+  AUDIT_NODEJS_TOOLS=("oxlint" "oxfmt" "biome" "tsc" "pnpm" "yarn" "npm" "node")
   AUDIT_BASH_TOOLS=("shellcheck" "shfmt")
   AUDIT_POWERSHELL_TOOLS=("pwsh")
   AUDIT_GENERAL_TOOLS=("ast-grep" "grype" "semgrep" "syft" "trivy" "trufflehog")
@@ -190,8 +194,8 @@ setup_environment() {
     sanitize_session_path "${unwanted_patterns[@]}"
   fi
 
-  # Prepend local managed bin folder and append user-local tool folders.
-  export PATH="${CONF_BIN_DIR}:${PATH}:${CONF_USER_BIN}:${CONF_NPM_PREFIX}/bin"
+  # Prepend local managed bin folder and append user-local tool folders (Windows npm puts global shims in prefix root).
+  export PATH="${CONF_BIN_DIR}:${PATH}:${CONF_USER_BIN}:${CONF_NPM_PREFIX}/bin:${CONF_NPM_PREFIX}"
 
   # Go specific: Append GOPATH/bin if Go is available and GOPATH is non-empty.
   local gopath_bin
@@ -292,13 +296,28 @@ _exec_audit_tool() {
   fi
   cmd_args[0]="$cmd_bin"
 
+  local resolved_bin=""
+  resolved_bin=$(command -v "$cmd_bin" 2> /dev/null || true)
+  local -a run_env_prefix=("${MSYS_PREFIX_CMD[@]}")
+  if [ "$IS_MSYS" = true ] && [ -n "$resolved_bin" ]; then
+    local shebang=""
+    if [ -f "$resolved_bin" ]; then
+      IFS= read -r shebang < "$resolved_bin" 2> /dev/null || true
+    fi
+    # POSIX shell shims (#! scripts like pnpm, npm, node_modules/.bin/*) translate internal
+    # POSIX paths (/d/...) for Windows node.exe; disabling pathconv breaks module resolution.
+    if [[ "$shebang" == "#!"* ]] || [ "${cmd_bin##*/}" = "bash" ] || [ "${cmd_bin##*/}" = "sh" ]; then
+      run_env_prefix=(-u MSYS_NO_PATHCONV)
+    fi
+  fi
+
   echo "[TOOL] --> $label"
-  # Logic: We use env with MSYS_NO_PATHCONV=1 in MSYS environments to ensure our
-  # normalized paths (Mixed-Style) are passed exactly as intended to Windows binaries.
+  # Logic: We use env with MSYS_NO_PATHCONV=1 in MSYS environments for native Windows
+  # binaries so Mixed-Style paths are passed unchanged without double-mangling.
   if [ "$fail_on_output" = true ]; then
     local out
     local rc=0
-    out=$(env "${MSYS_PREFIX_CMD[@]}" "${cmd_args[@]}" 2>&1) || rc=$?
+    out=$(env "${run_env_prefix[@]}" "${cmd_args[@]}" 2>&1) || rc=$?
     [ -n "$out" ] && printf '%s\n' "$out"
     if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
       echo "FAIL  : $label encountered issues."
@@ -306,7 +325,7 @@ _exec_audit_tool() {
       FAILED_TOOLS_COUNT=$((FAILED_TOOLS_COUNT + 1))
     fi
   else
-    if ! env "${MSYS_PREFIX_CMD[@]}" "${cmd_args[@]}" 2>&1; then
+    if ! env "${run_env_prefix[@]}" "${cmd_args[@]}" 2>&1; then
       echo "FAIL  : $label encountered issues."
       GLOBAL_EXIT_STATUS=1
       FAILED_TOOLS_COUNT=$((FAILED_TOOLS_COUNT + 1))
@@ -821,7 +840,7 @@ resolve_context() {
         break
       fi
     done < <(find . -maxdepth "${CONF_SEARCH_DEPTH:-5}" \
-      -type d \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "__pycache__" -o -name "vendor" -o -name "dist" -o -name "build" -o -name ".tox" -o -name ".cache" \) -prune \
+      -type d \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "__pycache__" -o -name "vendor" -o -name "dist" -o -name "build" -o -name ".tox" -o -name ".cache" -o -name ".next" -o -name ".nuxt" -o -name ".output" -o -name ".svelte-kit" -o -name "coverage" \) -prune \
       -o -type f \( -name "*.py" -o -name "*.go" -o -name "go.mod" -o -name "package.json" -o -name "*.js" -o -name "*.ts" -o -name "*.jsx" -o -name "*.tsx" -o -name "*.mjs" -o -name "*.mts" -o -name "*.cjs" -o -name "*.cts" -o -name "*.vue" -o -name "*.svelte" -o -name "*.astro" -o -name "*.sh" -o -name "*.bash" -o -name "*.inc" -o -name "*.ps1" -o -name "*.psm1" -o -name "*.psd1" \) -print0 2> /dev/null)
 
     # Honor explicit ecosystem overrides when combined with --auto.
@@ -891,6 +910,68 @@ resolve_context() {
     CONF_GOLANGCI_FLAGS=()
   else
     CONF_GOLANGCI_FLAGS=(--no-config)
+  fi
+
+  # Dynamically detect Node.js formatter/linter conventions to avoid running
+  # conflicting defaults (e.g., Biome tabs/double-quotes or unconfigured Oxfmt)
+  # against ESLint/Prettier repositories (checking root, or pruned sub-packages if polyglot).
+  _scan_nodejs_cfg_dir() {
+    local dir="$1"
+    local f
+    for f in ".oxfmtrc" ".oxfmtrc.json" ".oxfmtrc.jsonc" "oxfmt.config.js" "oxfmt.config.mjs" "oxfmt.config.ts" ".prettierrc" ".prettierrc.json" ".prettierrc.yml" ".prettierrc.yaml" ".prettierrc.js" ".prettierrc.cjs" ".prettierrc.mjs" "prettier.config.js" "prettier.config.cjs" "prettier.config.mjs"; do
+      if [ -f "${dir}/${f}" ]; then
+        NODE_HAS_OXFMT_CFG=true
+        break
+      fi
+    done
+    if [ "$NODE_HAS_OXFMT_CFG" = false ] && [ -f "${dir}/package.json" ]; then
+      if grep -Eq '"(prettier|oxfmt)"[[:space:]]*:' "${dir}/package.json" 2> /dev/null; then
+        NODE_HAS_OXFMT_CFG=true
+      fi
+    fi
+
+    for f in "biome.json" "biome.jsonc"; do
+      if [ -f "${dir}/${f}" ]; then
+        if grep -Eq '"(formatter|linter|assist|organizeImports|extends|javascript|typescript|css|json)"[[:space:]]*:' "${dir}/${f}" 2> /dev/null; then
+          NODE_HAS_BIOME_CFG=true
+          break
+        fi
+      fi
+    done
+    if [ "$NODE_HAS_BIOME_CFG" = false ] && [ -f "${dir}/package.json" ]; then
+      if grep -Eq '"@biomejs/biome"[[:space:]]*:' "${dir}/package.json" 2> /dev/null; then
+        NODE_HAS_BIOME_CFG=true
+      fi
+    fi
+
+    for f in "eslint.config.js" "eslint.config.mjs" "eslint.config.cjs" "eslint.config.ts" "eslint.config.mts" "eslint.config.cts" ".eslintrc" ".eslintrc.js" ".eslintrc.cjs" ".eslintrc.json" ".eslintrc.yml" ".eslintrc.yaml"; do
+      if [ -f "${dir}/${f}" ]; then
+        NODE_HAS_ESLINT_CFG=true
+        break
+      fi
+    done
+    if [ "$NODE_HAS_ESLINT_CFG" = false ] && [ -f "${dir}/package.json" ]; then
+      if grep -Eq '"(eslint|eslintConfig)"[[:space:]]*:' "${dir}/package.json" 2> /dev/null; then
+        NODE_HAS_ESLINT_CFG=true
+      fi
+    fi
+
+    for f in ".oxlintrc.json" ".oxlintrc.jsonc" "oxlint.json"; do
+      if [ -f "${dir}/${f}" ]; then
+        NODE_HAS_OXLINT_CFG=true
+        break
+      fi
+    done
+  }
+
+  _scan_nodejs_cfg_dir "$CONF_NODEJS_TARGET"
+  if [ ! -f "${CONF_NODEJS_TARGET}/package.json" ] && [ "$NODE_HAS_OXFMT_CFG" = false ] && [ "$NODE_HAS_BIOME_CFG" = false ] && [ "$NODE_HAS_ESLINT_CFG" = false ] && [ "$NODE_HAS_OXLINT_CFG" = false ]; then
+    local sub_pkg
+    while IFS= read -r -d '' sub_pkg; do
+      _scan_nodejs_cfg_dir "$(dirname "$sub_pkg")"
+    done < <(find "$CONF_NODEJS_TARGET" -maxdepth 3 \
+      -type d \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" -o -name "dist" -o -name "build" -o -name ".next" -o -name ".nuxt" -o -name ".output" -o -name ".svelte-kit" -o -name "coverage" \) -prune \
+      -o -type f -name "package.json" -print0 2> /dev/null)
   fi
 }
 
@@ -1031,20 +1112,58 @@ run_phase_1_quality() {
 
   if [ "$PROCESS_NODEJS" = true ]; then
     echo "[Node.js]"
-    # Oxlint: Ultra-fast JavaScript/TypeScript linter with zero-config defaults.
+    local node_zero_cfg=false
+    if [ "$NODE_HAS_OXFMT_CFG" = false ] && [ "$NODE_HAS_BIOME_CFG" = false ] && [ "$NODE_HAS_ESLINT_CFG" = false ] && [ "$NODE_HAS_OXLINT_CFG" = false ]; then
+      node_zero_cfg=true
+    fi
+
+    # Oxlint: Ultra-fast JavaScript/TypeScript linter (honors .oxlintrc.json / .oxlintignore).
     local OXLINT_FIX_FLAG=""
     [ "$PROCESS_FIX" = true ] && OXLINT_FIX_FLAG="--fix"
     run_audit_tool "Oxlint Linter" oxlint "$OXLINT_FIX_FLAG" "$CONF_NODEJS_TARGET" "${CONF_OXLINT_FLAGS[@]}"
 
-    # oxfmt: Fast Prettier-compatible formatter.
-    local OXFMT_MODE_FLAG=""
-    [ "$PROCESS_FIX" = false ] && OXFMT_MODE_FLAG="--check"
-    run_audit_tool "Oxfmt Formatter" oxfmt "$OXFMT_MODE_FLAG" "$CONF_NODEJS_TARGET" "${CONF_OXFMT_FLAGS[@]}"
+    # oxfmt: Enforce Prettier/Oxfmt formatting only when configured (or on zero-config repos).
+    if [ "$NODE_HAS_OXFMT_CFG" = true ] || [ "$node_zero_cfg" = true ]; then
+      local OXFMT_MODE_FLAG=""
+      [ "$PROCESS_FIX" = false ] && OXFMT_MODE_FLAG="--check"
+      run_audit_tool "Oxfmt Formatter" oxfmt "$OXFMT_MODE_FLAG" "$CONF_NODEJS_TARGET" "${CONF_OXFMT_FLAGS[@]}" '!**/*.tpl.*'
+    else
+      echo "[INFO] Oxfmt Formatter skipped: No .oxfmtrc* or Prettier configuration detected."
+    fi
 
-    # Biome: Unified toolchain performing Linting, Formatting, and Import Sorting.
-    local BIOME_FIX_FLAG=""
-    [ "$PROCESS_FIX" = true ] && BIOME_FIX_FLAG="--write"
-    run_audit_tool "Biome Audit" biome check "$BIOME_FIX_FLAG" "$CONF_NODEJS_TARGET" "${CONF_BIOME_FLAGS[@]}"
+    # Biome: Run only when Biome rules/package are configured (or on zero-config repos).
+    if [ "$NODE_HAS_BIOME_CFG" = true ] || [ "$node_zero_cfg" = true ]; then
+      local BIOME_FIX_FLAG=""
+      [ "$PROCESS_FIX" = true ] && BIOME_FIX_FLAG="--write"
+      run_audit_tool "Biome Audit" biome check "$BIOME_FIX_FLAG" "$CONF_NODEJS_TARGET" "${CONF_BIOME_FLAGS[@]}"
+    else
+      echo "[INFO] Biome Audit skipped: No Biome formatter/linter configuration detected."
+    fi
+
+    # TypeScript: Run read-only typecheck when tsconfig.json (root or pruned sub-project) and tsc exist.
+    local -a tsconfigs=()
+    if [ -f "${CONF_NODEJS_TARGET}/tsconfig.json" ]; then
+      tsconfigs+=("${CONF_NODEJS_TARGET}/tsconfig.json")
+    else
+      local sub_tsc
+      while IFS= read -r -d '' sub_tsc; do
+        tsconfigs+=("$(format_path "$sub_tsc")")
+      done < <(find "$CONF_NODEJS_TARGET" -maxdepth 3 \
+        -type d \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" -o -name "dist" -o -name "build" -o -name ".next" -o -name ".nuxt" -o -name ".output" -o -name ".svelte-kit" -o -name "coverage" \) -prune \
+        -o -type f -name "tsconfig.json" -print0 2> /dev/null)
+    fi
+    local ts_cfg
+    for ts_cfg in "${tsconfigs[@]}"; do
+      local ts_dir
+      ts_dir=$(dirname "$ts_cfg")
+      if [ -x "${ts_dir}/node_modules/.bin/tsc" ]; then
+        run_audit_tool "TypeScript Typecheck (tsc)" "${ts_dir}/node_modules/.bin/tsc" -p "$ts_cfg" --noEmit
+      elif [ -x "./node_modules/.bin/tsc" ]; then
+        run_audit_tool "TypeScript Typecheck (tsc)" "./node_modules/.bin/tsc" -p "$ts_cfg" --noEmit
+      elif resolve_bin "tsc" > /dev/null 2>&1; then
+        run_audit_tool "TypeScript Typecheck (tsc)" tsc -p "$ts_cfg" --noEmit
+      fi
+    done
   fi
 
   if [ "$PROCESS_BASH" = true ]; then
@@ -1272,15 +1391,83 @@ run_phase_5_supply_chain() {
   fi
 
   if [ "$PROCESS_NODEJS" = true ]; then
-    # Audit via the package manager matching the actual lockfile present.
-    if [ -f "package-lock.json" ] || [ -f "npm-shrinkwrap.json" ]; then
-      run_audit_tool "NPM Audit" npm audit "${CONF_NPM_AUDIT_FLAGS[@]}"
-    elif [ -f "pnpm-lock.yaml" ]; then
-      run_audit_tool "PNPM Audit" pnpm audit --audit-level=high
-    elif [ -f "yarn.lock" ]; then
-      run_audit_tool "Yarn Audit" yarn audit --level high
+    _audit_nodejs_lockfile_dir() {
+      local dir="$1"
+      local label_suffix=""
+      [ "$dir" != "$CONF_NODEJS_TARGET" ] && [ "$dir" != "." ] && label_suffix=" ($(basename "$dir"))"
+
+      local prev_pwd
+      prev_pwd=$(pwd)
+      if ! cd "$dir"; then
+        echo "Error: Cannot enter lockfile directory '$dir'" >&2
+        return 1
+      fi
+
+      if [ -f "package-lock.json" ] || [ -f "npm-shrinkwrap.json" ]; then
+        run_audit_tool "NPM Audit${label_suffix}" npm audit "${CONF_NPM_AUDIT_FLAGS[@]}"
+      elif [ -f "pnpm-lock.yaml" ]; then
+        local pnpm_mjs=""
+        if [ "$IS_CYGWIN" = true ] || [ "$IS_MSYS" = true ]; then
+          local pnpm_real=""
+          pnpm_real=$(command -v "pnpm" 2> /dev/null || true)
+          if [ -n "$pnpm_real" ] && command -v readlink > /dev/null 2>&1; then
+            pnpm_real=$(readlink -f "$pnpm_real" 2> /dev/null || printf '%s' "$pnpm_real")
+          fi
+          if [ -n "$pnpm_real" ] && [ -f "$pnpm_real" ]; then
+            local pnpm_dir
+            pnpm_dir=$(dirname "$pnpm_real")
+            # When pnpm runs its JS fallback shell wrapper (no native binary installed), Cygwin does
+            # not translate /cygdrive/... paths before passing bin/pnpm.mjs to Windows node.exe.
+            if [ -f "$pnpm_dir/node_modules/pnpm/bin/pnpm.mjs" ] && grep -q 'exec node ' "$pnpm_dir/node_modules/pnpm/pnpm" 2> /dev/null; then
+              pnpm_mjs=$(format_path "$pnpm_dir/node_modules/pnpm/bin/pnpm.mjs")
+            fi
+          fi
+        fi
+        if [ -n "$pnpm_mjs" ] && resolve_bin "node" > /dev/null 2>&1; then
+          run_audit_tool "PNPM Audit${label_suffix}" node "$pnpm_mjs" audit --audit-level=high
+        else
+          run_audit_tool "PNPM Audit${label_suffix}" pnpm audit --audit-level=high
+        fi
+      elif [ -f "yarn.lock" ]; then
+        local yarn_ver=""
+        yarn_ver=$(yarn --version 2> /dev/null || true)
+        if [[ "$yarn_ver" == 1.* ]] || [ -z "$yarn_ver" ]; then
+          run_audit_tool "Yarn Audit${label_suffix}" yarn audit --level high
+        else
+          run_audit_tool "Yarn Audit${label_suffix}" yarn npm audit --severity high
+        fi
+      fi
+
+      cd "$prev_pwd" || return 1
+    }
+
+    # Audit via the package manager matching lockfiles at root (or pruned sub-projects in polyglot repos).
+    if [ -f "package-lock.json" ] || [ -f "npm-shrinkwrap.json" ] || [ -f "pnpm-lock.yaml" ] || [ -f "yarn.lock" ]; then
+      _audit_nodejs_lockfile_dir "."
     else
-      echo "[INFO] Node.js Audit skipped: No lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock) detected."
+      local -a lock_dirs=()
+      local lf
+      while IFS= read -r -d '' lf; do
+        local ld
+        ld=$(dirname "$lf")
+        local seen=false
+        local existing
+        for existing in "${lock_dirs[@]}"; do
+          [ "$existing" = "$ld" ] && seen=true && break
+        done
+        [ "$seen" = false ] && lock_dirs+=("$ld")
+      done < <(find "$CONF_NODEJS_TARGET" -maxdepth 3 \
+        -type d \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" -o -name "dist" -o -name "build" -o -name ".next" -o -name ".nuxt" -o -name ".output" -o -name ".svelte-kit" -o -name "coverage" \) -prune \
+        -o -type f \( -name "package-lock.json" -o -name "npm-shrinkwrap.json" -o -name "pnpm-lock.yaml" -o -name "yarn.lock" \) -print0 2> /dev/null)
+
+      if [ "${#lock_dirs[@]}" -eq 0 ]; then
+        echo "[INFO] Node.js Audit skipped: No lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock) detected."
+      else
+        local lock_dir
+        for lock_dir in "${lock_dirs[@]}"; do
+          _audit_nodejs_lockfile_dir "$lock_dir"
+        done
+      fi
     fi
   fi
 
@@ -1375,8 +1562,14 @@ prep_npm_prefix() {
     mkdir -p "$CONF_NPM_PREFIX"
   fi
   # Scope prefix to current process via NPM_CONFIG_PREFIX instead of mutating ~/.npmrc.
-  export NPM_CONFIG_PREFIX="$CONF_NPM_PREFIX"
-  export PATH="${CONF_NPM_PREFIX}/bin:${PATH}"
+  # On Cygwin convert POSIX paths for native Windows npm; Windows also installs global bins into prefix root.
+  if [ "$IS_CYGWIN" = true ]; then
+    NPM_CONFIG_PREFIX=$(format_path "$CONF_NPM_PREFIX")
+    export NPM_CONFIG_PREFIX
+  else
+    export NPM_CONFIG_PREFIX="$CONF_NPM_PREFIX"
+  fi
+  export PATH="${CONF_NPM_PREFIX}/bin:${CONF_NPM_PREFIX}:${PATH}"
 }
 
 install_python_tool() {
@@ -1404,8 +1597,10 @@ install_nodejs_tool() {
   local pkg="$1"
   echo "--> [Install/Update] Node.js tool: $pkg"
   prep_npm_prefix
-  # Appending @latest ensures version refresh
-  [[ "$pkg" != *"@"* ]] && pkg="${pkg}@latest"
+  # Appending @latest ensures version refresh for both unscoped ("pkg") and scoped ("@scope/pkg") packages.
+  if [[ "$pkg" != @*/* && "$pkg" != *"@"* ]] || [[ "$pkg" == @*/* && "${pkg#@}" != *"@"* ]]; then
+    pkg="${pkg}@latest"
+  fi
   npm install -g "$pkg"
 }
 

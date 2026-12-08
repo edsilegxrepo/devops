@@ -620,13 +620,76 @@ cp "$MOCK_BIN/biome" "$LOCAL_NODE_BIN/"
 echo " --> Verifying Update Trigger: Local (Biome)..."
 rm -f "$MARKS"/*
 PATH="$LOCAL_NODE_BIN:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --nodejs --update-only > /dev/null 2>&1
-run_test "Update: Local tool (biome) triggered npm" grep 'install -g @biomejs/biome' "$MARKS/npm.args"
+run_test "Update: Local tool (biome) triggered npm" grep 'install -g @biomejs/biome@latest' "$MARKS/npm.args"
 
 echo " --> Verifying Update Skip: Global (Ruff)..."
 rm -f "$MARKS"/*
 # We put ruff in global bin and ensure it's found there.
 PATH="$GLOBAL_MOCK_BIN:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --update-only > /dev/null 2>&1
 run_test "Update: Global tool (ruff) skipped uv" test ! -f "$MARKS/uv.args"
+
+echo " --> Verifying Node.js Config-Aware & Polyglot Behavior..."
+generate_mocks
+
+# Case A: ESLint project with bare Biome exclusion stub skips unconfigured Biome/Oxfmt
+ESLINT_WS_RAW="$TEST_ROOT_RAW/eslint_ws"
+mkdir -p "$ESLINT_WS_RAW"
+printf '{"devDependencies":{"eslint":"^10.0.0"}}\n' > "$ESLINT_WS_RAW/package.json"
+printf 'export default [];\n' > "$ESLINT_WS_RAW/eslint.config.mjs"
+printf '{"files":{"includes":["**","!*.tpl.js"]}}\n' > "$ESLINT_WS_RAW/biome.json"
+ESLINT_WS=$(format_path "$ESLINT_WS_RAW")
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$ESLINT_WS" --nodejs --run-quality > /dev/null 2>&1 || true
+run_test "Node.js Config: ESLint repo runs oxlint" test -f "$MARKS/oxlint.args"
+run_test "Node.js Config: ESLint repo skips unconfigured oxfmt" test ! -f "$MARKS/oxfmt.args"
+run_test "Node.js Config: ESLint repo skips stub biome.json" test ! -f "$MARKS/biome.args"
+
+# Case B: Active Biome config runs biome check
+BIOME_WS_RAW="$TEST_ROOT_RAW/biome_ws"
+mkdir -p "$BIOME_WS_RAW"
+printf '{"dependencies":{"@biomejs/biome":"2.6.0"}}\n' > "$BIOME_WS_RAW/package.json"
+printf '{"formatter":{"enabled":true}}\n' > "$BIOME_WS_RAW/biome.json"
+BIOME_WS=$(format_path "$BIOME_WS_RAW")
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$BIOME_WS" --nodejs --run-quality > /dev/null 2>&1 || true
+run_test "Node.js Config: Active Biome repo runs biome check" test -f "$MARKS/biome.args"
+run_test "Node.js Config: Active Biome repo skips unconfigured oxfmt" test ! -f "$MARKS/oxfmt.args"
+
+# Case C: Polyglot subdir package (frontend/tsconfig.json + frontend/pnpm-lock.yaml)
+POLY_WS_RAW="$TEST_ROOT_RAW/poly_ws"
+mkdir -p "$POLY_WS_RAW/frontend" "$POLY_WS_RAW/.next"
+printf '{}\n' > "$POLY_WS_RAW/frontend/package.json"
+printf '{}\n' > "$POLY_WS_RAW/frontend/tsconfig.json"
+touch "$POLY_WS_RAW/frontend/pnpm-lock.yaml" "$POLY_WS_RAW/.next/ignored.js"
+POLY_WS=$(format_path "$POLY_WS_RAW")
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$POLY_WS" --nodejs > /dev/null 2>&1 || true
+run_test "Node.js Polyglot: Discovers sub-project tsconfig for tsc" grep -q "tsconfig.json --noEmit" "$MARKS/tsc.args"
+run_test "Node.js Polyglot: Discovers sub-project pnpm-lock.yaml" grep -q "audit --audit-level=high" "$MARKS/pnpm.args"
+
+# Case D: Yarn Berry v4 uses 'yarn npm audit --severity high'
+YARN_BERRIES_BIN="$TEST_ROOT_RAW/yarn4_bin"
+mkdir -p "$YARN_BERRIES_BIN"
+cp "$MOCK_BIN"/* "$YARN_BERRIES_BIN/"
+cat << EOF > "$YARN_BERRIES_BIN/yarn"
+#!/bin/bash
+[ "\$1" = "--version" ] && echo "4.5.1" && exit 0
+echo "\$*" >> "$MARKS/yarn.args"
+exit 0
+EOF
+chmod +x "$YARN_BERRIES_BIN/yarn"
+YARN4_WS_RAW="$TEST_ROOT_RAW/yarn4_ws"
+mkdir -p "$YARN4_WS_RAW"
+touch "$YARN4_WS_RAW/yarn.lock"
+YARN4_WS=$(format_path "$YARN4_WS_RAW")
+rm -f "$MARKS"/*
+PATH="$YARN_BERRIES_BIN:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$YARN4_WS" --nodejs --run-supplychain > /dev/null 2>&1 || true
+run_test "Node.js Yarn v4: Uses 'yarn npm audit --severity high'" grep -q "npm audit --severity high" "$MARKS/yarn.args"
+
+# Case E: Windows npm-global prefix root is present in PATH
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$WORKSPACE" --nodejs --run-quality > /dev/null 2>&1 || true
+run_test "Node.js PATH: Includes .npm-global root alongside /bin" grep -qE "\.npm-global(:|$)" "$MARKS/oxlint.env"
 
 # 8. Final Summary
 # -----------------------------------------------------------------------------
