@@ -123,7 +123,7 @@ setup_environment() {
   CONF_BIN_DIR="${CONF_SCRIPT_ROOT}/bin"
 
   # 2. COMMON SECURITY & SAFETY TOOLS
-  CONF_SEMGREP_CONFIG="auto"                                                                                             # Rule set selection for Semgrep.
+  CONF_SEMGREP_CONFIG="p/default"                                                                                        # Rule set selection for Semgrep (explicit pack required with --metrics=off).
   CONF_SEMGREP_FLAGS=(--quiet --metrics=off)                                                                             # Suppress summary box and telemetry.
   CONF_TRUFFLEHOG_FLAGS=(--json --no-update --fail --only-verified)                                                      # Native JSON mode with non-zero exit on verified findings.
   CONF_TRIVY_FLAGS=(--severity "HIGH,CRITICAL" --exit-code 1 --scanners "vuln,misconfig,secret" --skip-version-check -q) # Flags for defense-in-depth SCA.

@@ -531,6 +531,7 @@ bash "$SCRIPT_PATH" --path "$WORKSPACE" --general --run-logic --run-detectsecret
 run_test "TruffleHog: Receives --fail flag" verify_flag_present trufflehog "--fail"
 run_test "Grype: Receives --fail-on high" verify_flag_present grype "--fail-on high"
 run_test "Semgrep: Receives --metrics=off" verify_flag_present semgrep "--metrics=off"
+run_test "Semgrep: Receives explicit p/default config" verify_flag_present semgrep "--config p/default"
 
 printf '#!/bin/bash\necho "unformatted.go"\nexit 0\n' > "$FAIL_MOCK_BIN/gofumpt"
 chmod +x "$FAIL_MOCK_BIN/gofumpt"
