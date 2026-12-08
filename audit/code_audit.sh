@@ -152,6 +152,7 @@ setup_environment() {
   GO_OPTS=(-ldflags="-s -w" -trimpath -buildmode=pie) # Hardened build flags for Go installations.
   CONF_GOFUMPT_FLAGS=(-l)                             # Go formatter gofumpt - List files to reformat.
   CONF_GOLANGCI_FLAGS=(--no-config)                   # Go Aggregate Linter golangci-lint - Forced clean state for the meta-linter.
+  CONF_GOSEC_FLAGS=(-terse)                           # Go security scanner gosec - Suppress per-file progress logs, keep results and summary.
 
   # 6. LANGUAGE-SPECIFIC: NODE.JS
   CONF_NODEJS_TARGET="."                       # Target pattern for Node.js tools.
@@ -1159,7 +1160,7 @@ run_phase_2_logic() {
 
   if [ "$PROCESS_GOLANG" = true ]; then
     # gosec: Specialized security scanner catching Go-specific vulnerabilities and unsafe patterns.
-    run_audit_tool "Gosec Security Scan" gosec "$CONF_GOLANG_TARGET_CDR"
+    run_audit_tool "Gosec Security Scan" gosec "${CONF_GOSEC_FLAGS[@]}" "$CONF_GOLANG_TARGET_CDR"
 
     if [ "$PROCESS_INSPECTION" = true ]; then
       # NilAway: Deep static analysis for detecting potential nil-pointer dereferences (panics).
