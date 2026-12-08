@@ -149,10 +149,24 @@ if [ -n "\$MARKS" ]; then
     echo "0" > "\$MARKS/$tool"
     echo "\$*" >> "\$MARKS/$tool.args"
     echo "PATH=\$PATH" >> "\$MARKS/$tool.env"
+    [ "$tool" = "npm" ] && echo "NPM_CONFIG_PREFIX=\${NPM_CONFIG_PREFIX:-}" >> "\$MARKS/$tool.env"
 fi
-# Specal case for curl | sh pipes
+# Handle curl -o <file> downloads and legacy stdout shims
 if [ "$tool" = "curl" ]; then
-    echo "echo 'Mock shim executed'"
+    out_file=""
+    prev=""
+    for a in "\$@"; do
+        if [ "\$prev" = "-o" ]; then
+            out_file="\$a"
+            break
+        fi
+        prev="\$a"
+    done
+    if [ -n "\$out_file" ]; then
+        printf '#!/bin/sh\necho "Mock shim executed"\n' > "\$out_file"
+    else
+        echo "echo 'Mock shim executed'"
+    fi
 fi
 exit 0
 EOF
@@ -444,7 +458,7 @@ echo " --> Verifying Installation Trigger: Node (NPM Prefix)..."
 rm -f "$MOCK_BIN/biome" # Simulate missing tool
 rm -f "$MARKS"/*
 PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --nodejs --install-only > /dev/null 2>&1
-run_test "Installation: npm prefix configured" grep 'config set prefix' "$MARKS/npm.args"
+run_test "Installation: npm prefix configured via NPM_CONFIG_PREFIX" grep "NPM_CONFIG_PREFIX=$HOME/.npm-global" "$MARKS/npm.env"
 run_test "Installation: npm global install called" grep 'install -g' "$MARKS/npm.args"
 
 echo " --> Verifying Installation Trigger: Golang..."
@@ -481,10 +495,13 @@ env "$OTHER_HOME_VAR=D:/$OTHER_PATTERN" PATH="$CUSTOM_DIRTY_PATH:$RESTRICTED_PAT
 # Test Case 3: Backslash Normalization & Warnings
 BACKSLASH_PATH="/usr/bin:C:\\cygwin64\\bin:E:\\Git\\bin"
 rm -f "$MARKS"/*
-# Set MSYS_HOME with backslashes to trigger potential grep warnings
-MSYS_HOME="D:\\Custom\\MSYS" PATH="$BACKSLASH_PATH:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --detect > "$TEST_ROOT_RAW/backslash.log" 2>&1 || true
+# Set MSYS_HOME with backslashes and regex metacharacters to verify literal matching
+MSYS_HOME="C:\\Program Files (x86)\\MSYS" PATH="$BACKSLASH_PATH:C:/Program Files (x86)/MSYS/bin:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --detect > "$TEST_ROOT_RAW/backslash.log" 2>&1 || true
 # Verify no grep warnings were produced
-run_test "Isolation: No stray backslash warnings" bash -c "! grep -q 'stray \\' \$TEST_ROOT_RAW/backslash.log"
+run_test "Isolation: No stray backslash or grep regex warnings" test_fails grep -Eqi 'stray \\|Trailing backslash|Unmatched|Invalid' "$TEST_ROOT_RAW/backslash.log"
+if [ "$IS_CYGWIN" = true ]; then
+  run_test "Isolation: Regex metacharacter MSYS_HOME path purged" bash -c "! grep -Fqi 'Program Files (x86)' \$MARKS/bandit.env"
+fi
 # Verify paths were purged
 if [ "$IS_CYGWIN" = true ]; then
   run_test "Isolation: Backslash paths purged" bash -c "! grep -Ei 'cygwin64|Git/bin' \$MARKS/bandit.env"
@@ -498,26 +515,90 @@ rm -f "$MARKS"/*
 PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --general --install-only > /dev/null 2>&1
 run_test "Installation: curl script called for grype/syft/trufflehog/trivy" grep "raw.githubusercontent.com" "$MARKS/curl.args"
 
-# 7. Update Lifecycle
+# 7. Failure Propagation & Remediation Regression Tests
 # -----------------------------------------------------------------------------
-echo "--> Verifying Parallel Status Integrity..."
-# We mock a failure in 'ruff' which runs in background during Phase 1
+generate_mocks
+echo "--> Verifying Audit Failure Propagation..."
+FAIL_MOCK_BIN="$TEST_ROOT_RAW/fail_bin"
+mkdir -p "$FAIL_MOCK_BIN"
+printf '#!/bin/bash\nexit 1\n' > "$FAIL_MOCK_BIN/ruff"
+chmod +x "$FAIL_MOCK_BIN/ruff"
+run_test "Failure Propagation: failing ruff exits non-zero" test_fails env PATH="$FAIL_MOCK_BIN:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --run-quality
+
+echo "--> Verifying Security & Check-Only Exit Gates..."
 rm -f "$MARKS"/*
-# Create a failing mark for ruff
-echo "1" > "$MARKS/ruff"
-# Run with --parallel
-if PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --parallel > /dev/null 2>&1; then
-  echo "TEST: Parallel Failure Propagation"
-  echo "RESULT: FAIL (Script returned 0 despite ruff failure)"
-  FAILED_TESTS=$((FAILED_TESTS + 1))
-else
-  echo "TEST: Parallel Failure Propagation"
-  echo "RESULT: PASS"
-fi
+bash "$SCRIPT_PATH" --path "$WORKSPACE" --general --run-logic --run-detectsecrets --run-supplychain > /dev/null 2>&1 || true
+run_test "TruffleHog: Receives --fail flag" verify_flag_present trufflehog "--fail"
+run_test "Grype: Receives --fail-on high" verify_flag_present grype "--fail-on high"
+run_test "Semgrep: Receives --metrics=off" verify_flag_present semgrep "--metrics=off"
 
-echo "--> Verifying Update Resilience: Local vs Global..."
+printf '#!/bin/bash\necho "unformatted.go"\nexit 0\n' > "$FAIL_MOCK_BIN/gofumpt"
+chmod +x "$FAIL_MOCK_BIN/gofumpt"
+run_test "Gofumpt: Check-only fails when files listed on stdout" test_fails env PATH="$FAIL_MOCK_BIN:$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --golang --run-quality
 
-# Restore any mocks removed by previous tests
+echo "--> Verifying CLI & Isolation Edge Cases..."
+run_test "CLI: Missing --path value rejected cleanly" test_fails bash "$SCRIPT_PATH" --path
+run_test "CLI: Missing --log value rejected cleanly" test_fails bash "$SCRIPT_PATH" --log
+run_test "CLI: Missing --pybin value rejected cleanly" test_fails bash "$SCRIPT_PATH" --pybin
+
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$WORKSPACE" --general --run-logic > /dev/null 2>&1 || true
+run_test "Isolation: --general --run-logic invokes ast-grep" test -f "$MARKS/ast-grep"
+
+PRUNE_WS_RAW="$TEST_ROOT_RAW/prune_ws"
+mkdir -p "$PRUNE_WS_RAW/node_modules/pkg" "$PRUNE_WS_RAW/.venv/lib"
+touch "$PRUNE_WS_RAW/index.js" "$PRUNE_WS_RAW/node_modules/pkg/helper.py" "$PRUNE_WS_RAW/.venv/lib/site.py"
+PRUNE_WS=$(format_path "$PRUNE_WS_RAW")
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$PRUNE_WS" --auto --run-quality > /dev/null 2>&1 || true
+run_test "Auto-Detect: Ignores .py inside node_modules and .venv" test ! -f "$MARKS/ruff"
+
+rm -f "$MOCK_BIN/vulture"
+run_test "Strict Tools: --strict-tools fails when tool missing" test_fails env PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --run-cleanup --strict-tools
+
+echo "--> Verifying Startup, Logging, Lockfiles & Selective Install..."
+run_test "Startup: --help succeeds without TEMP or go in PATH" env -u TEMP PATH="/usr/bin:/bin" bash "$SCRIPT_PATH" --help
+
+NO_PY_BIN="$TEST_ROOT_RAW/no_py_bin"
+mkdir -p "$NO_PY_BIN"
+cp "$MOCK_BIN"/* "$NO_PY_BIN/"
+rm -f "$NO_PY_BIN/python3"
+run_test "Diagnosis: --detect succeeds when python3 is missing" bash -c "PATH='$NO_PY_BIN:/usr/bin:/bin' bash '$SCRIPT_PATH' --detect --python | grep -q 'NOT FOUND'"
+
+(
+  cd "$TEST_ROOT_RAW"
+  bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --run-cleanup --log "rel_audit.log" > /dev/null 2>&1 || true
+)
+run_test "Logging: Relative --log captures resolved TARGET" grep -F "# TARGET     : $WORKSPACE" "$TEST_ROOT_RAW/rel_audit.log"
+run_test "Logging: Log file flushes final summary" grep -F "# STATUS     :" "$TEST_ROOT_RAW/rel_audit.log"
+
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$PRUNE_WS" --auto --python --run-quality > /dev/null 2>&1 || true
+run_test "Auto-Detect Override: --auto --python runs ruff without .py files" test -f "$MARKS/ruff"
+
+REQ_WS_RAW="$TEST_ROOT_RAW/req_ws"
+mkdir -p "$REQ_WS_RAW/requirements"
+touch "$REQ_WS_RAW/requirements/prod.txt" "$REQ_WS_RAW/yarn.lock"
+REQ_WS=$(format_path "$REQ_WS_RAW")
+rm -f "$MARKS"/*
+bash "$SCRIPT_PATH" --path "$REQ_WS" --python --nodejs --run-supplychain > /dev/null 2>&1 || true
+run_test "pip-audit: Discovers requirements/prod.txt" verify_flag_present pip-audit "-r requirements/prod.txt"
+run_test "Node.js SupplyChain: yarn.lock does not trigger npm audit" test ! -f "$MARKS/npm.args"
+
+generate_mocks
+rm -f "$MOCK_BIN/trufflehog" "$MOCK_BIN/trivy" "$MOCK_BIN/ruff"
+rm -f "$MARKS"/*
+PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --run-detectsecrets --install-only > /dev/null 2>&1
+run_test "Selective Install: --run-detectsecrets installs trufflehog" grep "trufflesecurity/trufflehog" "$MARKS/curl.args"
+run_test "Selective Install: --run-detectsecrets skips trivy" test_fails grep "aquasecurity/trivy" "$MARKS/curl.args"
+run_test "Selective Install: --run-detectsecrets skips python tools" test ! -f "$MARKS/uv.args"
+
+echo "--> Verifying Update Resilience: Local vs Global & Missing..."
+generate_mocks
+rm -f "$MOCK_BIN/vulture"
+rm -f "$MARKS"/*
+PATH="$RESTRICTED_PATH" bash "$SCRIPT_PATH" --path "$WORKSPACE" --python --update-only > /dev/null 2>&1
+run_test "Update: --update-only does not install missing tools" test ! -f "$MARKS/uv.args"
 generate_mocks
 
 # Setup global bin simulation
