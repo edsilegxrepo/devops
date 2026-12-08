@@ -1,7 +1,7 @@
 # Go Build Pipeline: Code Analyzers
 
 ## Application Overview and Objectives
-The **Go Build Pipeline for Code Analyzers** is an automated shell-based build system designed to compile, cross-compile, and package a curated suite of 21 essential Go development and static analysis tools.
+The **Go Build Pipeline for Code Analyzers** is an automated shell-based build system designed to compile, cross-compile, and package a curated suite of 22 essential Go development and static analysis tools.
 
 ### Core Objectives:
 *   **Automated Build Management**: Streamline the process of fetching, updating, and compiling multiple disparate tool repositories into a unified distribution.
@@ -14,38 +14,40 @@ The **Go Build Pipeline for Code Analyzers** is an automated shell-based build s
 
 ## Architecture and Design Choices
 
-### 1. Modular "Plug-and-Play" Wrappers
-Each tool is encapsulated in a dedicated shell function (e.g., `build_staticcheck`). This allows for tool-specific overrides (like custom `LDFLAGS` or extra binaries) while sharing a common core logic.
+### 1. Modular "Plug-and-Play" Wrappers & Shared Pipeline
+15 standard/parameterized tools delegate directly to the shared `buildStandardTool` pipeline (including custom `ldflag_mode` support for `gofumpt` and `golangci-lint`), while tools requiring custom cloning, patching, local-source builds, or multi-binary builds (`build_staticcheck`, `build_gopls`, `build_delve`, `build_gosec`, `build_gosanitize`, `build_nilness`, and `build_goleak`) remain dedicated `build_<tool>` functions dispatched via `build --scope ...`.
 
 ### 2. Subshell Isolation
-Tool functions are executed within subshells `(...)`. This ensures that environment variable modifications (like `PKG_NAME` or `PKG_BIN`) do not leak between builds, enabling safe parallel execution.
+Tool build pipelines execute within subshells `(...)`. This ensures that environment variable modifications (like `PKG_NAME`, `PKG_BIN`, or tool-specific `GO_OPTS`) do not leak between builds, enabling safe parallel execution.
 
 ### 3. Zig & CGO Integration
-By routing C-compilation through Zig (`zig cc`), the script bypasses traditional cross-compilation headaches. It targets `x86_64-linux-musl` for Linux to ensure binaries run on any distribution without specific GLIBC versions.
+By routing C-compilation through Zig (`zig cc`), the script bypasses traditional cross-compilation headaches. It targets `x86_64-linux-musl` for Linux and `x86_64-windows-gnu` for Windows so CGO binaries (like `dlv`) run cleanly across environments. Note that Linux targets (`linux` in `GOOS_LIST`) are compiled/staged before Windows PE targets so Cygwin/MSYS2 `mv` does not alias extensionless ELF binaries onto `.exe` files.
 
 ### 4. Process-Based Parallelism
-The script uses standard Bash job control. It backgrounds every tool build, stores their Process IDs (PIDs), and uses a monitoring loop with `wait -n` to track completion. The loop is specifically designed to capture sub-task failure statuses without triggering a global script exit.
+When `--scope` resolves to more than one tool in `build` mode, the script backgrounds each tool build, tracks their PIDs in `pid_map`, and monitors completion via `wait -n -p` on Bash 5.1+ (with a clean per-PID `wait` fallback for Bash 4.x / 5.0). When `--scope` resolves to a single tool, it runs synchronously with direct console output.
 
-### 5. Absolute Binary Tracking
-The orchestrator implements a **Location-Independent Tracking System**. Instead of relying on heuristic directory searches, every build engine (`codeBuild` and `codeInstall`) exports an absolute `PKG_BIN_PATH` upon successful compilation. This ensures that downstream functions (`pkgVersion`, `generateArchive`) always find the correct binary regardless of repository nesting depth (e.g., `gopls`).
+### 5. Absolute Binary Tracking & Fallback Discovery
+Each build engine (`codeBuild` and `codeInstall`) exports `PKG_BIN_PATH` (matching the host binary extension `${OS_EXT}`) upon compilation and verifies staged outputs via `finalizeBuiltBinaries`. Downstream helpers (`pkgVersion` and `generateArchive`) resolve the staging directory cleanly through `resolveBuildBinDir` (preferring `PKG_BIN_PATH` with relative `BUILD_HOME` fallback).
 
 ### 6. Cross-Platform Environment Detection
-The orchestrator is fully compatible with **Cygwin**, **MSYS2/Git-Bash**, and **Linux/WSL** (standalone `--deploy`, `--report-distrib`, and `--purge-distrib` run natively on Linux, while compilation requires Cygwin or MSYS2). It dynamically detects the host environment, sets `HOST_PLATFORM` (`windows` or `linux`), and resolves Windows drive prefixing:
-- **Cygwin**: Uses `/cygdrive/` (e.g., `/cygdrive/c/`), `HOST_PLATFORM=windows`.
-- **MSYS2**: Uses native roots (e.g., `/c/`), `HOST_PLATFORM=windows`.
-- **Linux**: Native POSIX paths, `HOST_PLATFORM=linux`.
+All modes (`build`, `deploy`, `diag`, `package`, and standalone maintenance) are compatible with **Cygwin**, **MSYS2/Git-Bash**, **WSL**, and **native Linux**. The script detects the host environment, sets `HOST_PLATFORM` (`windows` or `linux`), `IS_WSL`, and drive prefixing:
+- **Cygwin**: Uses `/cygdrive/` (e.g., `/cygdrive/c/`), `HOST_PLATFORM=windows`, `OS_EXT=.exe`.
+- **MSYS2**: Uses native POSIX drive roots (e.g., `/c/`), `HOST_PLATFORM=windows`, `OS_EXT=.exe`.
+- **WSL**: Detected via `WSL_DISTRO_NAME` / `WSL_INTEROP` / `/proc/version`; uses `/mnt/` (`DEFAULT_INSTALL_BASE=/mnt/f/stage/install` if `/mnt/f` exists, else `$HOME/stage/install`), `HOST_PLATFORM=linux`, `OS_EXT=""`.
+- **Native Linux**: Native POSIX paths (`DEFAULT_INSTALL_BASE=$HOME/stage/install`), `HOST_PLATFORM=linux`, `OS_EXT=""`.
 
-This dynamic resolution ensures that default staging paths remain functional regardless of the POSIX layer being used and selects the matching platform archives automatically for `--deploy <dir>`.
+This dynamic resolution selects the matching OS archive format automatically during `deploy` and `diag` (`distrib` / `binaries`) modes (`.zip` / `.exe` for Windows, `.tar.xz` / extensionless binaries for Linux) and adapts `codeInstall` paths using `go env GOHOSTOS`.
 
-### 7. Cygwin-Windows Interoperability
-To support reliable metadata extraction, the script utilizes `cygpath -w` when communicating with the Windows Go toolchain. This prevents "File Not Found" errors that occur when passing POSIX-style paths to native Windows binaries.
+### 7. Cygwin/WSL-Windows Interoperability
+For `go version -m` metadata inspection (`pkgVersion meta` and `queryBinaryVersion` via `toHostToolchainPath`), the script converts POSIX paths via `cygpath -w` (Cygwin/MSYS2) or `wslpath -w` (when invoking Windows `go.exe` from WSL) so Windows Go binaries receive valid paths.
 
-### 8. Bash Strict Mode & Hardening
-To ensure enterprise-grade reliability, the script implements "Bash Strict Mode" (`set -euo pipefail`). This enforces immediate abortion on unhandled errors and ensures that failures in parallel subshells are correctly detected.
+### 8. Bash Strict Mode, Instance Locking, & Hardening
+The script runs under `set -euo pipefail`, cleans up orphaned background jobs and lock directories via `EXIT`/`INT`/`TERM` traps, and acquires an atomic directory lock (`LOCK_DIR`) before any mutating operation (`build`, `deploy`, `package`, `--clean-cache`, or `--purge-distrib`; read-only `diag` does not require locking).
 
-### 9. Defensive Variable Management
-*   **Immutability**: Critical configuration constants (paths, host platform, Zig toolchain, compiler strings) are declared as `readonly` to prevent accidental mutation during the parallel execution phase. Configurable directories (`INSTALL_BASE`, `COMPILE_BASE`, `DISTRIB_BASE`, and optional `DEPLOY_DIR`), `ZIG_BIN`/`CC_*`, and `DO_FLATTEN` resolve via CLI flags, environment variables, or built-in defaults, canonicalize via `cygpath -u` and `realpath -m`, pass safety validation against filesystem/system/drive roots and overlapping workspaces, and lock as `readonly` prior to execution.
-*   **Safe Expansion**: All variable accesses use defensive expansion (e.g., `${VAR:-}`) to maintain stability under `nounset` conditions, especially for optional function arguments and environment metadata.
+### 9. Defensive Variable & Path Management
+*   **Immutability**: Critical configuration constants (platform, `IS_WSL`, `DEFAULT_INSTALL_BASE`, `DEFAULT_DEPLOY_DIR_WINDOWS="d:/dev/ci-tools"`, `DEFAULT_DEPLOY_DIR_LINUX="/u01/tools"`, `DEFAULT_PACKAGE_BASE`, `DEFAULT_ZIG_BIN`, Zig compiler strings) and resolved runtime directories (`INSTALL_BASE`, `COMPILE_BASE`, `DISTRIB_BASE`, `DEPLOY_DIR`, `PACKAGE_BASE`, `DO_FLATTEN`, `DO_DEPLOY_MANIFEST`, `DO_PKG_PURGE`) are declared `readonly` before execution.
+*   **Validation**: Paths canonicalize via `cygpath -u` (Cygwin/MSYS2), `wslpath -u` (Windows drive paths in WSL), and `realpath -m`, reject traversal (`..`) and filesystem/system/drive roots (`/`, `/cygdrive/<x>`, `/mnt/<x>`, `/<x>` via `validateBasePath`), and enforce non-overlapping workspaces (`assertDisjointPaths`) for mutating `build`, maintenance, `deploy`, and `package` runs (read-only `diag` validates roots via `validateBasePath` without rejecting nested inspection paths). In `deploy` mode, archive member paths are validated to be flat and free of `..` or path separators before extraction.
+*   **Safe Expansion**: Variable accesses use defensive parameter expansion (e.g., `${VAR:-}`) to remain safe under `set -u`.
 
 ---
 
@@ -53,55 +55,55 @@ To ensure enterprise-grade reliability, the script implements "Bash Strict Mode"
 
 ### Operational Flow Diagram
 ```mermaid
-graph TD
-    Start(["Execute Script"]) --> ParseArgs["Parse CLI Arguments"]
-    ParseArgs --> HelpCheck{"--help or invalid arg?"}
-    HelpCheck -- Yes --> ShowHelp["Display Help & Exit 1"]
-    HelpCheck -- No --> Validate["Canonicalize Paths, Validate Roots/Overlap, Resolve Zig & Lock readonly"]
-    Validate --> Maint["Pre-Execution Maintenance (--clean-cache / --purge-distrib / --report-distrib / standalone --deploy)"]
-    Maint --> MaintOnly{"Standalone mode (no build target)?"}
-    MaintOnly -- Yes --> ExitMaint(["Exit (0 on success, 1 on deploy error)"])
-    MaintOnly -- No --> BuildGuards["Verify Windows Build Host & GOPATH"]
-    BuildGuards --> ActionType
+flowchart TD
+    Start(["Execute Script"]) --> ParseArgs["Parse CLI Arguments (--flag=val normalized)"]
+    ParseArgs --> CliErr{"Invalid CLI arg?"}
+    CliErr -- Yes --> ExitErr["Print Error/Hint & Exit 1"]
+    CliErr -- No --> HelpReq{"--help or -h?"}
+    HelpReq -- Yes --> ShowHelp0["Display Help & Exit 0"]
+    HelpReq -- No --> ValidatePaths["Normalize Paths, Assert Disjoint/Safe, Validate Modes & --report-type"]
 
-    subgraph ExecutionPhase ["Execution Phase (Parallel vs Single)"]
-        ActionType{"build_all or single?"}
-        ActionType -- build_all --> LaunchAll["Launch all build_* functions in background"]
-        ActionType -- single --> LaunchOne["Execute specific build_* function"]
-        
-        LaunchAll --> Monitor["PID Monitoring Loop (wait -n)"]
-        LaunchOne --> RepoPrep["repoPrep: Purge Prior Tool Artifacts, Clone & Version"]
-        
-        RepoPrep --> Analysis["codeAnalysis: Tidy, Format, Vet"]
-        Analysis --> Compile["codeBuild / codeInstall: Multi-OS Compilation"]
-        Compile --> Archive["generateArchive: tar.xz to DISTRIB_BASE (flat default) or DISTRIB_BASE/<tool>/ (--no-flatten)"]
-    end
+    ValidatePaths --> ModeBranch{"Selected Mode?"}
+    ModeBranch -- None + No Maint Flags --> ShowHelp1["Display Help & Exit 1"]
+    ModeBranch -- Maintenance Only --> MaintExec["Acquire Lock -> cleanCache / purgeDistrib -> Exit 0"]
+    ModeBranch -- diag --> DiagExec["reportDistrib / reportBinaries / reportPackages (--report-type, --scope) -> Exit 0"]
+    ModeBranch -- deploy --> DeployExec["Acquire Lock -> deployDistrib (Windows .zip / Linux .tar.xz) -> Exit"]
+    ModeBranch -- package --> PackageExec["Acquire Lock -> packageDistrib (<tool>-<ver>-win-lnx.zip) -> Exit"]
+    ModeBranch -- build --> ScopeResolve["Resolve --scope Tools & Acquire Lock -> Optional cleanCache / purgeDistrib"]
 
-    Archive --> Cleanup["Purge Staged Binaries"]
-    Monitor --> Results["Report Success/Failure, Optional --report-distrib & Optional --deploy"]
-    Cleanup --> Results
-    Results --> End(["Conclusion: Exit with Failure Count"])
+    ScopeResolve --> BuildGuards["Verify Build Tools (go, git, tar, zip), GOPATH & Zig"]
+    BuildGuards --> ToolCount{"Resolved tools > 1?"}
+
+    ToolCount -- "Yes (Parallel)" --> LaunchPar["Launch build_<tool> Subshells -> wait -n -p Loop"]
+    ToolCount -- "No (Single)" --> LaunchSync["Run Single build_<tool> Synchronously"]
+
+    LaunchSync --> PipeSteps["repoPrep -> goUpdateModules -> codeAnalysis -> codeBuild / codeInstall -> generateArchive (.zip & .tar.xz)"]
+    PipeSteps --> Summary["Print Timing/Pass Summary"]
+    LaunchPar --> Summary
+    Summary --> End(["Exit with FAILURE_COUNT"])
 ```
 
 ### Data Sequence
-1.  **Ingress**: The script clones the source code from remote repositories into `COMPILE_BASE` (default: `<INSTALL_BASE>/compile`).
-2.  **Metadata generation**: Git tags and commit hashes are transformed into a `PKG_VER` identifier.
-3.  **Transformation**: Source code is processed by the Go compiler. If CGO is enabled, Zig acts as the linker.
-4.  **Egress**: Binary artifacts are bundled with OS-specific extensions (`.exe` for Windows) and written directly to `DISTRIB_BASE` (default: `<INSTALL_BASE>/distrib`) as compressed `.tar.xz` archives by default (flat layout), or grouped into per-tool subdirectories when `--no-flatten` is specified.
-5.  **Deployment (Optional)**: When `--deploy <dir>` is passed, platform-matching archives (`windows-amd64` or `linux-amd64`) in scope are verified and extracted directly into `<dir>`.
+1.  **Ingress**: `build` mode clones tool repositories into `COMPILE_BASE` (default: `<INSTALL_BASE>/compile`), copies local tool sources (`gosanitize` from `build_tasks/gosanitize`), or queries remote module metadata (`NOCLONE` for `nilness`).
+2.  **Metadata generation**: Git tags and short commit hashes are combined into a `PKG_VER` identifier, with bare date/numeric versions (`YYYYMMDD`) normalized with a leading `v` (`normalizeVersionTag`, e.g., `v20261117-7ff1400`).
+3.  **Transformation**: Modules are updated (`go get -u ./...`) and tidied, then cross-compiled for `linux` and `windows` (`amd64`), routing CGO through Zig when needed.
+4.  **Egress**: Binaries are packaged as `.zip` (`zip -9 -q`) for Windows and `.tar.xz` (`tar -Jcf`) for Linux in `DISTRIB_BASE` (default: `<INSTALL_BASE>/distrib`, flat layout by default or per-tool subdirectories with `--no-flatten`).
+5.  **Deployment (`deploy` mode)**: Auto-detects `HOST_PLATFORM` (`windows` -> `.zip`, `linux` -> `.tar.xz`), reads the newest matching archives per scoped tool from `DISTRIB_BASE` (default: `<DRIVE_PREFIX>/f/stage/install/distrib`), validates archive members, extracts binaries into `DEPLOY_DIR` (via `--install-base`, defaulting to `d:/dev/ci-tools` on Windows or `/u01/tools` on Linux), and optionally records SHA-256 digests in `.gobuild_deployed.tsv` when `--deploy-manifest` is passed (disabled by default).
+6.  **Diagnostics (`diag` mode)**: Inspects archive versions in `DISTRIB_BASE` (`--report-type distrib`), installed binary versions sorted ascending in `DEPLOY_DIR` (`--report-type binaries`, aligning binaries to matching `DISTRIB_BASE` archives—or `.gobuild_deployed.tsv` if present—via SHA-256 with native version fallback), combined repository bundles in `PACKAGE_BASE` (`--report-type package`, summarizing inner platform archives and defaulting to `DEFAULT_PACKAGE_BASE` unless overridden by `--package-base` or `--install-base` when `--report-type package`), or all three (`--report-type all`, default) filtered by `--scope`.
+7.  **Combined Repository Packaging (`package` mode)**: Indexes the newest Linux (`.tar.xz`) and Windows (`.zip`) archives per scoped tool from `DISTRIB_BASE`, strips any leading `v` and trailing `-<githash>` from the archive version, writes a store-mode outer bundle `<tool>-<ver>-<win-lnx|win|lnx>.zip` containing `bin/<archive>` into `PACKAGE_BASE` (via `--install-base`, defaulting to `n:/softlib/software/public/devel/go/go-citools` on Windows), overwriting any pre-existing target `.zip`, and by default (`--purge`) removes older `.zip` bundles for each packaged tool so only the most recent remains (disable with `--no-purge`).
 
 ---
 
 ## Go Utilities Details
 The following table provides a high-level summary of the tools included in this pipeline:
 
-| Tool (21) | Repo URL | Short Description | Recommended Command |
+| Tool (22) | Repo URL | Short Description | Recommended Command |
 | :--- | :--- | :--- | :--- |
 | **TYPE: FORMATTING & STYLE (4)** | | | |
 | **gofumpt** | github.com/mvdan/gofumpt | Stricter, more opinionated Go formatter | `gofumpt -w -extra .` |
 | **gocritic** | github.com/go-critic/go-critic | Finds stylistic and performance micro-bugs | `gocritic check ./...` |
 | **goconst** | github.com/jgautheron/goconst | Finds repeated strings to make constants | `goconst -min-occurrences 3 ./...` |
-| **go-mnd** | github.com/tommy-muehle/go-mnd | Detects magic numbers (unnamed constants) | `mnd ./...` |
+| **go-mnd** (`--scope gomnd`) | github.com/tommy-muehle/go-mnd | Detects magic numbers (unnamed constants) | `mnd ./...` |
 | **TYPE: STATIC ANALYSIS & LINTING (7)** | | | |
 | **golangci-lint** | github.com/golangci/golangci-lint | Fast, parallel runner for dozens of linters | `golangci-lint run ./...` |
 | **staticcheck** | github.com/dominikh/go-tools | Advanced static analysis with all checks | `staticcheck ./...` |
@@ -110,20 +112,21 @@ The following table provides a high-level summary of the tools included in this 
 | **gocyclo** | github.com/fzipp/gocyclo | Measures cyclomatic complexity of functions | `gocyclo -over 15 .` |
 | **interfacebloat** | github.com/sashamelentyev/interfacebloat | Flags interfaces with too many methods | `interfacebloat -max 5 ./...` |
 | **copyloopvar** | github.com/karamaru-alpha/copyloopvar | Detects loop variable pointer issues | `copyloopvar ./...` |
-| **TYPE: SECURITY & VULNERABILITY (2)** | | | |
+| **TYPE: SECURITY & VULNERABILITY (3)** | | | |
 | **govulncheck** | github.com/golang/vuln | Official vulnerability scanner for Go code | `govulncheck ./...` |
 | **gosec** | github.com/securego/gosec | Inspects source code for security problems | `gosec ./...` |
+| **gosanitize** | local ([build_tasks/gosanitize](gosanitize/)) | Strips & inspects ELF/PE Go `buildinfo` metadata | `gosanitize -diag <binary>` |
 | **TYPE: TESTING & PERFORMANCE (3)** | | | |
 | **mockery** | github.com/vektra/mockery | Generates type-safe mocks for interfaces | `mockery --all` |
-| **goleak** | github.com/uber-go/goleak | Verifies no Goroutines are leaked in tests | (Library Use Only) |
+| **goleak** (`goleak`) | github.com/uber-go/goleak | Verifies no Goroutines are leaked in tests (library only; skipped on `deploy`) | (Library Use Only) |
 | **benchstat** | github.com/golang/perf | Computes statistics about Go benchmarks | `benchstat old.txt new.txt` |
 | **TYPE: DEVELOPMENT & VISUALIZATION (4)** | | | |
 | **gopls** | go.googlesource.com/tools | Official Go Language Server (IDE logic) | `gopls check ./...` |
 | **delve (dlv)** | github.com/go-delve/delve | The standard debugger for the Go language | `dlv debug ./main.go` |
-| **go-callvis** | github.com/ondrajz/go-callvis | Interactive graph visualization of Go code | `go-callvis ./...` |
+| **go-callvis** (`--scope gocallvis`) | github.com/ondrajz/go-callvis | Interactive graph visualization of Go code | `go-callvis ./...` |
 | **impl** | github.com/josharian/impl | Generates method stubs for interfaces | `impl 'r *Receiver' io.Reader` |
 | **TYPE: ASSET MANAGEMENT (1)** | | | |
-| **go.rice** | github.com/GeertJohan/go.rice | Embeds static assets into Go binaries | `rice embed-go` |
+| **go.rice** (`--scope gorice`) | github.com/GeertJohan/go.rice | Embeds static assets into Go binaries | `rice embed-go` |
 
 ---
 
@@ -249,7 +252,13 @@ The following table provides a high-level summary of the tools included in this 
 *   **Functionality**: Identifies places in your code where a reference to a loop variable is taken (e.g., in a goroutine or closure), which often leads to unexpected behavior in older Go versions or complex logic.
 *   **How to use**: Run `copyloopvar ./...` to scan your project.
 
-### 21. goleak
+### 21. gosanitize
+*   **Objectives**: Strip Go `buildinfo` metadata from ELF/PE binaries and inspect binary hardening/linkage cleanly without `objcopy`, `readelf`, or `ldd`.
+*   **Core Components**: `gosanitize` binary (built from local [build_tasks/gosanitize](gosanitize/)).
+*   **Functionality**: Uses Go standard library ELF/PE parsers (`debug/elf`, `debug/pe`) for in-place buildinfo zeroing (`-remove-buildinfo`) and binary diagnostics (`-diag`, `-json`), stamped with `main.version` (`-version`).
+*   **How to use**: Run `gosanitize -diag <binary>` to inspect binary hardening/metadata or `gosanitize -remove-buildinfo <binary>` to strip buildinfo.
+
+### 22. goleak
 *   **Objectives**: Verify that no Goroutines are leaked during test execution.
 *   **Core Components**: Integration reference (Library only).
 *   **Functionality**: Unlike the other tools, `goleak` is not a standalone binary but a library you import into your `_test.go` files to check for leaked goroutines after tests finish.
@@ -261,36 +270,52 @@ The following table provides a high-level summary of the tools included in this 
 
 | Category | Component | Purpose |
 | :--- | :--- | :--- |
-| **Runtime** | `bash` | Script execution environment. |
-| **Compiler** | `go` | Primary Go toolchain (1.20+ recommended). |
-| **Workspace** | `GOPATH` | Must be defined in the environment for `go install` operations. |
+| **Runtime** | `bash` | Script execution environment (Bash 5.1+ uses `wait -n -p`; Bash 4.x / 5.0 uses per-PID `wait` fallback). |
+| **Compiler** | `go` | Primary Go toolchain (1.21+ recommended). |
+| **Workspace** | `GOPATH` | Automatically falls back to `go env GOPATH` in `build` mode when `GOPATH` is unset. |
 | **Cross-Compiler** | `zig` | C compiler for statically linked CGO builds. |
 | **Version Control**| `git` | Repository cloning and version metadata. |
-| **Utilities** | `tar`, `xz` | Packaging and compression. |
-| **Utilities** | `nproc` | CPU core detection for build optimization. |
-| **Utilities** | `cygpath`, `realpath` | Cross-platform path conversion and canonicalization (`coreutils`). |
-| **Environment** | `Cygwin`, `MSYS2/Git-Bash`, or `Linux` | Cygwin/MSYS2 required for compiling; Linux also supported for standalone `--deploy`, `--report-distrib`, and `--purge-distrib`. |
+| **Utilities** | `zip`, `unzip` | Packaging (`.zip`, `zip -9 -q`), combined repository bundling (`package`, `zip -0 -r -q`), archive inspection (`diag`, `unzip -Z1`), and extracting Windows archives (`deploy`). |
+| **Utilities** | `tar`, `xz` | Packaging (`.tar.xz`, `tar -Jcf`) and extracting Linux archives. |
+| **Utilities** | `nproc` / `getconf` | CPU core detection for `GO_JOBS` parallelism calculation. |
+| **Utilities** | `cygpath`, `wslpath`, `realpath`, `sha256sum` | Cross-platform path conversion, canonicalization, and binary version alignment (`coreutils`). |
+| **Environment** | `Cygwin`, `MSYS2/Git-Bash`, `WSL`, or `Linux` | All modes (`build`, `deploy`, `diag`, `package`, and maintenance) are supported across Cygwin, MSYS2, WSL, and native Linux. |
 
 ---
 
-## Command Line Arguments
+## Command Line Arguments & Modes
+
+### Modes (Mutually Exclusive)
+
+| Mode | Description |
+| :--- | :--- |
+| `build` | Compiles, cross-compiles (`linux` & `windows`), and archives tools selected by `--scope` (default: `all`). Cannot be combined with `deploy`, `diag`, or `package`. |
+| `deploy` | Standalone OS-aware deployment mode. Detects `HOST_PLATFORM` (`windows` `.zip` / `linux` `.tar.xz`), reads the newest matching archives from `--distrib-base`, and extracts binaries selected by `--scope` into `--install-base` (default: `d:/dev/ci-tools` on Windows, `/u01/tools` on Linux). Cannot be combined with `build`, `diag`, `package`, `--clean-cache`, or `--purge-distrib`. |
+| `diag` | Standalone diagnostics and reporting mode. Uses `--report-type` (`distrib`, `binaries`, `package`, or `all`) and `--scope` to report archive versions in `--distrib-base`, installed binary versions in `--install-base`, and/or combined bundle archives in `--package-base`. Cannot be combined with `build`, `deploy`, `package`, `--clean-cache`, or `--purge-distrib`. |
+| `package` | Standalone combined repository packaging mode. Reads the newest Linux (`.tar.xz`) and Windows (`.zip`) archives for each tool selected by `--scope` from `--distrib-base`, strips leading `v` and trailing git commit hashes from the version, and writes `<tool>-<ver>-win-lnx.zip` (or `-win.zip` / `-lnx.zip` if only one platform archive exists) with inner archives under `bin/` into `--install-base` (default: `n:/softlib/software/public/devel/go/go-citools` on Windows, `${DRIVE_PREFIX}/n/softlib/software/public/devel/go/go-citools` on WSL if mounted, else `$HOME/stage/package`). By default (`--purge`), older bundles for each packaged tool are deleted after creating the new one (pass `--no-purge` to retain them). Cannot be combined with `build`, `deploy`, `diag`, `--clean-cache`, or `--purge-distrib`. |
+
+### Options
 
 | Argument | Description | Type | Default |
 | :--- | :--- | :--- | :--- |
-| `--help` | Displays the help menu and list of available targets. | Flag | N/A |
-| `--clean-cache` | Clears the Zig global cache and Go build cache before building. | Flag | N/A |
-| `--purge-distrib` | Deletes Go analyzer distribution artifacts (both per-tool subdirectories and flat `.tar.xz` archives for known `MASTER_TOOLS`, leaving unrelated files in shared directories untouched). | Flag | N/A |
-| `--report-distrib` | Generates a formatted table of all currently compiled binaries (scans both tree and flat layouts). | Flag | N/A |
-| `--flatten` | Places all generated `.tar.xz` archives directly inside `DISTRIB_BASE` (default behavior; kept for explicit invocations). | Flag | `true` |
-| `--no-flatten` | Groups generated `.tar.xz` archives into per-tool `<DISTRIB_BASE>/<tool>/` subdirectories instead of a flat directory. | Flag | `false` |
-| `--install-base <dir>` | Overrides base root directory (`--install-base <dir>` or `--install-base=<dir>`, or `INSTALL_BASE` env var). Re-roots both `COMPILE_BASE` and `DISTRIB_BASE` unless explicitly overridden. | Option | `<DRIVE_PREFIX>/f/stage/install` |
-| `--compile-base <dir>` | Overrides temporary clone and build workspace (`--compile-base <dir>` or `--compile-base=<dir>`, or `COMPILE_BASE` env var). | Option | `<INSTALL_BASE>/compile` |
-| `--distrib-base <dir>` | Overrides destination directory for compiled `.tar.xz` archives (`--distrib-base <dir>` or `--distrib-base=<dir>`, or `DISTRIB_BASE` env var). | Option | `<INSTALL_BASE>/distrib` |
-| `--zig-bin <file>` | Overrides Zig binary path for CGO cross-compilation (`--zig-bin <file>` or `--zig-bin=<file>`, or `ZIG_BIN` env var). | Option | `zig` in `PATH`, else `d:/dev/zig/zig` |
-| `--deploy <dir>` | Automatically extracts compiled binaries in scope matching the detected host platform (`windows-amd64` or `linux-amd64`) into `<dir>` (`--deploy <dir>` or `--deploy=<dir>`). Works standalone (optionally with `--scope`) or combined with a build target. | Option | N/A |
-| `--scope <list>` | Restricts maintenance or standalone deployment (`--deploy`) to a comma-separated list (e.g., `gosec,golangci-lint`) or wildcard pattern (e.g., `go*`) of packages (`--scope <list>` or `--scope=<list>`). | Option | N/A |
-| `build_all` | Compiles all 21 targets concurrently in parallel mode. | Target | N/A |
-| `build_<name>` | Build a specific tool (e.g., `build_gofumpt`, `build_nilaway`). | Target | N/A |
+| `--help`, `-h` | Displays usage help and available `--scope` tools, then exits `0`. | Flag | N/A |
+| `--scope <all\|pkg1,pkg2>` | Filters tools for `build`, `deploy`, `diag`, `package`, or `--purge-distrib` (`--scope <val>` or `--scope=<val>`). Supports comma-separated names and quoted shell wildcards (e.g., `"go*,staticcheck"`). | Option | `all` |
+| `--report-type <type>` | Selects diagnostic output in `diag` mode (`--report-type <val>` or `--report-type=<val>`): `distrib` (archive versions), `binaries` (installed binary versions), `package` (combined bundle versions), or `all` (all three). | Option | `all` |
+| `--clean-cache` | Clears the Zig cache directory and Go build cache (`build` or standalone maintenance only). | Flag | N/A |
+| `--purge-distrib` | Deletes distribution artifacts (both `<DISTRIB_BASE>/<tool>/` subdirs and flat `.zip` / `.tar.xz` archives) for scoped tools (`build` or standalone maintenance only). | Flag | N/A |
+| `--flatten` | Places all generated archives directly inside `DISTRIB_BASE`. | Flag | `true` |
+| `--no-flatten` | Groups generated archives into `<DISTRIB_BASE>/<tool>/` subdirectories. | Flag | `false` |
+| `--deploy-manifest` | Opt-in for `deploy` mode: writes/updates `.gobuild_deployed.tsv` with deployed binary SHA-256 digests in `DEPLOY_DIR`. | Flag | `false` |
+| `--purge` | Removes older `.zip` bundles for each tool successfully packaged in `package` mode, keeping only the newest bundle. | Flag | `true` (`package`) |
+| `--no-purge` | Keeps existing older `.zip` bundles alongside newly created ones in `package` mode. | Flag | `false` |
+| `--install-base <dir>` | In `build`/maintenance: overrides base staging directory (re-rooting default `COMPILE_BASE` and `DISTRIB_BASE`). In `deploy`/`diag` modes: sets installed binaries directory `DEPLOY_DIR` (or `PACKAGE_BASE` when `diag --report-type package`). In `package` mode: sets combined `.zip` bundle destination directory `PACKAGE_BASE`. | Option | Build: `<DRIVE_PREFIX>/f/stage/install` (`$HOME/stage/install` on native Linux); Deploy/Diag: `d:/dev/ci-tools` (Win) / `/u01/tools` (Linux/WSL); Package: `n:/softlib/software/public/devel/go/go-citools` (Win) / `${DRIVE_PREFIX}/n/softlib/...` (WSL) / `$HOME/stage/package` (Linux) |
+| `--compile-base <dir>` | Overrides temporary clone and build workspace (unused in `deploy`, `diag`, and `package` modes). | Option | `<INSTALL_BASE>/compile` |
+| `--distrib-base <dir>` | Output archive folder in `build` mode; input archive folder in `deploy`, `diag`, and `package` modes (independent of `--install-base` override). | Option | `<DEFAULT_INSTALL_BASE>/distrib` (`deploy`/`diag`/`package`) or `<INSTALL_BASE>/distrib` (`build`) |
+| `--package-base <dir>` | Overrides combined bundles inspection directory `PACKAGE_BASE` in `diag` mode (usable standalone or alongside `--install-base` in `diag --report-type all`; rejected outside `diag`). | Option | `n:/softlib/software/public/devel/go/go-citools` (Win) / `${DRIVE_PREFIX}/n/softlib/...` (WSL) / `$HOME/stage/package` (Linux) |
+| `--zig-bin <file>` | Overrides Zig binary path for CGO builds. | Option | `zig` in `PATH`, else `d:/dev/zig/zig` (Win), `/mnt/d/dev/zig/zig` (WSL if present), or `zig` (Linux) |
+
+> [!NOTE]
+> Legacy targets (`build_all`, `build_<name>`), `--deploy`, and `--report-distrib` have been removed. Passing them fails with a CLI hint pointing to `build --scope ...` or `diag --report-type distrib`.
 
 ---
 
@@ -298,93 +323,118 @@ The following table provides a high-level summary of the tools included in this 
 
 ### 1. Build the entire suite in parallel
 ```bash
-./gobuild_code-analyzers.sh build_all
+./gobuild_code-analyzers.sh build
+# or explicitly:
+./gobuild_code-analyzers.sh build --scope all
 ```
 
-### 2. Build a specific tool (e.g., Staticcheck)
+### 2. Build a single tool synchronously (e.g., Staticcheck)
 ```bash
-./gobuild_code-analyzers.sh build_staticcheck
+./gobuild_code-analyzers.sh build --scope staticcheck
 ```
 
 ### 3. Fresh build with cache cleanup
 ```bash
-./gobuild_code-analyzers.sh --clean-cache build_all
+./gobuild_code-analyzers.sh --clean-cache build --scope all
 ```
 
-### 4. Purge distribution and rebuild a specific tool
+### 4. Purge distribution and rebuild selected tools in parallel
 ```bash
-./gobuild_code-analyzers.sh --purge-distrib build_gosec
+./gobuild_code-analyzers.sh --purge-distrib build --scope "gosec,golangci-lint,staticcheck"
 ```
 
-### 5. Generate a comprehensive distribution report
+### 5. Diagnostics Reporting (`diag` mode)
+Inspect archive versions, installed binary versions, combined repository bundles, or all three (defaults to `--report-type all` and `--scope all`):
 ```bash
-./gobuild_code-analyzers.sh --report-distrib
+# Report archive versions (--distrib-base), installed binary versions (--install-base), and packaged bundles (--package-base)
+./gobuild_code-analyzers.sh diag --report-type all
+
+# Report only compiled archive versions for wildcard scope
+./gobuild_code-analyzers.sh diag --report-type distrib --scope="go*,nil*"
+
+# Report only installed binary versions in a custom directory
+./gobuild_code-analyzers.sh diag --report-type binaries --install-base=d:/dev/ci-tools --scope="gosec,nilness"
+
+# Report combined repository bundles (defaults to n:/softlib/software/public/devel/go/go-citools, overridable via --package-base or --install-base)
+./gobuild_code-analyzers.sh diag --report-type package --package-base=n:/softlib/software/public/devel/go/go-citools --scope="gosec,benchstat"
 ```
 
-### 6. Targeted Maintenance using --scope (Wildcard Support)
-The `--scope` flag allows you to run maintenance tasks on a specific subset of tools without triggering a build. It supports standard shell wildcards (`*`), enabling you to target groups of tools easily.
+### 6. Targeted Cache/Distrib Cleanup using `--scope` (Wildcard Support)
+The `--scope` flag targets a subset of tools for `--purge-distrib` without triggering a build. Standard shell wildcards (`*`) are supported.
 
 > [!NOTE]
-> When using wildcards, ensure the scope string is quoted (e.g., `--scope="go*"`) to prevent the shell from expanding the pattern against local files.
+> When using wildcards, quote the scope string (e.g., `--scope="go*"`) so your shell does not expand patterns against local files.
 
-*   **Report specific tools with wildcards**:
-    ```bash
-    ./gobuild_code-analyzers.sh --report-distrib --scope="go*,nil*"
-    ```
 *   **Purge specific tool distribution**:
     ```bash
     ./gobuild_code-analyzers.sh --purge-distrib --scope=staticcheck
     ```
-*   **Combined maintenance**:
+*   **Purge multiple scoped tools and clean build caches**:
     ```bash
-    ./gobuild_code-analyzers.sh --purge-distrib --report-distrib --scope=gopls,mockery
+    ./gobuild_code-analyzers.sh --clean-cache --purge-distrib --scope="gopls,mockery"
     ```
 
 ### 7. Custom Portable Directories and Output Layout
-Stage all compiled archives flatly (default) into a custom release folder while using a fast scratch drive for cloning and compiling:
+Stage compiled archives flatly (default) into a custom release folder while using a fast scratch drive for cloning and compiling:
 ```bash
-./gobuild_code-analyzers.sh --compile-base=d:/scratch/compile --distrib-base=f:/stage/upload/pending build_all
+./gobuild_code-analyzers.sh --compile-base=d:/scratch/compile --distrib-base=f:/stage/upload/pending build --scope all
 ```
 Or re-root the entire staging hierarchy using `--install-base` and opt into per-tool subdirectories with `--no-flatten`:
 ```bash
-./gobuild_code-analyzers.sh --no-flatten --install-base=/d/dev/go-analyzers-stage build_staticcheck
+./gobuild_code-analyzers.sh --no-flatten --install-base=/d/dev/go-analyzers-stage build --scope staticcheck
 ```
 
-### 8. Automated Platform-Aware Deployment (--deploy)
-Extract all compiled binaries matching the current OS (`windows-amd64` on Cygwin/MSYS2, `linux-amd64` on Linux) into a target `PATH` folder:
+### 8. Standalone OS-Aware Deployment (`deploy` mode)
+Extract the newest archives matching the detected OS (`windows-amd64` `.zip` on Cygwin/MSYS2, `linux-amd64` `.tar.xz` on Linux):
 ```bash
-# Windows (Cygwin / MSYS2)
-./gobuild_code-analyzers.sh --deploy=d:/dev/go-tools
+# Windows (Cygwin / MSYS2) -> defaults to d:/dev/ci-tools using default distrib
+./gobuild_code-analyzers.sh deploy
 
-# Linux
-./gobuild_code-analyzers.sh --distrib-base=/stage/distrib --deploy=/u01/tools
+# Windows -> deploy a scoped subset to default d:/dev/ci-tools
+./gobuild_code-analyzers.sh deploy --scope="go*,staticcheck"
+
+# Linux -> override input archives and deploy destination
+./gobuild_code-analyzers.sh deploy --distrib-base=/stage/distrib --install-base=/u01/tools --scope="gosec,golangci-lint"
 ```
-Deploy only a subset of tools using `--scope`, or build and immediately deploy in one command:
+*(Note: `goleak` is a test-only Go library package; when building `--scope goleak` it prints integration notes, and during `deploy` or `package` it is skipped.)*
+
+### 9. Combined Repository Packaging (Standalone `package` Mode)
 ```bash
-./gobuild_code-analyzers.sh --deploy=d:/dev/go-tools --scope="go*,staticcheck"
-./gobuild_code-analyzers.sh --deploy=d:/dev/go-tools build_gosec
+# Bundle all built Linux & Windows archives from default distrib into default repository folder
+# and purge older per-tool bundles by default (keeping only the latest per tool)
+./gobuild_code-analyzers.sh package
+
+# Custom distrib source and bundle destination for selected tools, keeping older bundles
+./gobuild_code-analyzers.sh package --no-purge --distrib-base=/f/stage/install/distrib --install-base=/tmp/go-citools --scope="benchstat,gosec,gofumpt"
 ```
 
 ---
 
 ## Viewing Results
-After completion, the script provides a comprehensive summary:
+After `build` completion, the script prints a summary:
 `All builds finished in Xm Ys. Success: <N>, Failures: <M>, Status: PASS/FAIL`
 
-The archives will be located in `DISTRIB_BASE` (default: `<INSTALL_BASE>/distrib`):
-*   **Default (Flattened Layout)**: `<DISTRIB_BASE>/<package>-<version>_<os>-amd64.tar.xz`
-*   **Tree Layout (`--no-flatten`)**: `<DISTRIB_BASE>/<package_name>/<package>-<version>_<os>-amd64.tar.xz`
+Generated archives are stored in `DISTRIB_BASE` (default: `<INSTALL_BASE>/distrib`):
+*   **Default (Flattened Layout)**:
+    *   Windows: `<DISTRIB_BASE>/<package>-<version>_windows-amd64.zip`
+    *   Linux: `<DISTRIB_BASE>/<package>-<version>_linux-amd64.tar.xz`
+*   **Tree Layout (`--no-flatten`)**:
+    *   Windows: `<DISTRIB_BASE>/<package_name>/<package>-<version>_windows-amd64.zip`
+    *   Linux: `<DISTRIB_BASE>/<package_name>/<package>-<version>_linux-amd64.tar.xz`
 
-The script's exit code will be equal to the number of failed builds (0 for total success).
+In `package` mode, the script prints `Package summary (<DISTRIB_BASE> -> <PACKAGE_BASE>): <N> bundle(s) created, <P> older bundle(s) purged, <M> error(s).` and stores combined bundles in `PACKAGE_BASE`:
+*   **Combined Bundle**: `<PACKAGE_BASE>/<package>-<shortver>-<win-lnx|win|lnx>.zip` containing `bin/<package>-<version>_linux-amd64.tar.xz` and/or `bin/<package>-<version>_windows-amd64.zip`
+
+In `build` mode, the exit code equals the number of failed builds (`0` for total success). Explicit `--help` / `-h` exits `0`; invalid CLI arguments, invalid `--report-type`, `--deploy-manifest` outside `deploy`, `--purge`/`--no-purge` outside `package`, `--package-base` outside `diag` (or combined with `--install-base` under `diag --report-type package`), unmatched `--scope` filters in `build`/`deploy`/`diag`/`package`, mutually exclusive mode conflicts, and failed `deploy` or `package` runs exit `1`.
 
 ---
 
 ## Logging and Diagnostics
-When running in parallel mode (`build_all`), the script redirects individual tool output to log files to maintain a clean console interface.
+When `--scope` resolves to multiple tools in `build` mode (parallel execution), individual tool logs are redirected to keep console output clean (single-tool builds run synchronously to stdout):
 
-*   **Log Location**: `/tmp/logs/golang/build_<tool_name>.log`
-*   **Real-time Monitoring**: You can tail logs during a build to debug specific tool failures:
+*   **Log Location**: `${TMPDIR:-/tmp}/logs/golang/build_<tool_name>.log`
+*   **Real-time Monitoring**: Tail a tool log during a parallel build:
     ```bash
     tail -f /tmp/logs/golang/build_gopls.log
     ```
-*   **Failure Analysis**: If a build fails with `Status: 127` or `Status: 1`, check the log for specific Go compiler errors, network timeouts during `git clone`, or pathing issues.
+*   **Failure Analysis**: If a parallel task fails with non-zero status, inspect its log file for compiler errors, network issues during `git clone`, or module update failures.
