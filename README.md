@@ -107,6 +107,7 @@ A comprehensive suite for managing multi-version Python environments and package
 ### 7. Client Connectivity Tools (`/client_tools`)
 Specialized utilities for end-user environment management.
 - `CitrixTool.ps1`: Citrix Workspace Backup & Restore CLI Utility.
+- `crypto_mount.cmd` / `crypto_mount.ps1`: Portable, configuration-driven VeraCrypt volume lifecycle launcher (`--mount`, `--umount`, `--detect`, `--validate`, `--status`, `--timesync`) using persistent `ID:<Volume ID>` matching, per-host JSON configs (`conf/crypto_mount_<COMPUTERNAME>.json`), keyfile chaining, and PuTTY Pageant integration for Windows 10/11 and Windows Server 2016+.
 - `md2pdf.sh`: High-performance, concurrent Markdown to PDF batch converter (using a custom Node.js compiler with Puppeteer browser rendering).
 - `generate_pdf.sh`: High-performance, concurrent Office to PDF batch converter (using LibreOffice headless rendering, preserving original file modification timestamps for compliance auditing, and outputting NDJSON logs).
 - `pdf_text-extractor.sh`: High-performance, concurrent layout-preserved plain text extractor from PDF documents, supporting single-file/batch operations, throttle concurrency, and NDJSON logging.

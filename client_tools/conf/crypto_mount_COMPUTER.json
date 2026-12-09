@@ -1,0 +1,120 @@
+{
+  "host": "COMPUTER",
+  "description": "Reference template showing all supported crypto_mount.ps1 configuration options (copy to conf/crypto_mount_<COMPUTERNAME>.json or generate via --detect)",
+  "_notes": {
+    "paths": "Use *RelPath (relative to portable root) OR *Path (absolute); *Path takes precedence when both are present.",
+    "keyVolume": "Optional. If present, mounts first. Use keyFileRelPath/keyFilePath for the clipboard password file, OR volumeKeyfileRelPath/volumeKeyfiles for a VeraCrypt binary keyfile shared with volumes[].",
+    "veraKeyfiles": "Use veraKeyfilePath, veraKeyfileRelPath, or veraKeyfiles[] to unlock volumes with VeraCrypt keyfiles (/keyfile + /tryemptypass). Set veraKeyfilePath to \"\" on a volume to opt out.",
+    "disabled": "Set \"disabled\": true on any volume entry to skip it during --mount, --umount, --validate, and --status."
+  },
+  "veracrypt": {
+    "pim": 45,
+    "hash": "sha512",
+    "mountMode": "removable",
+    "preloadWaitSeconds": 5,
+    "exeRelPath": "veracrypt\\VeraCrypt.exe",
+    "statusRelPath": "veracrypt\\VeraStatus.exe",
+    "_altAbsolutePaths": {
+      "exePath": "C:\\Program Files\\VeraCrypt\\VeraCrypt.exe",
+      "statusPath": "C:\\Program Files\\VeraCrypt\\VeraStatus.exe"
+    },
+    "veraKeyfilePath": "",
+    "tryEmptyPassword": false
+  },
+  "keyVolume": {
+    "name": "Key Vault",
+    "part": "K",
+    "targetRelPath": "volume\\example_keyvault_001.hc",
+    "keyFileRelPath": "secure\\example_keypass.txt",
+    "volumeKeyfileRelPath": "",
+    "volumeTryEmptyPassword": false,
+    "pim": 45,
+    "hash": "sha512",
+    "mountMode": "removable",
+    "postMountDelaySec": 1,
+    "label": "keyvault",
+    "type": "File container",
+    "bus": "USB",
+    "sizeGB": 4.00,
+    "volumeId": "0000000000000000000000000000000000000000000000000000000000000000",
+    "hostDisk": {
+      "part": "H",
+      "label": "usb_host",
+      "type": "NTFS host disk (MBR)",
+      "bus": "USB",
+      "sizeGB": 128.00,
+      "model": "USB_ENCLOSURE_MODEL",
+      "serial": "HOST_SERIAL"
+    }
+  },
+  "volumes": [
+    {
+      "name": "Partition Volume Example",
+      "part": "V",
+      "target": "ID:0000000000000000000000000000000000000000000000000000000000000001",
+      "postMountDelaySec": 1,
+      "label": "vol_data",
+      "type": "Partition5 (MBR Logical, 500.00 GB disk)",
+      "bus": "SATA",
+      "sizeGB": 150.00,
+      "model": "SSD_MODEL_1",
+      "serial": "SERIAL_1",
+      "volumeId": "0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "name": "Whole Disk Keyfile Example",
+      "part": "W",
+      "target": "ID:0000000000000000000000000000000000000000000000000000000000000002",
+      "pim": 45,
+      "hash": "sha512",
+      "mountMode": "removable",
+      "veraKeyfiles": [
+        "secure\\example_part1.key",
+        "secure\\example_part2.key"
+      ],
+      "tryEmptyPassword": true,
+      "postMountDelaySec": 1,
+      "label": "vol_ext",
+      "type": "Partition0 (Whole, RAW)",
+      "bus": "USB",
+      "sizeGB": 1000.00,
+      "model": "SSD_MODEL_2",
+      "serial": "SERIAL_2",
+      "volumeId": "0000000000000000000000000000000000000000000000000000000000000002"
+    },
+    {
+      "name": "Nested Container Example",
+      "part": "X",
+      "target": "V:\\volumes\\example_nested.hc",
+      "requiresFile": true,
+      "veraKeyfilePath": "",
+      "tryEmptyPassword": false,
+      "postMountDelaySec": 5,
+      "label": "vol_nested",
+      "type": "File container",
+      "bus": "SATA",
+      "sizeGB": 2.00,
+      "volumeId": "0000000000000000000000000000000000000000000000000000000000000003"
+    },
+    {
+      "name": "Disabled Volume Example",
+      "disabled": true,
+      "part": "Z",
+      "target": "ID:0000000000000000000000000000000000000000000000000000000000000004",
+      "postMountDelaySec": 1,
+      "label": "vol_archive",
+      "type": "Partition0 (Whole, RAW)",
+      "bus": "USB",
+      "sizeGB": 500.00,
+      "model": "ARCHIVE_DISK",
+      "serial": "SERIAL_4",
+      "volumeId": "0000000000000000000000000000000000000000000000000000000000000004"
+    }
+  ],
+  "pageant": {
+    "exe": "C:\\Program Files\\PuTTY\\pageant.exe",
+    "keys": [
+      "X:\\keys\\example_key.ppk"
+    ]
+  }
+}
