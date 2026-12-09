@@ -71,6 +71,7 @@ Low-level system adjustments and service delegations.
 - `ntlmctl.ps1`: NTLM Protocol & Audit Manager controlling NTLM authentication enforcement (disabling NTLMv1/LM via `LmCompatibilityLevel = 5`), incoming authentication auditing (`AuditReceiptEvents`), and event log channel enablement.
 - `procmgr.ps1`: Comprehensive PowerShell process management utility for listing, diagnosing, setting priority/affinity, and terminating processes.
 - `winsvc/svcmgr.ps1`: Extensible plugin-based service control CLI (backed by `ProcessControl` and JSON service descriptors) for managing user-space Windows services (`nginx`, `gitea`, `sftpgo`) without administrator privileges.
+- `win_clearcaches.ps1`: Administrative Windows 10/11 Workstation and Server 2016+ Drive `C:` cache and servicing cleaner (backed by embedded `WinClearCachesV2.FastIO`), supporting `-Analyze`, `-Core`, and `-Extended` modes across user/OS temp folders, Cygwin/MSYS2 caches, browser/IDE/package caches, Recycle Bin (with Server Core fallback), Windows Update, and DISM WinSxS.
 - `os_service_account.sh`: Provisions unprivileged OS service accounts (e.g., `gfaudit`) for compliance audit automation.
 - `ubuntu_upgrade.sh`: Orchestrates non-interactive system package updates, telemetry/ESM disabling, parallel Flatpak upgrades, and mainline kernel updates.
 - `ubuntu_kernel_updater.sh`: Detects, installs, and manages mainline upstream kernels bypassing APT dependency checks, and purges older kernels.
