@@ -75,13 +75,14 @@ setup_environment() {
   NODE_HAS_BIOME_CFG=false
   NODE_HAS_ESLINT_CFG=false
   NODE_HAS_OXLINT_CFG=false
-  PROCESS_AUTO=false       # When true, script uses heuristic file detection.
-  PROCESS_DETECT=false     # Diagnostic mode to verify installed binaries.
-  PROCESS_EXTENDED=false   # Enables high-depth quality tools (Standalone + Extra Lints).
-  PROCESS_EXTRA_SCAN=false # Enables heavy supply chain/SBOM tasks (Syft/Trivy).
-  PROCESS_FIX=false        # If true, enables auto-fix/remediation for supported tools.
-  LOG_PATH=""              # Optional file path to capture the audit report.
-  HAS_ISOLATION=false      # Track if the user explicitly requested a specific scope.
+  PROCESS_AUTO=false        # When true, script uses heuristic file detection.
+  PROCESS_DETECT=false      # Diagnostic mode to verify installed binaries.
+  PROCESS_EXTENDED=false    # Enables high-depth quality tools (Standalone + Extra Lints).
+  PROCESS_EXTRA_SCAN=false  # Enables heavy supply chain/SBOM tasks (Syft/Trivy).
+  PROCESS_FIX=false         # If true, enables deterministic formatting/linter fixes.
+  PROCESS_SEMGREP_FIX=false # Opt-in flag enabling Semgrep --autofix (disabled under --fix to avoid unsafe AST rewrites).
+  LOG_PATH=""               # Optional file path to capture the audit report.
+  HAS_ISOLATION=false       # Track if the user explicitly requested a specific scope.
 
   # Isolation tracking: Internal state for manual ecosystem overrides.
   SPEC_PYTHON=false     # Tracks explicit --python request for scope isolation.
@@ -467,7 +468,7 @@ check_asset() {
 show_usage() {
   cat << EOF
 
-Usage: $0 [--path <dir>] [--auto] [--detect] [--extended] [--inspection] [--extra-scan] [--fix] [--strict-tools] [--log <path>] [--python] [--pybin <path|env>] [--golang] [--nodejs] [--bash] [--powershell] [--general] [--run-quality] [--run-logic] [--run-cleanup] [--run-detectsecrets] [--run-supplychain] [--install] [--install-only] [--update] [--update-only] [--help]
+Usage: $0 [--path <dir>] [--auto] [--detect] [--extended] [--inspection] [--extra-scan] [--fix] [--semgrep-fix] [--strict-tools] [--log <path>] [--python] [--pybin <path|env>] [--golang] [--nodejs] [--bash] [--powershell] [--general] [--run-quality] [--run-logic] [--run-cleanup] [--run-detectsecrets] [--run-supplychain] [--install] [--install-only] [--update] [--update-only] [--help]
 
 Code Audit Pipeline v${CONF_VERSION}
 
@@ -478,7 +479,8 @@ Options:
   --extended:          Run deep code quality tools (strict formatting, nilness, extra Go linters).
   --inspection:        Run deep pointer/panic inspection tools (e.g., NilAway for Go).
   --extra-scan:        Run heavy security/supply chain scans (Syft SBOM, Trivy config scans).
-  --fix:               Enable auto-fixes/formatting (DEFAULT is zero-impact check only).
+  --fix:               Enable safe deterministic auto-fixes/formatting (DEFAULT is zero-impact check only).
+  --semgrep-fix:       Opt-in to Semgrep --autofix security rewrites (excluded from --fix due to rule template edge cases).
   --strict-tools:      Fail the audit if any applicable audit tool is missing from PATH.
   --log <path>:        Redirect and append all output to the specified log file.
   --python:            Force include/isolate Python tools.
@@ -556,6 +558,7 @@ parse_arguments() {
       --inspection) PROCESS_INSPECTION=true ;;
       --extra-scan) PROCESS_EXTRA_SCAN=true ;;
       --fix) PROCESS_FIX=true ;;
+      --semgrep-fix) PROCESS_SEMGREP_FIX=true ;;
       --strict-tools) STRICT_TOOLS=true ;;
       --log)
         require_arg_value "$1" "$#" "${2:-}"
@@ -1226,9 +1229,9 @@ run_phase_2_logic() {
   # -------------------------------------------------------------------------
   log_phase_banner "2" "LOGIC, SAFETY AND COMPLEXITY"
   if [ "$PROCESS_GENERAL" = true ]; then
-    # Semgrep: Polyglot static analysis with support for auto-remediation.
+    # Semgrep: Polyglot static analysis (autofix gated behind explicit --semgrep-fix to avoid corrupt AST rewrites).
     local SEMGREP_FIX_FLAG=""
-    if [ "$PROCESS_FIX" = true ]; then SEMGREP_FIX_FLAG="--autofix"; fi
+    if [ "$PROCESS_SEMGREP_FIX" = true ]; then SEMGREP_FIX_FLAG="--autofix"; fi
 
     local SEMGREP_EXEC=()
     if ! resolve_bin "semgrep" > /dev/null 2>&1 && [ "$PYBIN_EXPLICIT" = true ]; then
