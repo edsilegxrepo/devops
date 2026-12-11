@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
 #  python_build.sh
-#  v2.0.6  2026/09/10  XdG (Orchestrator)
+#  v2.2.0  2026/12/11  XdG (Orchestrator)
 # -----------------------------------------------------------------------------
 # OBJECTIVE:
 #   Achieve a fully isolated, relocatable, and production-grade Python 3.13+
@@ -80,13 +80,14 @@ Required:
   --python-version=<v>    Python version to build (e.g., 3.13.13)
 
 Options:
-  --openssl-version=<v>   Required for --custom-libs (e.g., 3.6.2)
-  --custom-libs           Link against isolated OpenSSL, Expat, and SQLite.
+  --ssl-provider=<p>      TLS provider under /opt/lib: aws-lc (default), openssl, openssl4.
+  --openssl-version=<v>   Optional legacy flag (ignored; pkg-config auto-detects).
+  --custom-libs           Link against isolated TLS provider (AWS-LC/OpenSSL), Expat, and SQLite.
   --purge                 Delete source and installation after packaging.
   --all                   Execute full lifecycle (Default standalone behavior).
   --step=<phase>          Execute a specific phase: prep, compile, install, bootstrap, validate, package.
   --no-deps               Skip DNF dependency check (automatic in RPM builds).
-  --mt                    Enable Free-Threading (MT) build (Python 3.14+).
+  --mt                    Enable Free-Threading (MT) build (Python 3.13+).
 EOF
 }
 
@@ -102,6 +103,7 @@ parse_args() {
   CONF[CUSTOM_LIBS]=false
   CONF[PURGE]=false
   CONF[NO_DEPS]=false
+  CONF[SSL_PROVIDER]="aws-lc"
 
   # Detect if we are running inside an 'rpmbuild' shell.
   # If RPM_BUILD_ROOT is set, we assume we are part of a governed build process.
@@ -118,6 +120,7 @@ parse_args() {
         exit 0
         ;;
       --python-version=*) CONF[PYTHON_VERSION]="${arg#*=}" ;;
+      --ssl-provider=*) CONF[SSL_PROVIDER]="${arg#*=}" ;;
       --openssl-version=*) CONF[OPENSSL_VERSION]="${arg#*=}" ;;
       --custom-libs) CONF[CUSTOM_LIBS]=true ;;
       --all) CONF[STEP]="all" ;;
@@ -130,10 +133,13 @@ parse_args() {
     esac
   done
 
-  [ -z "${CONF[PYTHON_VERSION]:-}" ] && error "--python-version is required."
-  if ${CONF[CUSTOM_LIBS]} && [ -z "${CONF[OPENSSL_VERSION]:-}" ]; then
-    error "--openssl-version is required when using --custom-libs."
+  if [ -z "${CONF[PYTHON_VERSION]:-}" ]; then
+    error "--python-version is required."
   fi
+  case "${CONF[SSL_PROVIDER]}" in
+    aws-lc|openssl|openssl4) ;;
+    *) error "Invalid --ssl-provider '${CONF[SSL_PROVIDER]}'. Expected: aws-lc, openssl, openssl4." ;;
+  esac
 }
 
 # setup_globals(): Derived paths and version-neutral identifiers.
@@ -148,9 +154,8 @@ setup_globals() {
   CONF[PBV]="${CONF[PV]%.*}"
   CONF[PBID]="${CONF[PBV]%%.*}" # "3" prefix for /opt/lib/python3 (Version-neutral)
 
-  # 3.14+ Free-Threading (MT) Detection and Configuration.
-  # Python 3.13 introduced experimental free-threading, but 3.14 standardizes
-  # 't' suffixing and GIL-disable flags. We gate this to 3.14+ per requirements.
+  # 3.13+ Free-Threading (MT) Detection and Configuration.
+  # Standardizes 't' suffixing, --disable-gil, and MT-Delta isolation across 3.13+.
   CONF[V_MAJOR]=$(echo "${CONF[PYTHON_VERSION]}" | cut -d. -f1)
   CONF[V_MINOR]=$(echo "${CONF[PYTHON_VERSION]}" | cut -d. -f2)
   CONF[MT_ENABLED]=false
@@ -158,13 +163,13 @@ setup_globals() {
   CONF[COMPILE_OPTS]=""
 
   if [[ "${CONF[MT]:-false}" == "true" ]]; then
-    if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 14 ]; then
+    if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 13 ]; then
       log "Configuring Free-Threading (MT) build for Python ${CONF[PBV]}"
       CONF[MT_ENABLED]=true
-      CONF[BIN_SUFFIX]="t" # Standard suffix for GIL-less builds (python3.14t)
+      CONF[BIN_SUFFIX]="t" # Standard suffix for GIL-less builds (e.g. python3.13t, 3.14t)
       CONF[COMPILE_OPTS]="--disable-gil"
     else
-      error "Free-Threading (--mt) is incompatible with Python version ${CONF[PV]} (Requires 3.14+)"
+      error "Free-Threading (--mt) is incompatible with Python version ${CONF[PV]} (Requires 3.13+)"
     fi
   fi
   # PBVT: Version-neutral identifier including the 't' suffix if enabled (e.g., 3.14t).
@@ -175,7 +180,7 @@ setup_globals() {
   # Prioritizes CLI override (--distrib); then /etc/distrib;
   # then auto-parsing /etc/os-release.
   if [ -n "${CONF[DISTRIB_OVERRIDE]:-}" ]; then
-    CONF[DISTRIB]="${CONF[DISTRIB_OVERRIDE]}"
+    CONF[DISTRIB]="${CONF[DISTRIB_OVERRIDE]#.}"
   elif [ -f /etc/distrib ]; then
     CONF[DISTRIB]=$(cat /etc/distrib | tr -d '[:space:]')
   else
@@ -206,10 +211,10 @@ setup_globals() {
   CONF[PYTHON_OPT_TARGET]="${CONF[TARGET_BASE]}/python${CONF[PBID]}"
   CONF[AUDITOR]="${CONF[SOURCES_BASE]}/inspect_python.py"
 
-  # Specialized Naming Convention for 3.14+ (GIL vs MT isolation).
-  # Legacy versions (< 3.14) maintain the original dash-less naming.
+  # Specialized Naming Convention for 3.13+ (GIL vs MT isolation).
+  # Legacy versions (< 3.13) maintain the original dash-less naming.
   local name_tag=""
-  if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 14 ]; then
+  if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 13 ]; then
     if ${CONF[MT_ENABLED]}; then name_tag="-MT"; else name_tag="-GIL"; fi
   fi
 
@@ -219,14 +224,13 @@ setup_globals() {
   # Log Registry: Timestamped logs stored in /opt/done/ for historical auditing.
   BUILD_LOG="${CONF[DISTRIB_BASE]}/python-${CONF[PV]}${name_tag}-build-${CONF[DISTRIB]}-$(date +%Y%m%d).log"
 
-  # Standalone Identity Check: Ensure script runs as the build user to maintain correct permissions.
-  # Architectural Note: This prevents file owner/group pollution in production binaries.
+  # Standalone Identity Check: Warn if standalone user differs from SHELL_BUILDUSER.
   if [ -z "${RPM_BUILD_ROOT:-}" ] && [ "$(id -n -u)" != "${CONF[SHELL_BUILDUSER]}" ]; then
-    error "Shell user must be '${CONF[SHELL_BUILDUSER]}' for standalone builds to avoid permission pollution."
+    log "WARNING: Running standalone build as '$(id -n -u)' (expected '${CONF[SHELL_BUILDUSER]}')."
   fi
 
-  # Ensure Core Hierarchy: Prevents "directory not found" errors during staging.
-  mkdir -p "${CONF[BUILD_BASE]}" "${CONF[INSTALL_BASE]}" "${CONF[DISTRIB_BASE]}" "${CONF[TARGET_BASE]}" "${CONF[SOURCES_BASE]}"
+  # Ensure Core Staging Hierarchy (avoid touching /opt/done or /opt/lib unless packaging).
+  mkdir -p "${CONF[BUILD_BASE]}" "${CONF[INSTALL_BASE]}" "${CONF[SOURCES_BASE]}"
 }
 
 # ----- 5. Phase Modules -----
@@ -251,13 +255,18 @@ check_dependencies() {
 
   # Base package list (RedHat naming)
   local rpms=(
-    autoconf automake bzip2-devel gcc gdbm-devel git-core
-    glibc-devel libffi-devel libuuid-devel make ncurses-devel
-    pkgconf-pkg-config readline-devel xz-devel wget
+    autoconf automake binutils bzip2-devel gcc gdbm-devel git-core
+    glibc-devel libffi-devel libuuid-devel libzstd-devel make
+    mpdecimal-devel ncurses-devel pkgconf-pkg-config readline-devel
+    tcl-devel tk-devel xz-devel wget zlib-ng-devel
   )
 
   if ${CONF[CUSTOM_LIBS]}; then
-    rpms+=("openssl-cs-devel" "expat-cs-devel" "sqlite-cs-devel")
+    if [ "${CONF[SSL_PROVIDER]}" = "aws-lc" ]; then
+      rpms+=("aws-lc-devel" "expat-cs-devel" "sqlite-cs-devel")
+    else
+      rpms+=("openssl-cs-devel" "expat-cs-devel" "sqlite-cs-devel")
+    fi
   fi
 
   for pkg in "${rpms[@]}"; do
@@ -271,6 +280,8 @@ check_dependencies() {
         glibc-devel) target_pkg="libc6-dev" ;;
         pkgconf-pkg-config) target_pkg="pkg-config" ;;
         git-core) target_pkg="git" ;;
+        libuuid-devel) target_pkg="uuid-dev" ;;
+        zlib-ng-devel) target_pkg="zlib1g-dev" ;;
         *-devel) target_pkg="lib${pkg%-devel}-dev" ;;
         *) target_pkg="$pkg" ;;
       esac
@@ -304,7 +315,7 @@ prep() {
   pushd "${CONF[SOURCES_BASE]}" &> /dev/null
   if ! ${CONF[RPM_MODE]:-false}; then
     log "wget -qN ${url}"
-    wget -qN --no-check-certificate "${url}"
+    wget -qN "${url}"
   else
     log "RPM Mode: Skipping binary download (expecting pre-staged source)."
   fi
@@ -314,23 +325,205 @@ prep() {
   # Unpack into the BUILD directory.
   pushd "${CONF[BUILD_BASE]}" &> /dev/null
   rm -rf "Python-${CONF[PV]}"
-  tar Jxf "${CONF[SOURCES_BASE]}/$arch"
+  tar -xf "${CONF[SOURCES_BASE]}/$arch"
   [ ! -d "Python-${CONF[PV]}" ] && error "Extraction of $arch failed."
 
   cd "Python-${CONF[PV]}"
   # Optimization Patching: Skip slow PGO tests to speed up the automated build process.
-  sed -i '/PROFILE_TASK/{s|-m test --pgo|-V|g;s| --timeout=.*)||}' configure.ac
+  sed -i "/PROFILE_TASK=/s|=.*|='-V'|g" configure.ac
   sed -i '/PROFILE_TASK/{s|-m test.regrtest --pgo|-V|g;s| --timeout=.*)||}' Makefile*
+  # Ensure --with-openssl-rpath emits DT_RPATH rather than DT_RUNPATH.
+  sed -i 's/-Wl,--enable-new-dtags,-rpath=/-Wl,--disable-new-dtags,-rpath=/g' configure.ac
   find . -name '*.exe' -delete
   rm -f configure pyconfig.h.in
 
+  # AWS-LC compatibility 1: Python 3.13/3.14 configure.ac probes NID_blake2b512,
+  # which AWS-LC omits (Python 3.15 already uses NID_sha512).
+  if grep -q 'NID_blake2b512' configure.ac; then
+    log "Patching configure.ac hashlib probe (NID_blake2b512 -> NID_sha512) for AWS-LC"
+    sed -i 's/OBJ_nid2sn(NID_blake2b512);/OBJ_nid2sn(NID_sha512);/' configure.ac
+  fi
+
+  # AWS-LC compatibility 2: Python 3.13 _ssl.c gates post_handshake_auth only on
+  # TLS1_3_VERSION rather than SSL_VERIFY_POST_HANDSHAKE (backport 3.14+ guard).
+  if [ -f Modules/_ssl.c ] && ! grep -q 'PySSL_HAVE_POST_HS_AUTH' Modules/_ssl.c; then
+    log "Patching Modules/_ssl.c with PySSL_HAVE_POST_HS_AUTH guard for AWS-LC (Python 3.13)"
+    python3 - << 'PYEOF'
+from pathlib import Path
+p = Path("Modules/_ssl.c")
+src = p.read_text()
+
+anchor = "/* OpenSSL has no dedicated API to set the minimum version"
+if anchor not in src:
+    raise SystemExit("Anchor not found in Modules/_ssl.c")
+define_block = (
+    "#if defined(SSL_VERIFY_POST_HANDSHAKE) && defined(TLS1_3_VERSION) && !defined(OPENSSL_NO_TLS1_3)\n"
+    "  #define PySSL_HAVE_POST_HS_AUTH\n"
+    "#endif\n\n"
+)
+src = src.replace(anchor, define_block + anchor, 1)
+
+replacements = [
+    ("#ifdef TLS1_3_VERSION\n    int post_handshake_auth;\n#endif",
+     "#if defined(PySSL_HAVE_POST_HS_AUTH)\n    int post_handshake_auth;\n#endif"),
+    ("#ifdef TLS1_3_VERSION\n    if (sslctx->post_handshake_auth == 1) {",
+     "#if defined(PySSL_HAVE_POST_HS_AUTH)\n    if (sslctx->post_handshake_auth == 1) {"),
+    ("#ifdef TLS1_3_VERSION\n    int err = SSL_verify_client_post_handshake(self->ssl);",
+     "#if defined(PySSL_HAVE_POST_HS_AUTH)\n    int err = SSL_verify_client_post_handshake(self->ssl);"),
+    ("#ifdef TLS1_3_VERSION\n    self->post_handshake_auth = 0;\n    SSL_CTX_set_post_handshake_auth(self->ctx, self->post_handshake_auth);\n#endif",
+     "#if defined(PySSL_HAVE_POST_HS_AUTH)\n    self->post_handshake_auth = 0;\n    SSL_CTX_set_post_handshake_auth(self->ctx, self->post_handshake_auth);\n#endif"),
+    ("get_post_handshake_auth(PySSLContext *self, void *c) {\n#if TLS1_3_VERSION",
+     "get_post_handshake_auth(PySSLContext *self, void *c) {\n#if defined(PySSL_HAVE_POST_HS_AUTH)"),
+    ("#if TLS1_3_VERSION\nstatic int\nset_post_handshake_auth(",
+     "#if defined(PySSL_HAVE_POST_HS_AUTH)\nstatic int\nset_post_handshake_auth("),
+    ('{"post_handshake_auth", (getter) get_post_handshake_auth,\n#ifdef TLS1_3_VERSION',
+     '{"post_handshake_auth", (getter) get_post_handshake_auth,\n#if defined(PySSL_HAVE_POST_HS_AUTH)'),
+]
+for old, new in replacements:
+    if old not in src:
+        raise SystemExit(f"Expected pattern not found in Modules/_ssl.c: {old!r}")
+    src = src.replace(old, new, 1)
+p.write_text(src)
+PYEOF
+  fi
+
+  # OpenSSL 4.0 compatibility backport for Python 3.13 and 3.14 (native in 3.15+).
+  if [ -f "${CONF[SOURCES_BASE]}/ssl_data_40.h" ] && [ ! -f Modules/_ssl_data_40.h ]; then
+    cp -p "${CONF[SOURCES_BASE]}/ssl_data_40.h" Modules/_ssl_data_40.h
+  fi
+  if [ -f Modules/_ssl.c ] && ! grep -q '0x40000000L' Modules/_ssl.c; then
+    log "Backporting OpenSSL 4.0 compatibility guards into Modules/_ssl.c"
+    python3 - << 'PYEOF'
+from pathlib import Path
+p = Path("Modules/_ssl.c")
+src = p.read_text()
+
+# 1. Include _ssl_data_40.h and define OPENSSL_NO_*_METHOD for OpenSSL >= 4.0
+if '#if (OPENSSL_VERSION_NUMBER >= 0x30401000L)' in src:
+    old_hdr = '#if (OPENSSL_VERSION_NUMBER >= 0x30401000L)'
+    new_hdr = '#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)\n#include "_ssl_data_40.h"\n#elif (OPENSSL_VERSION_NUMBER >= 0x30401000L)'
+elif '#if (OPENSSL_VERSION_NUMBER >= 0x30100000L)' in src:
+    old_hdr = '#if (OPENSSL_VERSION_NUMBER >= 0x30100000L)'
+    new_hdr = '#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)\n#include "_ssl_data_40.h"\n#elif (OPENSSL_VERSION_NUMBER >= 0x30100000L)'
+else:
+    raise SystemExit("Unable to locate _ssl_data header guard in Modules/_ssl.c")
+src = src.replace(old_hdr, new_hdr, 1)
+
+old_methods = '/* OpenSSL API 1.1.0+ does not include version methods */'
+if old_methods not in src:
+    raise SystemExit("Unable to locate version methods comment in Modules/_ssl.c")
+ossl4_defines = (
+    '#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)\n'
+    '/* OpenSSL 4.0 removed SSLv3 and the version-specific methods,\n'
+    ' * but TLS 1.0, 1.1 and 1.2 are still available via TLS_method(). */\n'
+    '#  define OPENSSL_NO_SSL3\n'
+    '#  define OPENSSL_NO_SSL3_METHOD\n'
+    '#  define OPENSSL_NO_TLS1_METHOD\n'
+    '#  define OPENSSL_NO_TLS1_1_METHOD\n'
+    '#  define OPENSSL_NO_TLS1_2_METHOD\n'
+    '#endif\n\n'
+)
+src = src.replace(old_methods, ossl4_defines + old_methods, 1)
+
+# 2. Guard PROTOCOL_TLSv1* module constants when version-specific methods are absent
+old_consts = (
+    '    ADD_INT_CONST("PROTOCOL_TLSv1", PY_SSL_VERSION_TLS1);\n'
+    '    ADD_INT_CONST("PROTOCOL_TLSv1_1", PY_SSL_VERSION_TLS1_1);\n'
+    '    ADD_INT_CONST("PROTOCOL_TLSv1_2", PY_SSL_VERSION_TLS1_2);'
+)
+new_consts = (
+    '#if !defined(OPENSSL_NO_TLS1) && !defined(OPENSSL_NO_TLS1_METHOD)\n'
+    '    ADD_INT_CONST("PROTOCOL_TLSv1", PY_SSL_VERSION_TLS1);\n'
+    '#endif\n'
+    '#if !defined(OPENSSL_NO_TLS1_1) && !defined(OPENSSL_NO_TLS1_1_METHOD)\n'
+    '    ADD_INT_CONST("PROTOCOL_TLSv1_1", PY_SSL_VERSION_TLS1_1);\n'
+    '#endif\n'
+    '#if !defined(OPENSSL_NO_TLS1_2) && !defined(OPENSSL_NO_TLS1_2_METHOD)\n'
+    '    ADD_INT_CONST("PROTOCOL_TLSv1_2", PY_SSL_VERSION_TLS1_2);\n'
+    '#endif'
+)
+if old_consts not in src:
+    raise SystemExit("Unable to locate PROTOCOL_TLSv1 constants in Modules/_ssl.c")
+src = src.replace(old_consts, new_consts, 1)
+
+# 3. Backport got_eof_error for OpenSSL 4.0 SSL_read_ex EOF behavior (gh-148292)
+old_struct = '    PyObject *exc;\n} PySSLSocket;'
+new_struct = '    PyObject *exc;\n    int got_eof_error;\n} PySSLSocket;'
+if old_struct not in src:
+    raise SystemExit("Unable to locate PySSLSocket struct end")
+src = src.replace(old_struct, new_struct, 1)
+
+old_init = '    self->shutdown_seen_zero = 0;'
+new_init = '    self->shutdown_seen_zero = 0;\n    self->got_eof_error = 0;'
+if old_init not in src:
+    raise SystemExit("Unable to locate self->shutdown_seen_zero = 0")
+src = src.replace(old_init, new_init, 1)
+
+old_fill = (
+    'fill_and_set_sslerror(_sslmodulestate *state,\n'
+    '                      PySSLSocket *sslsock, PyObject *type, int ssl_errno,\n'
+    '                      const char *errstr, int lineno, unsigned long errcode)\n'
+    '{\n'
+    '    PyObject *err_value = NULL, *reason_obj = NULL, *lib_obj = NULL;'
+)
+new_fill = (
+    'fill_and_set_sslerror(_sslmodulestate *state,\n'
+    '                      PySSLSocket *sslsock, PyObject *type, int ssl_errno,\n'
+    '                      const char *errstr, int lineno, unsigned long errcode)\n'
+    '{\n'
+    '    PyObject *err_value = NULL, *reason_obj = NULL, *lib_obj = NULL;\n\n'
+    '    if (ssl_errno == PY_SSL_ERROR_EOF && sslsock != NULL) {\n'
+    '        sslsock->got_eof_error = 1;\n'
+    '    }'
+)
+if old_fill not in src:
+    raise SystemExit("Unable to locate fill_and_set_sslerror")
+src = src.replace(old_fill, new_fill, 1)
+
+old_eof_anchor = 'static PyObject *\nPySSL_SetError(PySSLSocket *sslsock,'
+if old_eof_anchor not in src:
+    raise SystemExit("Unable to locate PySSL_SetError")
+set_eof_fn = (
+    'static void\n'
+    'set_eof_error(PySSLSocket *sslsock)\n'
+    '{\n'
+    '    _sslmodulestate *state = get_state_sock(sslsock);\n'
+    '    fill_and_set_sslerror(state, sslsock, state->PySSLEOFErrorObject,\n'
+    '                          PY_SSL_ERROR_EOF,\n'
+    '                          "EOF occurred in violation of protocol",\n'
+    '                          __LINE__, 0);\n'
+    '}\n\n'
+)
+src = src.replace(old_eof_anchor, set_eof_fn + old_eof_anchor, 1)
+
+# Insert got_eof_error guard right before timeout setup in do_handshake and
+# write, and before dest/mem allocation in read.
+eof_guard = '    if (self->got_eof_error) {\n        set_eof_error(self);\n        goto error;\n    }\n\n'
+# Match each function's specific block cleanly
+targets = [
+    ('    timeout = GET_SOCKET_TIMEOUT(sock);\n    has_timeout = (timeout > 0);\n    if (has_timeout) {\n        deadline = _PyDeadline_Init(timeout);\n    }\n\n    /* Actually negotiate SSL connection */',
+     eof_guard + '    timeout = GET_SOCKET_TIMEOUT(sock);\n    has_timeout = (timeout > 0);\n    if (has_timeout) {\n        deadline = _PyDeadline_Init(timeout);\n    }\n\n    /* Actually negotiate SSL connection */'),
+    ('    timeout = GET_SOCKET_TIMEOUT(sock);\n    has_timeout = (timeout > 0);\n    if (has_timeout) {\n        deadline = _PyDeadline_Init(timeout);\n    }\n\n    sockstate = PySSL_select(sock, 1, timeout);',
+     eof_guard + '    timeout = GET_SOCKET_TIMEOUT(sock);\n    has_timeout = (timeout > 0);\n    if (has_timeout) {\n        deadline = _PyDeadline_Init(timeout);\n    }\n\n    sockstate = PySSL_select(sock, 1, timeout);'),
+    ('    if (!group_right_1) {\n        dest = PyBytes_FromStringAndSize(NULL, len);',
+     eof_guard + '    if (!group_right_1) {\n        dest = PyBytes_FromStringAndSize(NULL, len);'),
+]
+for old, new in targets:
+    if old not in src:
+        raise SystemExit(f"Unable to locate OpenSSL 4 EOF guard target: {old[:60]!r}")
+    src = src.replace(old, new, 1)
+
+p.write_text(src)
+PYEOF
+  fi
+
   # Rebuild configuration binary from patched templates.
-  # Python 3.14+ source requires autoconf 2.72. EL9 provides 2.69.
-  # We patch the requirement down to 2.69 as it is functionally compatible
-  # for the generated configure script in this environment.
-  if [[ "${CONF[V_MAJOR]}" -eq 3 ]] && [[ "${CONF[V_MINOR]}" -ge 14 ]]; then
-    log "Patching configure.ac for autoconf 2.69 compatibility (Python 3.14+)"
-    sed -i "s/AC_PREREQ(\[2\.72\])/AC_PREREQ([2.69])/" configure.ac
+  # Only downgrade AC_PREREQ when running on older autoconf (< 2.71, e.g. stock EL9 2.69).
+  local ac_ver
+  ac_ver=$(autoconf --version | head -n1 | awk '{print $NF}')
+  if [ "$(printf '%s\n2.71\n' "$ac_ver" | sort -V | head -n1)" != "2.71" ]; then
+    log "Patching configure.ac for autoconf ${ac_ver} compatibility"
+    sed -i -E 's/AC_PREREQ\(\[2\.7[0-9]\]\)/AC_PREREQ([2.69])/' configure.ac
   fi
   autoconf && autoheader
   popd &> /dev/null
@@ -342,16 +535,23 @@ prep() {
 append_unique() {
   local -n var_ref=$1
   shift
+  local -a existing_flags=()
+  if [[ -n "${var_ref}" ]]; then
+    local IFS=' '
+    read -ra existing_flags <<< "${var_ref}"
+  fi
   for flag in "$@"; do
     [[ -z "$flag" ]] && continue
     local found=0
-    for existing in ${var_ref}; do
+    local existing
+    for existing in "${existing_flags[@]}"; do
       if [[ "$existing" == "$flag" ]]; then
         found=1
         break
       fi
     done
     if [[ $found -eq 0 ]]; then
+      existing_flags+=("$flag")
       var_ref="${var_ref} ${flag}"
     fi
   done
@@ -367,8 +567,12 @@ compile() {
   log "Phase: COMPILE (Configure & Make)"
   pushd "${CONF[PYTHON_SOURCE]}" &> /dev/null
 
+  # Ensure caller Python/linker env vars cannot bleed into configure/make.
+  unset PYTHONPATH PYTHONHOME LD_PRELOAD
   # PLATLIBDIR (lib64) ensures architecture-dependent modules are correctly segmented.
   export PLATLIBDIR="${CONF[PLATLIBDIR]}"
+  # Never leak global LIBS (e.g. from iso-common.inc ISO_LIBS) into non-extension binaries.
+  unset LIBS
 
   local cflags=""
   local ldflags=""
@@ -377,65 +581,93 @@ compile() {
   local ldflags_opts="-Wl,-Bsymbolic -Wl,-z,relro -Wl,-z,now -Wl,-s -Wl,--disable-new-dtags"
   local ssl_opts=()
 
-  # Integrate environment flags (e.g., from RPM %optflags / %build_ldflags) at the start.
+  # Strip -O2 from RPM optflags so Python's -O3 PGO optimizations are preserved.
+  local env_cflags="${CFLAGS:-}"
+  env_cflags="${env_cflags//-O2/}"
   # shellcheck disable=SC2086
-  append_unique cflags ${CFLAGS:-}
-  # shellcheck disable=SC2086
-  append_unique ldflags ${LDFLAGS:-}
+  append_unique cflags ${env_cflags}
 
   if ${CONF[CUSTOM_LIBS]}; then
-    # Configure deep-linking for isolated OpenSSL, Expat, and SQLite.
-    # These prefixes reside in /opt/lib/ to maintain total isolation from /usr/lib64.
-    local os_root="${CONF[TARGET_BASE]}/openssl"
+    # Configure deep-linking for isolated TLS (AWS-LC or OpenSSL v3/v4), Expat, and SQLite under /opt/lib.
+    local tls_dir="aws-lc"
+    [ "${CONF[SSL_PROVIDER]}" != "aws-lc" ] && tls_dir="openssl"
+
+    local os_root="${CONF[TARGET_BASE]}/${tls_dir}"
     local ex_root="${CONF[TARGET_BASE]}/expat"
     local sq_root="${CONF[TARGET_BASE]}/sqlite"
+    local os_pc_dir="${os_root}/${CONF[PLATLIBDIR]}/pkgconfig"
 
-    export PKG_CONFIG_PATH="${ex_root}/${CONF[PLATLIBDIR]}/pkgconfig:${sq_root}/${CONF[PLATLIBDIR]}/pkgconfig:${os_root}/${CONF[PLATLIBDIR]}/pkgconfig:${PKG_CONFIG_PATH:-}"
+    export PKG_CONFIG_PATH="${ex_root}/${CONF[PLATLIBDIR]}/pkgconfig:${sq_root}/${CONF[PLATLIBDIR]}/pkgconfig:${os_pc_dir}:${PKG_CONFIG_PATH:-}"
 
-    local os_id
-    os_id=$(echo "${CONF[OPENSSL_VERSION]}" | cut -d. -f1,2 | tr -d '.')
+    # OpenSSL-cs ships versioned .pc files (openssl36.pc, openssl41.pc, etc.).
+    # Provide an unversioned .iso_pkgconfig overlay when openssl.pc is absent so
+    # AX_CHECK_OPENSSL's `pkg-config openssl` lookup resolves lib64 cleanly.
+    if [ "${tls_dir}" = "openssl" ] && [ ! -f "${os_pc_dir}/openssl.pc" ]; then
+      local iso_pc="${CONF[PYTHON_SOURCE]}/.iso_pkgconfig"
+      rm -rf "$iso_pc"
+      mkdir -p "$iso_pc"
+      local pc_openssl pc_ssl pc_crypto
+      pc_openssl=$(find "${os_pc_dir}" -maxdepth 1 -name 'openssl*.pc' | sort | head -n1 || true)
+      pc_ssl=$(find "${os_pc_dir}" -maxdepth 1 -name 'libssl*.pc' | sort | head -n1 || true)
+      pc_crypto=$(find "${os_pc_dir}" -maxdepth 1 -name 'libcrypto*.pc' | sort | head -n1 || true)
+      [ -n "$pc_openssl" ] || error "No openssl*.pc found in ${os_pc_dir}"
+      ln -sf "$pc_openssl" "${iso_pc}/openssl.pc"
+      [ -n "$pc_ssl" ] && ln -sf "$pc_ssl" "${iso_pc}/libssl.pc"
+      [ -n "$pc_crypto" ] && ln -sf "$pc_crypto" "${iso_pc}/libcrypto.pc"
+      export PKG_CONFIG_PATH="${iso_pc}:${PKG_CONFIG_PATH}"
+    fi
 
-    # Extract unique flags from pkg-config.
+    pkg-config --exists expat sqlite3 openssl || error "Missing isolated pkg-config metadata in /opt/lib (expat, sqlite3, ${CONF[SSL_PROVIDER]})"
+
+    if [ "${CONF[SSL_PROVIDER]}" = "openssl4" ]; then
+      local tls_ver
+      tls_ver=$(pkg-config --modversion openssl)
+      case "$tls_ver" in
+        4.*) ;;
+        *) error "--ssl-provider=openssl4 requires OpenSSL 4.x in ${os_root} (found ${tls_ver})" ;;
+      esac
+    fi
+
+    # Extract include and -L flags only (module-specific -l flags stay in module vars).
     # shellcheck disable=SC2046
-    append_unique cflags $(pkg-config --cflags expat sqlite3 openssl"${os_id}")
-    # shellcheck disable=SC2046
-    append_unique ldflags $(pkg-config --libs expat sqlite3 openssl"${os_id}")
+    append_unique cflags $(pkg-config --cflags-only-I expat sqlite3 openssl)
 
-    # Specialized flags to decouple from system expat.
-    # We use escaped '$$ORIGIN' to ensure it is passed literally to the linker.
-    local libexpat_cflags
-    libexpat_cflags="$(pkg-config --cflags expat)"
-    export LIBEXPAT_CFLAGS="${libexpat_cflags}"
-    local libexpat_ldflags
-    libexpat_ldflags="${ldflags_opts} -Wl,-rpath,'\$\$ORIGIN:\$\$ORIGIN/../lib64:\$\$ORIGIN/../..' -Wl,-rpath,${ex_root}/${CONF[PLATLIBDIR]} $(pkg-config --libs expat)"
-    export LIBEXPAT_LDFLAGS="${libexpat_ldflags}"
+    # Specialized flags to decouple pyexpat, _sqlite3, and _ssl/_hashlib cleanly
+    # without leaking dependency RPATHs into unrelated extension modules.
+    LIBEXPAT_CFLAGS="$(pkg-config --cflags expat)"
+    LIBEXPAT_LDFLAGS="$(pkg-config --libs expat) -Wl,-rpath,${ex_root}/${CONF[PLATLIBDIR]} -Wl,-rpath-link,${ex_root}/${CONF[PLATLIBDIR]}"
 
-    ssl_opts=("--with-ssl-default-suites=openssl" "--with-openssl=${os_root}" "--with-openssl-rpath=no")
+    # Module-specific flags for _sqlite3 and _ssl/_hashlib.
+    LIBSQLITE3_CFLAGS="$(pkg-config --cflags sqlite3)"
+    LIBSQLITE3_LIBS="$(pkg-config --libs sqlite3) -Wl,-rpath,${sq_root}/${CONF[PLATLIBDIR]} -Wl,-rpath-link,${sq_root}/${CONF[PLATLIBDIR]}"
+    OPENSSL_INCLUDES="$(pkg-config --cflags-only-I openssl)"
+    OPENSSL_LDFLAGS="$(pkg-config --libs-only-L openssl)"
+    OPENSSL_LIBS="$(pkg-config --libs-only-l openssl)"
+    export LIBEXPAT_CFLAGS LIBEXPAT_LDFLAGS LIBSQLITE3_CFLAGS LIBSQLITE3_LIBS OPENSSL_INCLUDES OPENSSL_LDFLAGS OPENSSL_LIBS
 
-    # Finalize LDFLAGS with RPATHs and hardening options.
-    # We prioritize $ORIGIN to ensure local build-time binary stability.
-    append_unique ldflags "-Wl,-rpath,'\$\$ORIGIN:\$\$ORIGIN/../lib64:\$\$ORIGIN/../..'"
-    append_unique ldflags "-Wl,-rpath,${ex_root}/${CONF[PLATLIBDIR]}"
-    append_unique ldflags "-Wl,-rpath,${sq_root}/${CONF[PLATLIBDIR]}"
-    append_unique ldflags "-Wl,-rpath,${os_root}/${CONF[PLATLIBDIR]}"
+    ssl_opts=("--with-ssl-default-suites=openssl" "--with-openssl-rpath=${os_root}/${CONF[PLATLIBDIR]}")
+
+    # Put $ORIGIN FIRST in global RPATH, with NO '..' segments (required by pkg-checkiso.sh),
+    # followed by Python's own isolated /opt/lib/python3/lib64.
+    append_unique ldflags "-Wl,-rpath,'\$\$ORIGIN'"
     append_unique ldflags "-Wl,-rpath,${CONF[PYTHON_OPT_TARGET]}/${CONF[PLATLIBDIR]}"
     append_unique ldflags "-Wl,-z,origin"
-
-    # Targeted Injection for 3.13+ module build logic.
-    # We override the module-specific LDFLAGS to ensure isolation is non-negotiable.
-    local shared_rpath="-Wl,-rpath,'\$\$ORIGIN:\$\$ORIGIN/../lib64:\$\$ORIGIN/../..'"
-    export OPENSSL_LDFLAGS="${ldflags_opts} ${shared_rpath} -Wl,-rpath,${os_root}/${CONF[PLATLIBDIR]}"
-    export OPENSSL_LIBS="-lssl -lcrypto"
-    export SQLITE3_LDFLAGS="${ldflags_opts} ${shared_rpath} -Wl,-rpath,${sq_root}/${CONF[PLATLIBDIR]}"
-    export SQLITE3_LIBS="-lsqlite3"
   else
     # Fallback to system OpenSSL headers if custom libraries are not used.
     append_unique cflags "$(pkg-config --cflags openssl || true)"
     append_unique ldflags "$(pkg-config --libs-only-L openssl || true)"
   fi
 
-  # Apply global hardening and security options to ALL builds.
-  append_unique ldflags "$ldflags_opts"
+  # Merge any remaining non-duplicate environment LDFLAGS (excluding duplicate -L/-rpath for /opt/lib).
+  for _lf in ${LDFLAGS:-}; do
+    case "$_lf" in
+      -L${CONF[TARGET_BASE]}/*|-Wl,-rpath,${CONF[TARGET_BASE]}/*|-Wl,-rpath-link,${CONF[TARGET_BASE]}/*) continue ;;
+      *) append_unique ldflags "$_lf" ;;
+    esac
+  done
+  # Apply global hardening and security options to ALL builds (unquoted for token-level dedup).
+  # shellcheck disable=SC2086
+  append_unique ldflags ${ldflags_opts}
 
   export CFLAGS="${cflags# }"
   export LDFLAGS="${ldflags# }"
@@ -465,9 +697,10 @@ compile() {
     --disable-test-modules \
     --with-ensurepip=no \
     --enable-ipv6 --enable-shared \
-    --with-dbmliborder=gdbm:ndbm:bdb \
+    --with-dbmliborder=gdbm:ndbm \
     --enable-loadable-sqlite-extensions \
     --with-system-expat \
+    --with-system-libmpdec \
     --with-computed-gotos \
     --with-lto "${ssl_opts[@]}" \
     --without-static-libpython \
@@ -475,6 +708,7 @@ compile() {
 
   # BUILD FLOW: Parallel compilation using as many threads as visible CPUs.
   make -j "$(nproc)"
+  rm -rf "${CONF[PYTHON_SOURCE]}/.iso_pkgconfig"
   popd &> /dev/null
 }
 
@@ -503,15 +737,18 @@ install() {
 
   # 2. Robustness Check & Manual Fallback (Now primary for isolation)
   # We manually trigger 'ensurepip' using the staged resident interpreter with strict
-  # isolation (PYTHONHOME) to ensure it doesn't see host site-packages.
+  # isolation (PYTHONHOME + LD_PRELOAD) so DT_RPATH cannot pick a host /opt/lib/python3 libpython.
   local staged_python="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}/bin/python${CONF[PBVT]}"
   local staged_home="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}"
   local site_packages="${staged_home}/lib/python${CONF[PBVT]}/site-packages"
+  local staged_libpython
+  staged_libpython=$(staged_libpython_path "${staged_home}")
 
   if [ ! -d "${site_packages}/pip" ]; then
     log "Enforcing isolated pip bootstrap via ensurepip..."
     PYTHONHOME="${staged_home}" \
       LD_LIBRARY_PATH="${staged_home}/${CONF[PLATLIBDIR]}" \
+      LD_PRELOAD="${staged_libpython}${LD_PRELOAD:+:${LD_PRELOAD}}" \
       "${staged_python}" -I -m ensurepip --default-pip
   fi
 
@@ -537,18 +774,14 @@ install() {
   # We invoke the newly built interpreter (python3.14t) with strict isolation.
   PYTHONHOME="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}" \
     LD_LIBRARY_PATH="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}/${CONF[PLATLIBDIR]}" \
+    LD_PRELOAD="${staged_libpython}${LD_PRELOAD:+:${LD_PRELOAD}}" \
     ./python"${CONF[PBVT]}" -I "./pathfix${CONF[PBVT]}.py" \
     -i "${CONF[PYTHON_OPT_TARGET]}/bin/python${CONF[PBVT]}" -pn \
     "${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}" \
     ./*"${CONF[PBVT]}".py > /dev/null
   popd &> /dev/null
 
-  # Configuration: Configure runtime linker (ld.so) to recognize the isolated library path.
-  # Gate this to GIL builds to prevent MT delta-stripping from removing common metadata.
-  if ! ${CONF[MT_ENABLED]}; then
-    mkdir -p "${CONF[INSTALL_BASE]}/etc/ld.so.conf.d"
-    echo "${CONF[PYTHON_OPT_TARGET]}/${CONF[PLATLIBDIR]}" > "${CONF[INSTALL_BASE]}/etc/ld.so.conf.d/python${CONF[PBID]}.conf"
-  fi
+  # Isolated packages under /opt/lib resolve via DT_RPATH (no /etc/ld.so.conf.d entry).
 
   # Sanity Check: Verify if 'pip' is present in the staged site-packages.
   # Missing pip here indicates an 'ensurepip' failure during 'make install'.
@@ -558,6 +791,18 @@ install() {
   fi
 
   popd &> /dev/null
+}
+
+# staged_libpython_path(): Locate the staged libpython shared object in BuildRoot so
+# LD_PRELOAD overrides DT_RPATH when an older build already exists under /opt/lib/python3.
+staged_libpython_path() {
+  local target_root="$1"
+  local libdir="${target_root}/${CONF[PLATLIBDIR]}"
+  if [ -f "${libdir}/libpython${CONF[PBVT]}.so.1.0" ]; then
+    printf '%s' "${libdir}/libpython${CONF[PBVT]}.so.1.0"
+  else
+    find "${libdir}" -maxdepth 1 -name "libpython${CONF[PBVT]}.so.*" \( -type f -o -type l \) 2>/dev/null | head -n1 || true
+  fi
 }
 
 # bootstrap(): Enriches the core Python environment with the "IT Business Bundle."
@@ -570,18 +815,34 @@ bootstrap() {
   # Note: setuptools/wheel are no longer default in 3.12+ ensurepip.
   local target_root="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}"
   local python_bin="${target_root}/bin/python${CONF[PBVT]}"
+  local staged_libpython
+  staged_libpython=$(staged_libpython_path "${target_root}")
+  local prev_ld_preload="${LD_PRELOAD:-}"
 
   # The 13 IT related packages.
   local pkgs=(pip setuptools wheel build certifi requests virtualenv python-dateutil packaging installer pip-tools cython cffi)
 
-  # Use LD_LIBRARY_PATH and PYTHONHOME to ensure total isolation from host environment.
+  # Use LD_PRELOAD, LD_LIBRARY_PATH, and PYTHONHOME to isolate completely from host /opt/lib/python3.
   export LD_LIBRARY_PATH="${target_root}/${CONF[PLATLIBDIR]}"
   export PYTHONHOME="${target_root}"
-  for pkg in "${pkgs[@]}"; do
-    log "Enriching core bundle: $pkg"
-    "$python_bin" -I -m pip install --upgrade --ignore-installed --no-warn-script-location "$pkg"
+  if [ -n "${staged_libpython}" ]; then
+    export LD_PRELOAD="${staged_libpython}${prev_ld_preload:+:${prev_ld_preload}}"
+  fi
+  log "Enriching core bundle: ${pkgs[*]}"
+  "$python_bin" -I -m pip install --upgrade --ignore-installed --no-warn-script-location "${pkgs[@]}"
+  # Re-compile site-packages bytecode with final target paths so BUILDROOT is not baked into .pyc co_filename.
+  for _sp_sub in "lib" "${CONF[PLATLIBDIR]}"; do
+    local _sp_dir="${target_root}/${_sp_sub}/python${CONF[PBVT]}/site-packages"
+    if [ -d "$_sp_dir" ]; then
+      "$python_bin" -I -m compileall -q -f -d "${CONF[PYTHON_OPT_TARGET]}/${_sp_sub}/python${CONF[PBVT]}/site-packages" "$_sp_dir" || true
+    fi
   done
   unset PYTHONHOME
+  if [ -n "${prev_ld_preload}" ]; then
+    export LD_PRELOAD="${prev_ld_preload}"
+  else
+    unset LD_PRELOAD
+  fi
 
   # User Convenience: Standardized Binary Versioning & Symlinking.
   # We ensure all tool binaries follow the 'toolPBV' naming convention (e.g., cython3.14)
@@ -627,14 +888,14 @@ bootstrap() {
   done
   popd &> /dev/null
 
-  # Enforce GIL/MT Isolation for 3.14+ (Zero-Overlap)
-  if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 14 ] && ${CONF[MT_ENABLED]}; then
+  # Enforce GIL/MT Isolation for 3.13+ (Zero-Overlap)
+  if [ "${CONF[V_MAJOR]}" -eq 3 ] && [ "${CONF[V_MINOR]}" -ge 13 ] && ${CONF[MT_ENABLED]}; then
     cleanup_mt_delta
   fi
   unset LD_LIBRARY_PATH
 }
 
-# cleanup_mt_delta(): Enforces strict GIL/MT isolation for 3.14+ builds.
+# cleanup_mt_delta(): Enforces strict GIL/MT isolation for 3.13+ builds.
 # Architectural Note: This is the 'Delta Compression' layer. For Free-Threading
 # builds, we strip all artifacts already provided by the parallel GIL package
 # to ensure zero-overlap and reduced artifact footprint.
@@ -642,9 +903,9 @@ cleanup_mt_delta() {
   log "Enforcing MT-Delta Isolation: Stripping GIL-redundant artifacts from BuildRoot..."
   local staged_root="${CONF[INSTALL_BASE]}${CONF[PYTHON_OPT_TARGET]}"
 
-  # 1. Strip binaries/scripts lacking the 't' suffix.
-  find "${staged_root}/bin" -maxdepth 1 -type f ! -name "*t" ! -name "*t-config" ! -name "*t.py" -delete
-  find "${staged_root}/bin" -maxdepth 1 -type l ! -name "*t" ! -name "*t-config" ! -name "*t.py" -delete
+  # 1. Strip binaries/scripts not matching the MT PBVT suffix (e.g. 3.14t).
+  find "${staged_root}/bin" -maxdepth 1 -type f ! -name "*${CONF[PBVT]}" ! -name "*${CONF[PBVT]}-config" ! -name "*${CONF[PBVT]}.py" -delete
+  find "${staged_root}/bin" -maxdepth 1 -type l ! -name "*${CONF[PBVT]}" ! -name "*${CONF[PBVT]}-config" ! -name "*${CONF[PBVT]}.py" -delete
 
   # 2. Strip standard library and include headers that lack the 't' suffix.
   rm -rf "${staged_root}/lib/python${CONF[PBV]}"
@@ -691,11 +952,22 @@ validate() {
   local custom_flag=""
   ${CONF[CUSTOM_LIBS]} && custom_flag="--custom-libs"
 
+  local staged_libpython
+  staged_libpython=$(staged_libpython_path "${target_root}")
+  local prev_ld_preload="${LD_PRELOAD:-}"
   export LD_LIBRARY_PATH="${target_root}/${CONF[PLATLIBDIR]}"
   export PYTHONHOME="${target_root}"
-  "$python_bin" -I "${CONF[AUDITOR]}" --verbose ${custom_flag}
+  if [ -n "${staged_libpython}" ]; then
+    export LD_PRELOAD="${staged_libpython}${prev_ld_preload:+:${prev_ld_preload}}"
+  fi
+  "$python_bin" -I "${CONF[AUDITOR]}" --verbose ${custom_flag} --ssl-provider="${CONF[SSL_PROVIDER]}"
   unset LD_LIBRARY_PATH
   unset PYTHONHOME
+  if [ -n "${prev_ld_preload}" ]; then
+    export LD_PRELOAD="${prev_ld_preload}"
+  else
+    unset LD_PRELOAD
+  fi
 
   # Audit 3: Path Leaks (File Content level)
   # Scans all text files in the installation for absolute BuildRoot staging
@@ -717,10 +989,14 @@ validate() {
 package() {
   log "Phase: PACKAGE (Artifact Creation)"
 
+  mkdir -p "${CONF[DISTRIB_BASE]}"
   pushd "${CONF[INSTALL_BASE]}" &> /dev/null
   log "Generating final redistributable archive: ${CONF[ARCHIVE_PATH]}"
+  local tmp_archive="${CONF[ARCHIVE_PATH]}.tmp.$$"
+  rm -f "${tmp_archive}"
   # Capture the entire target hierarchy starting from the prefix root (e.g., opt/lib).
-  tar Jcf "${CONF[ARCHIVE_PATH]}" "${CONF[TARGET_BASE]##/}"
+  tar Jcf "${tmp_archive}" "${CONF[TARGET_BASE]##/}"
+  mv -f "${tmp_archive}" "${CONF[ARCHIVE_PATH]}"
   ls -l "${CONF[ARCHIVE_PATH]}"
   popd &> /dev/null
 
@@ -740,6 +1016,7 @@ main() {
   # Automated Logging: Dumps full build output to file while preserving TTY visibility.
   # Note: Disabled if specific steps are run without --all to avoid TTY issues with sudo.
   if [ "${CONF[STEP]}" == "all" ]; then
+    mkdir -p "${CONF[DISTRIB_BASE]}"
     exec &> >(tee -a "${BUILD_LOG}")
   fi
 

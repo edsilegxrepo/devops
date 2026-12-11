@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -----------------------------------------------------------------------------
-#  /usr/src/redhat/SPECS/inspect_python.py
-#  v1.1.1  2026/05/11  XdG (Auditor)
+#  /usr/src/redhat/SOURCES/inspect_python.py
+#  v1.2.0  2026/12/11  XdG (Auditor)
 # -----------------------------------------------------------------------------
 # OBJECTIVE:
 #   Act as a "Strict Quality Auditor" for the newly built Python binary.
@@ -38,14 +38,14 @@
 #   - ldd (from glibc-common): Used for dynamic resolution verification.
 # -----------------------------------------------------------------------------
 
+import argparse
+import importlib.util
+import os
+import re
+import shutil
+import subprocess  # nosec B404
 import sys
 import sysconfig
-import os
-import importlib.util
-import subprocess  # nosec B404
-import shutil
-import re
-import argparse
 
 # --- 0. Configuration & Constants ---
 OPT_PREFIX = "/opt/lib"
@@ -169,6 +169,11 @@ def check_core_modules(verbose=False):
         "lzma",
         "_thread",
         "_multiprocessing",
+        "_decimal",
+        "readline",
+        "_curses",
+        "_gdbm",
+        "_uuid",
         "Cython",
         "cffi",
         "pip",
@@ -183,15 +188,21 @@ def check_core_modules(verbose=False):
         "installer",
         "piptools",
     ]
+    if sys.version_info >= (3, 14):
+        modules.extend(["_zstd", "_hmac"])
     failed = []
+    expected_root = sys.prefix.rstrip("/")
     print("--- Core Module Isolation Audit ---")
     for m in modules:
         try:
             mod = importlib.import_module(m)
             mod_file = getattr(mod, "__file__", "builtin")
-            # C-extensions should reside within the /opt prefix
-            if mod_file != "builtin" and f"{OPT_PREFIX}/python3" not in mod_file:
-                print(f"WARNING: Module {m} loaded from unexpected path: {mod_file}")
+            # C-extensions and stdlib modules must reside strictly within sys.prefix (e.g. BuildRoot or /opt/lib/python3)
+            if mod_file != "builtin" and (
+                not isinstance(mod_file, str)
+                or not mod_file.startswith(f"{expected_root}/")
+            ):
+                failed.append(f"{m} (loaded from unexpected path: {mod_file})")
             elif verbose:
                 print(f"INFO: [OK] Module {m:<18} -> {mod_file}")
         except ImportError as e:
@@ -224,7 +235,7 @@ def check_functional_extensions(verbose=False):
         parser.Parse("<root>test</root>", True)
         print("SUCCESS: Expat functional test passed (XML parsing ok)")
         results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: Expat functional test failed: {e}")
         results.append(False)
 
@@ -244,7 +255,7 @@ def check_functional_extensions(verbose=False):
         else:
             print(f"FAILED: SQLite functional test returned unexpected result: {res}")
             results.append(False)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: SQLite functional test failed: {e}")
         results.append(False)
 
@@ -260,7 +271,7 @@ def check_functional_extensions(verbose=False):
         if ctx:
             print("SUCCESS: SSL functional test passed (Context creation ok)")
             results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: SSL functional test failed: {e}")
         results.append(False)
 
@@ -277,7 +288,7 @@ def check_functional_extensions(verbose=False):
         else:
             print(f"FAILED: Hashlib functional test returned unexpected hex: {h}")
             results.append(False)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: Hashlib functional test failed: {e}")
         results.append(False)
 
@@ -287,7 +298,7 @@ def check_functional_extensions(verbose=False):
 
         print(f"SUCCESS: Cython functional test passed (Version: {Cython.__version__})")
         results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: Cython functional test failed: {e}")
         results.append(False)
 
@@ -298,7 +309,7 @@ def check_functional_extensions(verbose=False):
         cffi.FFI()
         print("SUCCESS: CFFI functional test passed (FFI instantiation ok)")
         results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: CFFI functional test failed: {e}")
         results.append(False)
 
@@ -312,14 +323,15 @@ def check_functional_extensions(verbose=False):
             f"SUCCESS: Requests functional test passed (Version: {requests.__version__})"
         )
         results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: Requests functional test failed: {e}")
         results.append(False)
 
     # 8. Test Dateutil (Timezone arithmetic check)
     try:
-        from dateutil.relativedelta import relativedelta
         from datetime import datetime
+
+        from dateutil.relativedelta import relativedelta
 
         now = datetime.now()
         plus_month = now + relativedelta(months=1)
@@ -327,9 +339,25 @@ def check_functional_extensions(verbose=False):
             print(f"DEBUG: dateutil relativedelta test: {now} -> {plus_month}")
         print("SUCCESS: Dateutil functional test passed (Arithmetic ok)")
         results.append(True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
         print(f"FAILED: Dateutil functional test failed: {e}")
         results.append(False)
+
+    # 9. Test Zstd (3.14+ PEP 784)
+    if sys.version_info >= (3, 14):
+        try:
+            from compression import zstd
+
+            payload = b"isolated-python-zstd-check" * 4
+            if zstd.decompress(zstd.compress(payload)) == payload:
+                print("SUCCESS: Zstd functional test passed (compression.zstd ok)")
+                results.append(True)
+            else:
+                print("FAILED: Zstd functional test roundtrip mismatch")
+                results.append(False)
+        except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
+            print(f"FAILED: Zstd functional test failed: {e}")
+            results.append(False)
 
     return all(results)
 
@@ -361,7 +389,7 @@ def check_binary_isolation(prefix, verbose=False):
                 with open(path, "rb") as f:
                     if f.read(4) != b"\x7fELF":
                         continue
-            except (IOError, PermissionError):
+            except OSError:
                 continue
 
             elf_count += 1
@@ -403,6 +431,10 @@ def check_binary_isolation(prefix, verbose=False):
                         violations.append(
                             f"HEADER LEAK: {path} (Missing $ORIGIN RPATH)"
                         )
+                    elif not rpath_val.split(":")[0].startswith("$ORIGIN"):
+                        violations.append(
+                            f"HEADER ORDER LEAK: {path} ($ORIGIN must be first in RPATH: [{rpath_val}])"
+                        )
                     elif args_global.custom_libs and OPT_PREFIX not in rpath_val:
                         violations.append(
                             f"ISOLATION LEAK: {path} (Custom libs requested but {OPT_PREFIX} missing from RPATH: [{rpath_val}])"
@@ -414,14 +446,39 @@ def check_binary_isolation(prefix, verbose=False):
                     pass
 
                 # 4. Dependency Resolution Audit (Runtime Reality)
-                # Use absolute path and audit trusted input (Bandit B603, B607)
+                # Ensure ldd resolves staged libs from prefix/<platlibdir> rather than an
+                # older host installation under /opt/lib when DT_RPATH is present.
+                ldd_env = os.environ.copy()
+                ldd_env.pop("LD_PRELOAD", None)
+                platlibdir = sysconfig.get_config_var("PLATLIBDIR") or "lib64"
+                staged_libdir = os.path.join(prefix.rstrip("/"), platlibdir)
+                existing_ld = ldd_env.get("LD_LIBRARY_PATH", "")
+                ldd_env["LD_LIBRARY_PATH"] = (
+                    f"{staged_libdir}:{existing_ld}" if existing_ld else staged_libdir
+                )
+                preload_libs = [
+                    os.path.join(staged_libdir, lib)
+                    for lib in needed_libs
+                    if os.path.exists(os.path.join(staged_libdir, lib))
+                ]
+                if preload_libs:
+                    ldd_env["LD_PRELOAD"] = ":".join(preload_libs)
                 ldd_res = subprocess.run(
                     [LDD_BIN, path],
                     capture_output=True,
                     text=True,
+                    env=ldd_env,
                     check=True,  # type: ignore
                 )  # nosec B603
+                expected_tls_subdir = (
+                    "aws-lc" if args_global.ssl_provider == "aws-lc" else "openssl"
+                )
                 for line in ldd_res.stdout.splitlines():
+                    if "=> not found" in line:
+                        violations.append(
+                            f"UNRESOLVED LIBRARY: {path} -> {line.strip()}"
+                        )
+                        continue
                     if "=>" in line:
                         lib_part, path_part = line.split("=>")
                         lib_name = lib_part.strip()
@@ -436,12 +493,20 @@ def check_binary_isolation(prefix, verbose=False):
                             )
                             is_internal = resolved_path.startswith(prefix)
 
-                            # If custom-libs is enabled, we strictly forbid system resolution for core libs.
-                            # If disabled, we only forbid resolution to the build/src tree.
+                            # If custom-libs is enabled, strictly forbid system resolution
+                            # and enforce the selected /opt/lib TLS provider.
                             if args_global.custom_libs:
                                 if is_forbidden and not is_internal:
                                     violations.append(
                                         f"SYSTEM DEPENDENCY LEAK: {path} -> {lib_name} resolves to {resolved_path}"
+                                    )
+                                elif (
+                                    "libssl" in lib_name or "libcrypto" in lib_name
+                                ) and not resolved_path.startswith(
+                                    f"{OPT_PREFIX}/{expected_tls_subdir}/"
+                                ):
+                                    violations.append(
+                                        f"WRONG TLS PROVIDER: {path} -> {lib_name} resolves to {resolved_path} (expected {OPT_PREFIX}/{expected_tls_subdir}/)"
                                     )
                             else:
                                 if SRC_PREFIX in resolved_path and not is_internal:
@@ -455,7 +520,9 @@ def check_binary_isolation(prefix, verbose=False):
                                 )
 
             except subprocess.CalledProcessError as e:
-                print(f"WARNING: Could not audit {file}: {e}")
+                violations.append(
+                    f"AUDIT COMMAND FAILURE: Could not inspect {path}: {e}"
+                )
 
     print(f"INFO: Audited {elf_count} ELF binaries.")
 
@@ -493,7 +560,7 @@ def check_internal_variables(prefix, verbose=False):
         if val is None:
             continue
         val_str = str(val)
-        if expected_prefix not in val_str:
+        if val_str != expected_prefix and not val_str.startswith(f"{expected_prefix}/"):
             violations.append(
                 f"VARIABLE LEAK: {name} = '{val_str}' (Missing expected root: {expected_prefix})"
             )
@@ -503,7 +570,7 @@ def check_internal_variables(prefix, verbose=False):
     # 3. Sysconfig Path Integrity
     for name in ["stdlib", "platstdlib", "purelib", "platlib", "include"]:
         path = sysconfig.get_path(name)
-        if expected_prefix not in path:
+        if path != expected_prefix and not path.startswith(f"{expected_prefix}/"):
             violations.append(
                 f"SYSCONFIG LEAK: {name} = '{path}' (Missing expected root: {expected_prefix})"
             )
@@ -580,10 +647,10 @@ def check_performance_metadata(verbose=False):
         if val == expected:
             print(f"SUCCESS: {var} is correctly active ({val})")
         else:
-            # Fallback check for LTO in CFLAGS
-            cflags = sysconfig.get_config_var("CONFIGURE_CFLAGS") or ""
+            # Fallback check for LTO in CFLAGS / LTOCFLAGS
+            cflags = (sysconfig.get_config_var("CONFIGURE_CFLAGS") or "") + " " + (sysconfig.get_config_var("LTOCFLAGS") or "")
             if var == "Py_LTO" and "-flto" in cflags:
-                print(f"SUCCESS: {var} is active via CFLAGS (-flto)")
+                print(f"SUCCESS: {var} is active via CFLAGS/LTOCFLAGS (-flto)")
             else:
                 print(
                     f"WARNING: {var} is '{val}', expected '{expected}' (Potential performance loss)"
@@ -644,6 +711,12 @@ def main():
         "--custom-libs",
         action="store_true",
         help="Enforce strict /opt/lib isolation for core libraries",
+    )
+    parser.add_argument(
+        "--ssl-provider",
+        choices=["aws-lc", "openssl", "openssl4"],
+        default="aws-lc",
+        help="Expected isolated TLS provider under /opt/lib (default: aws-lc)",
     )
     args_global = parser.parse_args()
 

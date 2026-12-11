@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -----------------------------------------------------------------------------
 # pathfix.py
-# v1.0.1xg  2026/05/11  XDG / MIS Center
+# v1.0.2xg  2026/12/11  XDG / MIS Center
 # -----------------------------------------------------------------------------
 """
 # OBJECTIVE:
@@ -23,15 +23,17 @@
 #               -> Create .bak -> Write Temp -> Atomic Replace -> Rollback if Error
 """
 
+from __future__ import annotations
+
 import argparse
 import fnmatch
 import logging
 import os
 import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Set
 
 # Setup logging architecture
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -71,9 +73,9 @@ class Config:
     keep_flags: bool
     add_flags: bytes
     keep_space: bool
-    file_pattern: Optional[str] = None
-    max_depth: Optional[int] = None
-    custom_excludes: Set[str] = field(default_factory=set)
+    file_pattern: str | None = None
+    max_depth: int | None = None
+    custom_excludes: set[str] = field(default_factory=set)
 
 
 # --- CORE UTILITIES ---
@@ -97,13 +99,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-p", "--preserve", action="store_true", help="Preserve mtime/atime"
     )
-    parser.add_argument(
+    backup_group = parser.add_mutually_exclusive_group()
+    backup_group.add_argument(
         "-b",
         "--backup",
         action="store_true",
         help="Commit backup (.bak) to disk after success",
     )
-    parser.add_argument(
+    backup_group.add_argument(
         "-n",
         "--no-backup",
         action="store_true",
@@ -149,7 +152,7 @@ def parse_args() -> argparse.Namespace:
         parser.error("The interpreter path must be absolute (starting with '/')")
     if " " in args.add_flags:
         parser.error(
-            "Injected flags (-a) cannot contains spaces (standard Linux shebang constraint)"
+            "Injected flags (-a) cannot contain spaces (standard Linux shebang constraint)"
         )
 
     return args
@@ -170,20 +173,35 @@ def get_flags(line: bytes, config: Config) -> bytes:
     """
     Extracts existing flags and merges them with user-defined additions.
     Handles the common Linux shell limitation where the entire argument string
-    is passed as a single block to the interpreter.
+    is passed as a single block to the interpreter, ignoring wrapper flags such
+    as `env -S` that precede the Python executable token.
     """
-    old_flags = b""
+    old_flag_tokens = []
     if config.keep_flags:
-        shebang = line.rstrip(b"\n\r")
-        start = shebang.find(b" -")
-        if start != -1:
-            old_flags = shebang[start + 2 :]
+        tokens = line.rstrip(b"\n\r")[2:].lstrip().split()
+        py_idx = next(
+            (i for i, tok in enumerate(tokens) if b"python" in tok.lower()),
+            None,
+        )
+        if py_idx is not None:
+            for tok in tokens[py_idx + 1 :]:
+                if tok.startswith(b"-") and len(tok) > 1:
+                    old_flag_tokens.append(tok[1:])
 
-    if not (old_flags or config.add_flags):
+    if not (old_flag_tokens or config.add_flags):
         return b""
 
-    # Construction: Join added flags and old flags behind a single '-'
-    return b" -" + config.add_flags + old_flags
+    # Avoid duplicating single-letter flags when combining add_flags + old_flags.
+    # Only merge compact single-letter option bundles when a space-free result is needed.
+    combined = config.add_flags
+    for tok in old_flag_tokens:
+        if tok.startswith(b"-"):
+            continue
+        for ch in tok:
+            byte_ch = bytes([ch])
+            if byte_ch not in combined:
+                combined += byte_ch
+    return b" -" + combined
 
 
 def fix_line(line: bytes, config: Config) -> bytes:
@@ -230,7 +248,7 @@ def is_python_candidate(path_obj: Path, config: Config) -> bool:
             with open(path_obj, "rb") as f:
                 header = f.read(1024)
                 return header.startswith(b"#!") and b"python" in header.lower()
-        except (IOError, PermissionError):
+        except OSError:
             pass
     return False
 
@@ -252,10 +270,20 @@ def process_file(file_path: Path, config: Config) -> bool:
       6. Metadata restoration (copymode/utime).
       7. Cleanup backup unless -b is set.
     """
-    backup_path = file_path.with_name(file_path.name + ".bak")
-    temp_path = file_path.with_name("@" + file_path.name)
+    if file_path.is_symlink():
+        return True
+
+    backup_path = file_path.with_name(f"{file_path.name}.{os.getpid()}.bak")
+    temp_path: Path | None = None
 
     try:
+        # Check whether an update is needed before creating a backup on disk.
+        with open(file_path, "rb") as f:
+            first_line = f.readline()
+            new_first_line = fix_line(first_line, config)
+            if first_line == new_first_line:
+                return True
+
         # Phase 1: Security Setup
         original_stat = file_path.stat()
         shutil.copy2(file_path, backup_path)
@@ -263,40 +291,35 @@ def process_file(file_path: Path, config: Config) -> bool:
 
         # Phase 2: Processing (Closed loop)
         with open(file_path, "rb") as f:
-            first_line = f.readline()
-            new_first_line = fix_line(first_line, config)
-
-            # Optimization: Skip if no change is actualy required
-            if first_line == new_first_line:
-                backup_path.unlink()
-                return False
-
-            try:
-                with open(temp_path, "wb") as g:
-                    logger.info(f"{file_path}: Updating shebang...")
-                    g.write(new_first_line)
-                    shutil.copyfileobj(f, g)  # Stream remainder of file efficiently
-            except Exception as e:
-                if temp_path.exists():
-                    temp_path.unlink()
-                raise e
+            f.readline()  # Skip original first line already transformed above
+            with tempfile.NamedTemporaryFile(
+                dir=file_path.parent, prefix=f".{file_path.name}.", delete=False
+            ) as g:
+                temp_path = Path(g.name)
+                logger.info(f"{file_path}: Updating shebang...")
+                g.write(new_first_line)
+                shutil.copyfileobj(f, g)  # Stream remainder of file efficiently
 
         # Phase 3: Committal
         # On modern systems, os.replace is atomic (File is never missing or empty).
         shutil.copymode(file_path, temp_path)  # Transfer permission bits
         os.replace(temp_path, file_path)
+        temp_path = None
 
-        # Restore timestamps if requested
+        # Restore timestamps if requested (preserving nanosecond resolution)
         if config.preserve_timestamps:
-            os.utime(file_path, (original_stat.st_atime, original_stat.st_mtime))
+            os.utime(
+                file_path,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+            )
 
         # Final cleanup of the transactional safety net
         if not config.keep_backup:
             backup_path.unlink()
 
-        return False
+        return True
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — trigger atomic rollback on any swap/write error
         logger.error(f"ENGINE FAILURE: {file_path}: {e}")
 
         # ROLLBACK ARCHITECTURE
@@ -313,10 +336,10 @@ def process_file(file_path: Path, config: Config) -> bool:
                     f"FATAL ROLLBACK ERROR: Manual intervention required! Copy at {backup_path}: {roll_err}"
                 )
 
-        if temp_path.exists():
+        if temp_path is not None and temp_path.exists():
             temp_path.unlink()
 
-        return True
+        return False
 
 
 def walk_and_process(start_path: Path, config: Config) -> int:
@@ -351,9 +374,12 @@ def walk_and_process(start_path: Path, config: Config) -> int:
         # 3. File Processing loop
         for name in files:
             file_path = root_path / name
-            if is_python_candidate(file_path, config):
-                if process_file(file_path, config):
-                    errors += 1
+            if file_path.is_symlink():
+                continue
+            if is_python_candidate(file_path, config) and not process_file(
+                file_path, config
+            ):
+                errors += 1
     return errors
 
 
@@ -393,11 +419,14 @@ def main():
             exit_code = 1
             continue
 
+        if path.is_symlink():
+            logger.debug(f"SKIPPING symlink: {path}")
+            continue
+
         if path.is_file():
             # Handle explicit file paths passed on the CLI
-            if is_python_candidate(path, config):
-                if process_file(path, config):
-                    exit_code = 1
+            if is_python_candidate(path, config) and not process_file(path, config):
+                exit_code = 1
         elif path.is_dir():
             # Handle recursive directory scanning
             exit_code += walk_and_process(path, config)
