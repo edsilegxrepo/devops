@@ -463,7 +463,11 @@ sync_helper() {
 }
 
 sync_helper "pkg-common.inc"
+sync_helper "iso-common.inc"
 sync_helper "pkg-verify.sh"
+sync_helper "pkg-apxs.sh"
+sync_helper "pkg-isostrip.sh"
+sync_helper "pkg-checkiso.sh"
 if [ "$PLATFORM" = "rust" ]; then
   sync_helper "rust-toolchain.inc"
   sync_helper "zig-musl.sh"
@@ -606,6 +610,7 @@ with open(template_file, "r") as f:
 def escape_rpm_pct(s):
     return re.sub(r"%(?![{%])", "%%", s)
 
+# Replace regex pattern once or globally and abort if placeholder/anchor is missing
 def must_sub(pattern, repl, text, label, count=0, flags=0):
     fn = repl if callable(repl) else (lambda _: repl)
     new_text, n = re.subn(pattern, fn, text, count=count, flags=flags)
@@ -621,6 +626,7 @@ UNRESOLVED_TOKENS = (
     "<description_of_daemon>",
 )
 
+# Verify no unsubstituted <placeholder> tokens remain before writing generated files
 def assert_no_placeholders(text, path):
     found = [tok for tok in UNRESOLVED_TOKENS if tok in text]
     if found:
@@ -710,6 +716,7 @@ if extra_deps:
 if is_daemon == 1:
     sources_dir = os.environ["PKG_SOURCES_DIR"]
     tmpl_sources_dir = os.environ["PKG_TEMPLATE_SOURCES_DIR"]
+    # Resolve daemon template overrides from TOPDIR/SOURCES before falling back to TEMPLATE/SOURCES
     def find_tmpl(fname):
         p = os.path.join(sources_dir, fname)
         return p if os.path.exists(p) else os.path.join(tmpl_sources_dir, fname)

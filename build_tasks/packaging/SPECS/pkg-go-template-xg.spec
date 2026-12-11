@@ -3,12 +3,13 @@
 # ==============================================================================
 #
 # INSTRUCTIONS FOR CREATING A NEW GO PACKAGE:
-#   TIP: To automate scaffolding, use SOURCES/pkg-make.sh:
-#        SOURCES/pkg-make.sh --platform go --name <name> --version <ver> [options]
+#   TIP: To automate scaffolding, use TEMPLATE/SOURCES/pkg-make.sh:
+#        /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh --platform go --name <name> --version <ver> [options]
 #
 #   Manual Steps:
-#   1. Copy this template to SPECS/<name>-xg.spec:
-#        cp SPECS/pkg-go-template-xg.spec SPECS/<name>-xg.spec
+#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#        cp /usr/src/packages/TEMPLATE/SPECS/pkg-go-template-xg.spec SPECS/<name>-xg.spec
+#        cp /usr/src/packages/TEMPLATE/SOURCES/{pkg-common.inc,go-toolchain.inc,pkg-verify.sh,pkg-deb.sh} SOURCES/
 #   2. Set feature toggles below:
 #        use_cgo:            0 = pure Go (CGO_ENABLED=0, Zig NOT used/required)
 #                            1 = static CGO musl via Zig (e.g. SQLite / C libs)
@@ -214,17 +215,12 @@ export GOPROXY="%{go_proxy}"
 %endif
 
 
-%clean
-%pkg_clean_buildroot
-
-
 %if %{with rpm}
 %if "%{?completion_cmd}" != ""
 %files -f completions.files
 %else
 %files
 %endif
-%defattr(-,root,root,-)
 %license %{license_file}
 %doc %{doclist}
 %{_bindir}/%{bin_name}

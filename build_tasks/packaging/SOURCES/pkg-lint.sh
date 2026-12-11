@@ -12,7 +12,7 @@
 #   - Check helpers (`fail`, `warn`, `check_rpmspec`) with clean mktemp trap.
 #   - Stage [1/4]: bash -n, +x mode, and shellcheck on TEMPLATE/SOURCES and TOPDIR/SOURCES.
 #   - Stage [2/4]: Byte-for-byte sync check (cmp -s) of shared helpers/includes.
-#   - Stage [3/4-3c]: rpmspec -P across live specs + pkg-make.sh rendered Go/Rust smoke specs.
+#   - Stage [3/4-3d]: rpmspec -P across live specs + Go, Rust & C isolation smoke specs.
 #   - Stage [4/4]: rpmlint on specs, lintian on STAGING/*.deb, optional --go-dir/--rust-dir/--scan.
 #
 # Functionality & Data Flows:
@@ -149,10 +149,14 @@ done
 echo "==> [2/4] Checking TEMPLATE <-> ${TOPDIR}/SOURCES synchronization..."
 SHARED_FILES=(
   "pkg-common.inc"
+  "iso-common.inc"
   "go-toolchain.inc"
   "rust-toolchain.inc"
   "pkg-deb.sh"
   "pkg-verify.sh"
+  "pkg-apxs.sh"
+  "pkg-isostrip.sh"
+  "pkg-checkiso.sh"
   "zig-musl.sh"
   "pkg-make.sh"
   "pkg-fetch-src.sh"
@@ -235,6 +239,9 @@ C_ISO_TMPL="${TEMPLATE_ROOT}/SPECS/pkg-c-isolation-template-xg.spec"
 if [ -f "$C_ISO_TMPL" ]; then
   if [ -f /etc/rpm/includes/macros-cs.inc ]; then
     echo "==> [3d/4] Smoke-testing pkg-c-isolation-template-xg.spec (library + dependent-libs binary)..."
+    cp -af "${TEMPLATE_ROOT}/SOURCES/iso-common.inc" "${TMP_RENDER}/SOURCES/iso-common.inc"
+    cp -af "${TEMPLATE_ROOT}/SOURCES/pkg-isostrip.sh" "${TMP_RENDER}/SOURCES/pkg-isostrip.sh"
+    cp -af "${TEMPLATE_ROOT}/SOURCES/pkg-checkiso.sh" "${TMP_RENDER}/SOURCES/pkg-checkiso.sh"
     C_ISO_LIB="${TMP_RENDER}/SPECS/lintcisolib-xg.spec"
     C_ISO_BIN="${TMP_RENDER}/SPECS/lintcisobin-xg.spec"
     sed \

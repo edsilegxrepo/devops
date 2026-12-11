@@ -157,9 +157,8 @@
 # ------------------------------------------------------------------------------
 # 6. DRY Spec Lifecycle Macros (BuildRequires, Staging, Install, Check, Daemon)
 # ------------------------------------------------------------------------------
-# Inject BuildRoot plus baseline and conditional BuildRequires driven by spec toggles
+# Inject baseline and conditional BuildRequires driven by spec toggles
 %define pkg_common_buildrequires \
-BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n) \
 BuildRequires:  tar patch \
 BuildRequires:  file binutils \
 %if %{with rpm} && %{is_daemon} \
