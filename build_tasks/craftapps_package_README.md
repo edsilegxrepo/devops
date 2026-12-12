@@ -89,8 +89,8 @@ flowchart TD
    - Core packaging primitives — host platform detection (`PLATFORM`), dual-layer path translation (`enforce_drive_path`, `to_posix_path`), defensive deletion containment (`safe_rm_rf`, `safe_rm_f`), signal lifecycle traps (`cleanup_workspace`), and transactional `.tmp` release staging (`atomic_stage_package`) — are delegated to [`client_package_common.sh`](client_package_common.sh). Full architectural details and API specifications are centralized in [`client_package_common_README.md`](client_package_common_README.md).
 2. **Dual-Action Pipeline (`--action build` vs `--action deploy`)**:
    - Seamlessly pairs automated release packaging and multi-platform aggregation with direct host installation and extraction into target environments.
-3. **Resilient GitHub Release Discovery**:
-   - Initial application releases or interim builds are frequently published as pre-releases on GitHub. Querying `/releases/latest` for such repositories returns an HTTP 404 response. The script catches 404s and automatically queries `/releases?per_page=1`, extracting the most recent published release object using `jq`.
+3. **Stable-Only GitHub Release Discovery**:
+   - Unprefixed lookups query `/releases/latest` first (so any number of newer nightly or pre-release builds cannot push the latest stable release out of the API page window), and paginated fallback queries up to 100 releases while strictly excluding drafts, GitHub pre-releases, and nightly/alpha/beta/rc/dev/canary/snapshot/preview tags.
 4. **Credential Auto-Discovery**:
    - Automatically probes the authenticated GitHub CLI (`gh auth token`) if `$GITHUB_TOKEN` is not explicitly set in the environment or passed via `--token`. This seamlessly elevates the API rate limit from 60 requests/hour to 5,000 requests/hour.
 5. **Flexible Deployment Layouts**:

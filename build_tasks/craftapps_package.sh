@@ -47,7 +47,8 @@
 #      per-execution and per-package workspaces, and ensures guaranteed cleanup
 #      on EXIT, INT, TERM, or HUP signals.
 #   5. GitHub API Discovery & JQ Asset Filter:
-#      Queries GitHub Releases (with pre-release fallback), handles API rate limits
+#      Queries GitHub Releases (stable releases only; excludes drafts,
+#      prereleases, and nightly tags), handles API rate limits
 #      (leveraging gh auth token for 5,000 req/hr), and extracts matching x86_64
 #      Linux (.tar.gz) and Windows (.zip) release assets.
 #   6. Semantic Version Evaluator:
@@ -425,6 +426,33 @@ _normalize_archive() {
 #   5. Deploys binaries directly (--flatten) or preserves archive subdirectories.
 #   6. Excludes companion CLI binaries if requested (--no-cli).
 #   7. Purges source archives if requested and deployment succeeded (--purge-source).
+# _select_latest_stable_candidate <app_name> <candidate_path_or_name...>
+# Prints the highest-versioned non-prerelease archive from candidates.
+_select_latest_stable_candidate() {
+    local app_name="$1"
+    shift
+    local best_item="" best_ver="none" cand bname ver
+    for cand in "$@"; do
+        [[ -n "$cand" ]] || continue
+        bname=$(basename "$cand")
+        if is_prerelease_version "$bname"; then
+            continue
+        fi
+        if [[ "$bname" =~ ^${app_name}-([0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]*))(\.zip|-) ]]; then
+            ver="${BASH_REMATCH[1]}"
+            if [[ "$best_ver" == "none" ]] || is_version_newer "$ver" "$best_ver"; then
+                best_ver="$ver"
+                best_item="$cand"
+            fi
+        elif [[ -z "$best_item" ]]; then
+            best_item="$cand"
+        fi
+    done
+    if [[ -n "$best_item" ]]; then
+        printf '%s\n' "$best_item"
+    fi
+}
+
 run_deploy_pipeline() {
     log_step "Starting Craft Apps Deployment..."
 
@@ -506,11 +534,17 @@ run_deploy_pipeline() {
         local archive_to_purge=""
 
         if [[ "$SOURCE_IS_URL" == true ]]; then
-            # Find matching zip in remote HTML index with delimiter boundary
-            local remote_filename
-            remote_filename=$(echo "$url_index_html" | grep -o -i -E "(^|[\"'/>< ])(${app_name}-[0-9][^\"'<> ]*\.zip)" | sed -E "s|^[\"'/>< ]||" | sort -V | tail -n1)
+            # Find highest stable zip in remote HTML index (pipefail-safe)
+            local url_candidates=() _match
+            while IFS= read -r _match; do
+                [[ -n "$_match" ]] && url_candidates+=("$_match")
+            done < <(echo "$url_index_html" | grep -o -i -E "(^|[\"'/>< ])(${app_name}-[0-9][^\"'<> ]*\.zip)" | sed -E "s|^[\"'/>< ]||" || true)
+            local remote_filename=""
+            if [[ ${#url_candidates[@]} -gt 0 ]]; then
+                remote_filename=$(_select_latest_stable_candidate "$app_name" "${url_candidates[@]}" || true)
+            fi
             if [[ -z "$remote_filename" ]]; then
-                log_warn "No archive found at URL for $app_name."
+                log_warn "No stable archive found at URL for $app_name (prereleases/nightlies excluded)."
                 skipped_count=$((skipped_count + 1))
                 safe_rm_rf "$CURRENT_BUILD_DIR"
                 CURRENT_BUILD_DIR=""
@@ -549,22 +583,16 @@ run_deploy_pipeline() {
                 continue
             fi
 
-            # Select latest version
-            local best_file=""
-            local best_ver="none"
-            for cf in "${candidate_files[@]}"; do
-                local bname
-                bname=$(basename "$cf")
-                if [[ "$bname" =~ ^${app_name}-([0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]*))(\.zip|-) ]]; then
-                    local ver="${BASH_REMATCH[1]}"
-                    if [[ "$best_ver" == "none" ]] || is_version_newer "$ver" "$best_ver"; then
-                        best_ver="$ver"
-                        best_file="$cf"
-                    fi
-                elif [[ -z "$best_file" ]]; then
-                    best_file="$cf"
-                fi
-            done
+            # Select latest stable version (exclude nightly/prerelease archives)
+            local best_file
+            best_file=$(_select_latest_stable_candidate "$app_name" "${candidate_files[@]}" || true)
+            if [[ -z "$best_file" ]]; then
+                log_warn "No stable archive found in source for $app_name (prereleases/nightlies excluded)."
+                skipped_count=$((skipped_count + 1))
+                safe_rm_rf "$CURRENT_BUILD_DIR"
+                CURRENT_BUILD_DIR=""
+                continue
+            fi
 
             archive_file="$best_file"
             archive_to_purge="$best_file"

@@ -90,7 +90,7 @@ verify_file_checksum() {
     return 0
 }
 
-# fetch_text <url> [max_time] [allow_file_scheme] [user_agent] [bearer_token] [accept_header]
+# fetch_text <url> [max_time] [allow_file_scheme] [user_agent] [bearer_token] [accept_header] [quiet_errors]
 # Unified HTTP(S) text/JSON fetcher with scheme validation, retries, timeouts,
 # and subshell-safe temporary stderr capture (cleans up even inside $(...)).
 fetch_text() {
@@ -100,6 +100,7 @@ fetch_text() {
     local ua="${4:-client-packager}"
     local token="${5:-}"
     local accept="${6:-}"
+    local quiet_errors="${7:-false}"
 
     validate_download_url "$url" "$allow_file" || return 1
 
@@ -129,7 +130,13 @@ fetch_text() {
     trap - RETURN
 
     if [[ $rc -ne 0 ]]; then
-        log_warn "Request failed (exit=${rc}) for ${url}: ${err_msg:-curl error}"
+        if [[ "$rc" -eq 22 && ( "$err_msg" == *"403"* || "$err_msg" == *"429"* ) ]]; then
+            [[ "$quiet_errors" != "true" ]] && log_error "HTTP rate-limit / forbidden response for ${url}: ${err_msg}"
+            return 2
+        fi
+        if [[ "$quiet_errors" != "true" ]]; then
+            log_warn "Request failed (exit=${rc}) for ${url}: ${err_msg:-curl error}"
+        fi
         return "$rc"
     fi
 
@@ -225,24 +232,28 @@ download_asset() {
 # ------------------------------------------------------------------------------
 declare -A _GH_RELEASE_CACHE=()
 
-# gh_fetch_releases_json <owner/repo> [per_page] [token] [user_agent]
-gh_fetch_releases_json() {
-    local repo="$1" per_page="${2:-10}" token="${3:-${GITHUB_TOKEN:-}}" ua="${4:-client-packager}"
-    local cache_key="${repo}:${per_page}"
+# _gh_fetch_cached_json <cache_key> <url> <repo> [token] [user_agent] [quiet_errors]
+# Shared cached GitHub API JSON fetcher handling gh CLI auth fallback and rate limits.
+_gh_fetch_cached_json() {
+    local cache_key="$1" url="$2" repo="$3"
+    local token="${4:-${GITHUB_TOKEN:-}}" ua="${5:-client-packager}" quiet_errors="${6:-false}"
 
     if [[ -n "${_GH_RELEASE_CACHE[$cache_key]:-}" ]]; then
         printf '%s' "${_GH_RELEASE_CACHE[$cache_key]}"
         return 0
     fi
 
-    local url="https://api.github.com/repos/${repo}/releases?per_page=${per_page}"
     if [[ -z "$token" ]] && command -v gh > /dev/null 2>&1; then
         token=$(gh auth token 2> /dev/null || true)
     fi
 
-    local response=""
-    if ! response=$(fetch_text "$url" 30 false "$ua" "$token" "application/vnd.github+json") || [[ -z "$response" ]]; then
-        log_warn "GitHub API request failed or returned empty response for ${repo}"
+    local response="" rc=0
+    response=$(fetch_text "$url" 30 false "$ua" "$token" "application/vnd.github+json" "$quiet_errors") || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "GitHub API rate limit exceeded for ${repo}. Provide --token or run 'gh auth login'."
+        return 2
+    elif [[ $rc -ne 0 || -z "$response" ]]; then
+        [[ "$quiet_errors" != "true" ]] && log_warn "GitHub API request failed or returned empty response for ${repo}"
         return 1
     fi
 
@@ -255,27 +266,75 @@ gh_fetch_releases_json() {
     printf '%s' "$response"
 }
 
-# gh_resolve_release <owner/repo> <tool_key> [tag_prefix] [token]
+# gh_fetch_latest_release_json <owner/repo> [token] [user_agent]
+# Queries GitHub's /releases/latest endpoint quietly so repos with no latest pointer
+# fall through cleanly to paginated release listing.
+gh_fetch_latest_release_json() {
+    local repo="$1" token="${2:-${GITHUB_TOKEN:-}}" ua="${3:-client-packager}"
+    _gh_fetch_cached_json "${repo}:latest" "https://api.github.com/repos/${repo}/releases/latest" "$repo" "$token" "$ua" true
+}
+
+# gh_fetch_releases_json <owner/repo> [per_page] [token] [user_agent]
+gh_fetch_releases_json() {
+    local repo="$1" per_page="${2:-100}" token="${3:-${GITHUB_TOKEN:-}}" ua="${4:-client-packager}"
+    _gh_fetch_cached_json "${repo}:${per_page}" "https://api.github.com/repos/${repo}/releases?per_page=${per_page}" "$repo" "$token" "$ua" false
+}
+
+# _gh_filter_stable_release <release_or_array_json> <tag_prefix> <allow_prerelease>
+# Selects the first matching non-draft semver release, rejecting GitHub prereleases
+# and nightly/alpha/beta/rc/dev/canary/snapshot/preview tags unless allow_prerelease is "true".
+_gh_filter_stable_release() {
+    local json_input="$1" tag_prefix="$2" allow_pre="$3"
+    jq -c --arg pfx "$tag_prefix" --arg allow_pre "$allow_pre" '
+        (if type == "array" then . else [ . ] end)
+        | [ .[]?
+            | select(type == "object")
+            | select(.draft | not)
+            | select(($pfx == "") or ((.tag_name // "") | startswith($pfx)))
+            | (.tag_name // "" | (if $pfx != "" then .[($pfx | length):] else . end)) as $tag_tail
+            | select($tag_tail | test("^[vV]?[0-9]+([.][0-9]+)+"))
+            | select(
+                ($allow_pre == "true") or (
+                    (.prerelease | not)
+                    and (($tag_tail | test("(^|[-_.])(nightly|alpha|beta|dev|canary|snapshot|preview|pre[0-9]*)([-_.0-9]|$)"; "i")) | not)
+                    and (($tag_tail | test("(^|[-_.0-9])rc[0-9]*([-_.]|$)"; "i")) | not)
+                    and (((.name // "") | test("(^|[^a-zA-Z0-9])nightly([^a-zA-Z0-9]|$)"; "i")) | not)
+                )
+            )
+        ] | first // empty
+    ' <<< "$json_input" 2> /dev/null || true
+}
+
+# gh_resolve_release <owner/repo> <tool_key> [tag_prefix] [token] [allow_prerelease]
 # Prints "<remote_ver>\t<tag_name>\t<single_release_json>". Returns 2 on rate limit.
 gh_resolve_release() {
-    local repo="$1" tool="$2" tag_prefix="${3:-}" token="${4:-${GITHUB_TOKEN:-}}"
-    local per_page=8
-    [[ -n "$tag_prefix" ]] && per_page=30
+    local repo="$1" tool="$2" tag_prefix="${3:-}" token="${4:-${GITHUB_TOKEN:-}}" allow_prerelease="${5:-false}"
+    local rel_obj="" rc=0
 
-    local rels_json rc=0
-    rels_json=$(gh_fetch_releases_json "$repo" "$per_page" "$token") || rc=$?
-    if [[ $rc -ne 0 || -z "$rels_json" ]]; then
-        return "$rc"
+    # For unprefixed stable lookups, query /releases/latest first so arbitrary counts of
+    # newer nightly/prerelease entries never push the latest stable release out of range.
+    if [[ -z "$tag_prefix" && "$allow_prerelease" != "true" ]]; then
+        local latest_json=""
+        latest_json=$(gh_fetch_latest_release_json "$repo" "$token") || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            return 2
+        elif [[ $rc -eq 0 && -n "$latest_json" ]]; then
+            rel_obj=$(_gh_filter_stable_release "$latest_json" "" "false")
+        fi
     fi
 
-    local rel_obj=""
-    rel_obj=$(jq -c --arg pfx "$tag_prefix" '
-        [ .[]? | select((.draft | not) and (($pfx == "") or (.tag_name | startswith($pfx)))) ] as $cand
-        | (($cand | map(select(.prerelease | not)) | first) // ($cand | first)) // empty
-    ' <<< "$rels_json" 2> /dev/null || true)
+    if [[ -z "$rel_obj" || "$rel_obj" == "null" ]]; then
+        local rels_json=""
+        rc=0
+        rels_json=$(gh_fetch_releases_json "$repo" 100 "$token") || rc=$?
+        if [[ $rc -ne 0 || -z "$rels_json" ]]; then
+            return "$rc"
+        fi
+        rel_obj=$(_gh_filter_stable_release "$rels_json" "$tag_prefix" "$allow_prerelease")
+    fi
 
     if [[ -z "$rel_obj" || "$rel_obj" == "null" ]]; then
-        log_warn "No matching release found for ${tool} (${repo}, prefix='${tag_prefix}')"
+        log_warn "No stable release found for ${tool} (${repo}, prefix='${tag_prefix}')"
         return 1
     fi
 

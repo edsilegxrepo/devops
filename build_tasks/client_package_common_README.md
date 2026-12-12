@@ -102,14 +102,14 @@ flowchart LR
 * **`validate_download_url <url> [allow_file]`:** Enforces `https://` unless `allow_file=true` allows local `file://` fixtures.
 * **`verify_file_checksum <file> <expected_hex> [sha256|sha512]` / `write_sha256_manifest`:** Verifies hashes using `sha*sum` with `shasum -a` fallback and writes atomic `SHA256SUMS` manifests.
 * **`fetch_text` / `download_asset`:** Unified `curl -fsSL` wrappers with timeouts/retries, subshell-safe `RETURN` trap stderr cleanup, `${BASHPID:-$$}` `.part` staging, optional checksum verification, and atomic `mv -f`.
-* **GitHub Releases API (`gh_fetch_releases_json`, `gh_resolve_release`, `gh_find_asset`, `gh_fetch_release_checksums`, `gh_lookup_asset_sha256`, `gh_download_verified_asset`):** Caches API responses per session, supports `GITHUB_TOKEN` and `gh auth token` fallback, filters drafts/prereleases, and verifies digests/sidecars/`.sha256`/checksum manifests when present.
+* **GitHub Releases API (`gh_fetch_latest_release_json`, `gh_fetch_releases_json`, `gh_resolve_release`, `gh_find_asset`, `gh_fetch_release_checksums`, `gh_lookup_asset_sha256`, `gh_download_verified_asset`):** Queries `/releases/latest` first for unprefixed lookups (and caches `/releases?per_page=100` responses per session), supports `GITHUB_TOKEN` and `gh auth token` fallback, excludes drafts, prereleases, and nightly/pre-release tags (`allow_prerelease=false` default), and verifies digests/sidecars/`.sha256`/checksum manifests when present.
 
 ---
 
 ### 2.6 [`lib/pkg_archive.sh`](lib/pkg_archive.sh) — Archives, WSL Repacking & Atomic Staging
 * **Verification & Extraction:** `verify_zip_integrity`, `verify_zip_has_entry`, `verify_tar_xz_integrity`, `verify_archive_integrity` (`.zip`, `.tar.xz`, `.tar.gz`/`.tgz`, `.tar`, `.7z`), and `extract_archive`.
 * **Normalization, Pruning & Atomic Repacking:** `strip_base_directory`, `normalize_directory_timestamps`, `prune_electron_locales`, `prune_doc_clutter`, `prune_root_licenses`, `repack_directory_to_zip`, `repack_directory_to_tar_xz`, `recompress_folder_to_tar_xz`, `repack_tar_gz_to_xz_preserving_perms`, and `repack_directory_to_tar_xz_preserving_perms`. All archive rebuilds stage into `.tmp.${BASHPID:-$$}`, normalize root/root ownership (`--owner=0 --group=0 --numeric-owner`) and `pipefail` streams, verify archive integrity, and promote atomically.
-* **Versioning & Delivery:** `is_version_newer` (`sort -V`), `find_local_version`, `purge_obsolete_packages`, `purge_legacy_suffix_packages`, `atomic_publish_file`, and `atomic_stage_package` (`--source` + `--target` with `chmod 644`, pre-rename integrity check, and rollback safety).
+* **Versioning & Delivery:** `is_prerelease_version`, `is_version_newer` (`sort -V` with SemVer pre-release guard), `find_local_version`, `purge_obsolete_packages`, `purge_legacy_suffix_packages`, `atomic_publish_file`, and `atomic_stage_package` (`--source` + `--target` with `chmod 644`, pre-rename integrity check, and rollback safety).
 
 ---
 

@@ -55,7 +55,7 @@ flowchart TD
         Dispatch -- "--list" --> LocalScan["Scan Local Archives via find_local_version"]
         LocalScan --> PrintList["Render Catalog Table by Class"]
 
-        Dispatch -- "--detect / --package" --> GHApi["gh_resolve_release (Cached per Repo, Prefers Non-Prerelease)"]
+        Dispatch -- "--detect / --package" --> GHApi["gh_resolve_release (Stable Only, Excludes Prereleases/Nightlies)"]
         GHApi --> VerCompare{"Local Ver vs Remote Ver"}
         VerCompare -- "Remote <= Local and !Force" --> Skip["Log Up-To-Date / Skip"]
         VerCompare -- "Remote > Local or Force" --> SelectAssets["_select_tool_assets (Win, Lnx, Deb, Rpm, Java)"]
@@ -133,7 +133,7 @@ flowchart TD
 ### 3.2 Upstream Discovery, Integrity Verification & Transformation Rules
 
 1. **GitHub Releases API & Authentication**:
-   - Releases are fetched via `gh_resolve_release` with per-repo response caching (`_GH_RELEASE_CACHE`, so shared repos like `oxc-project/oxc` are queried cleanly). Draft releases are skipped; non-prereleases are preferred with prerelease fallback if none match.
+   - Releases are fetched via `gh_resolve_release` with per-repo response caching (`_GH_RELEASE_CACHE`, so shared repos like `oxc-project/oxc` are queried cleanly). Draft releases, GitHub prereleases, and nightly/pre-release tags are excluded (`allow_prerelease=false`).
    - Authentication uses `--token <pat>`, the `GITHUB_TOKEN` environment variable, or automatically falls back to `gh auth token` when the GitHub CLI is signed in (`5,000 req/hr` vs `60 req/hr` anonymous). Rate-limit responses halt remaining iterations gracefully cleanly (`exit code 2` from resolver).
 
 2. **SHA-256 Checksum Resolution Hierarchy**:

@@ -492,12 +492,50 @@ fi
 # ------------------------------------------------------------------------------
 # Semantic Versioning, Obsolete Pruning & Transactional Publishing
 # ------------------------------------------------------------------------------
+# _split_prerelease_version <version>
+# Sets _SEMVER_CORE and _SEMVER_PRE for pre-release comparison without subshells.
+_split_prerelease_version() {
+    local v="$1"
+    _SEMVER_CORE="$v"
+    _SEMVER_PRE=""
+    local re_pre='^([0-9][0-9.]*[0-9]|[0-9]+)[-_.]?((nightly|alpha|beta|dev|canary|snapshot|preview|pre[0-9]*|rc[0-9]*)([-_.0-9].*)?)$'
+    local shopt_nocase=0
+    shopt -q nocasematch && shopt_nocase=1
+    shopt -s nocasematch
+    if [[ "$v" =~ $re_pre ]]; then
+        _SEMVER_CORE="${BASH_REMATCH[1]}"
+        _SEMVER_PRE="${BASH_REMATCH[2]}"
+    fi
+    [[ $shopt_nocase -eq 0 ]] && shopt -u nocasematch
+}
+
+# is_prerelease_version <version_or_filename>
+# Returns 0 if the version or archive filename contains a nightly/pre-release qualifier.
+is_prerelease_version() {
+    local s="${1,,}"
+    local re_pre='(^|[-_.])(nightly|alpha|beta|dev|canary|snapshot|preview|pre[0-9]*)([-_.0-9]|$)|(^|[-_.0-9])rc[0-9]*([-_.]|$)'
+    [[ "$s" =~ $re_pre ]]
+}
+
 is_version_newer() {
     local v1="$1"
     local v2="$2"
     [[ -n "$v1" ]] || return 1
     [[ -z "$v2" || "$v2" == "none" ]] && return 0
     [[ "$v1" == "$v2" ]] && return 1
+
+    # SemVer pre-release safeguard: ensure e.g. 0.21.0-nightly.* never sorts newer
+    # than stable 0.21.0 under GNU sort -V.
+    local _SEMVER_CORE="" _SEMVER_PRE=""
+    _split_prerelease_version "$v1"
+    local core1="$_SEMVER_CORE" pre1="$_SEMVER_PRE"
+    _split_prerelease_version "$v2"
+    local core2="$_SEMVER_CORE" pre2="$_SEMVER_PRE"
+
+    if [[ "$core1" == "$core2" ]]; then
+        [[ -n "$pre1" && -z "$pre2" ]] && return 1
+        [[ -z "$pre1" && -n "$pre2" ]] && return 0
+    fi
 
     local highest
     highest=$(printf "%s\n%s\n" "$v1" "$v2" | sort -V | tail -n1)
