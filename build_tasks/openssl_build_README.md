@@ -1,4 +1,4 @@
-# OpenSSL Unified Build Utility (openssl_build.sh) - Technical Documentation
+# OpenSSL Unified Build Utility (`openssl_build.sh` `v1.2.0xg`) - Technical Documentation
 
 ## 1. Application Overview and Objectives
 
@@ -15,16 +15,17 @@ The `openssl_build.sh` script is a sophisticated Bash-based automation tool desi
 ## 2. Architecture and Design Choices
 
 ### 2.1 Mode-Based Logic Partitioning
-The script employs a strict dual-mode architecture (`ARCHIVE` vs. `RPM`) to cleanly separate responsibilities:
+The script employs a three-mode architecture (`ARCHIVE`, `RPM`, and `ALL`) to cleanly separate standalone and RPM pipeline responsibilities:
 
-- **ARCHIVE Mode**: Operates as a "Full Lifecycle" manager. It is responsible for the build host's state, including downloading source tarballs, managing local build logs, and performing final artifact packaging. It assumes a "Builder" role with specific local filesystem permissions.
-- **RPM Mode**: Operates as a "Plugin" to the RPM Build System. It yields control of source management, logging, and certain path metadata to the RPM Spec file. This mode is designed to be "non-destructive" to the host system, operating strictly within the `%{buildroot}` staging area.
-- **ALL Mode**: Operates as an orchestrator. It executes the complete standalone build process (ARCHIVE) and, upon completion, automatically triggers `rpmbuild` on the spec file to generate the final RPM packages.
+- **ARCHIVE Mode**: Operates as a standalone "Full Lifecycle" manager (requires user `builder`). It downloads the upstream tarball and `cacert.pem`, logs output to `/opt/done`, compiles, stages into `${SOURCES_BASE}/openssl-<version>/build`, patches ELF metadata, and creates a `.tar.xz` distribution archive.
+- **RPM Mode**: Operates inside an RPM `.spec` build pipeline (`--action=build` or `--action=install`). It delegates source retrieval and logging to `rpmbuild`, inherits host/spec flags (`RPM_OPT_FLAGS`, `RPM_LD_FLAGS` / `LDFLAGS`), installs strictly into `RPM_BUILD_ROOT`, and performs SONAME/`DT_RPATH` patching and layout normalization.
+- **ALL Mode**: Hybrid mode invoked inside an RPM `.spec` pipeline (`--action=build` / `--action=install`). It executes the RPM phased build/install, additionally generates the standalone `.tar.xz` archive in `/opt/done` during `--action=install`, and then removes `${RPM_BUILD_ROOT}/etc` so the final RPM payload matches `RPM` mode.
 
-### 2.2 Post-Install Binary Orchestration
-Standard OpenSSL builds often fall short when multiple versions are required on a single host. To solve this, the script implements an "After-Install" phase that manually intervenes in the binary metadata:
-- **Linker Redirection**: Uses `sed` to update `.pc` (pkg-config) files so that downstream applications correctly link against the custom-named shared objects.
-- **Metadata Patching**: Uses `patchelf` to inject specific SONAMEs (e.g., `libssl36.so`) and RPATHs. This ensures that the custom-built `openssl` binary and any linked apps look specifically in the deployment prefix (e.g., `/opt/lib/openssl/lib64`) for their dependencies.
+### 2.2 Link-Time SONAME Baking & Post-Install Binary Orchestration
+Standard OpenSSL builds often fall short when multiple versions are installed side-by-side on a single host. To isolate versions without corrupting signed FIPS artifacts or ELF symbol versioning:
+- **Link-Time SONAME Injection**: Before compilation, `sed` rewrites `-Wl,-soname=libcrypto.so.<base>` / `-Wl,-soname=libssl.so.<base>` in the generated `Makefile` to `libcrypto<tag>.so` / `libssl<tag>.so` (e.g., `libssl41.so`), and creates matching build-root symlinks after `build_libs_nodep`. Both `DT_SONAME` and ELF `VERDEF` base versions match natively at link time.
+- **Linker Redirection**: Uses `sed` to rename and rewrite `.pc` (`pkg-config`) files (e.g., `libcrypto41.pc`, `libssl41.pc`, `openssl41.pc`) so downstream applications link against the version-tagged names.
+- **Metadata Patching**: Uses `patchelf --force-rpath --set-rpath` and `--set-soname` / `--replace-needed` on libraries, `bin/openssl`, and non-FIPS modules (`ossl-modules`, plus `engines-<base>` on 3.x) so binaries resolve dependencies strictly inside `${OPENSSL_BASE}/${LIBDIR}` via `DT_RPATH`. `fips.so` is intentionally skipped by `patchelf` so its embedded `fipsmodule.cnf` HMAC remains intact.
 
 ---
 
@@ -36,30 +37,34 @@ The script follows a deterministic execution pipeline orchestrated by a `main` f
 ```mermaid
 graph TD
     Start([Invoke Script]) --> PArgs[parse_args]
-    PArgs --> VCheck["validate_input: Strict regex & enum checks"]
-    VCheck --> EnvSetup[setup_build_env]
-    
-    subgraph "Mode Selection Branch"
-    EnvSetup -- ARCHIVE --> AM["ARCHIVE Logic: Define local paths, check 'builder' user"]
-    AM --> Prep["prepare_sources: wget & tar extraction"]
-    Prep --> Build["build: ./Configure & make"]
+    PArgs --> VCheck["validate_input: Version & mode/action checks"]
+    VCheck --> PreCheck["check_prerequisites: Verify toolchain binaries"]
+    PreCheck --> EnvSetup["setup_build_env -> resolve_arch_config"]
 
-    EnvSetup -- RPM --> RM["RPM Logic: Environment & Path Injection"]
-    RM -- "action=build" --> Build
-    RM -- "action=install" --> Install["install: make install to DESTDIR"]
-    
+    subgraph "Mode Selection Branch"
+    EnvSetup -- ARCHIVE --> AM["ARCHIVE: Require builder, set /opt/done paths"]
+    AM --> Prep["prepare_sources: wget source/cacert & unpack"]
+    Prep --> Build["compile_source: Configure, SONAME sed, make"]
+
+    EnvSetup -- "RPM / ALL" --> RM["RPM/ALL: Validate RPM_BUILD_ROOT & OPENSSL_BASE"]
+    RM -- "--action=build" --> Build
+    RM -- "--action=install" --> Install["install_to_staging: install_sw/ssldirs/man/fips"]
+
     Build -- ARCHIVE --> Install
     end
-    
-    subgraph "Post-Build Repairs"
+
+    subgraph "Post-Build Normalization & Patching"
     Install --> Patch[apply_post_install]
-    Patch --> PatchLibs["Fix Library Pathing: SONAME/RPATH/Symlinks"]
-    PatchLibs --> PatchBin["Fix Binary Pathing: RPATH & Linkage"]
+    Patch --> PatchLibs["pkgconfig, SONAME, DT_RPATH & Symlinks"]
+    PatchLibs --> PatchBin["Patch openssl binary & non-FIPS modules"]
+    PatchBin --> CACert["install_cacert: cert.pem & ca-bundle.crt"]
     end
-    
-    PatchBin -- ARCHIVE --> Pack["packaging: Create .tar.xz package"]
-    PatchBin -- RPM --> Exit([Exit Successful])
-    Pack --> Exit
+
+    CACert -- "ARCHIVE / ALL" --> Pack["packaging: Create .tar.xz archive"]
+    CACert -- RPM --> Exit([Exit Successful])
+    Pack -- "ALL only" --> CleanEtc["Remove staging etc dir"]
+    Pack -- ARCHIVE --> Exit
+    CleanEtc --> Exit
 ```
 
 
@@ -71,23 +76,27 @@ The script utilizes a comprehensive set of directives passed to the OpenSSL `Con
 
 | Directive | Type | Technical Purpose |
 | :--- | :--- | :--- |
-| `--prefix` / `--openssldir` | Path | Sets the logical installation root. Used by OpenSSL to find its config files and certificates at runtime. |
-| `-Wl,-Bsymbolic` | Linker | Binds global symbol references within the shared library to their definitions within the same library, improving performance and preventing symbol preemption. |
-| `-Wl,-z,relro -Wl,-z,now` | Security | Enables Full RELRO (Relocation Read-Only). This hardens the binary against Global Offset Table (GOT) overwrite attacks. |
-| `-Wl,-s` | Linker | Instructs the linker to omit the symbol table from the binary during "atomic" creation. This ensures structural integrity of versioning tags (`.gnu.version`) while minimizing size and hardening the artifact. |
-| `zlib` | Feature | Enables compression support for various protocols, utilizing the system zlib library. |
-| `enable-ktls` | Performance | **Kernel TLS Support**: Allows encryption/decryption offloading to the kernel (Linux/FreeBSD), significantly improving throughput for large data transfers. |
-| `enable-fips` | Security | Builds the FIPS (Federal Information Processing Standards) object module, enabling FIPS 140-2/3 compliance modes. |
-| `enable-rfc3779` | Protocol | Adds support for IP Address and AS Identifier extensions in X.509 certificates (useful for BGP security). |
-| `-DOPENSSL_PEDANTIC_ZEROIZATION` | Security | Instructs the library to use strict, audited memory zeroization for sensitive data (keys, etc.) immediately after use. |
-| `enable-ec_nistp_64_gcc_128` | Optimization | Enables specialized constant-time ECDH implementations for 64-bit systems, providing a major speed boost for Elliptic Curve operations. |
-| `shared` | Build | Compiles shared libraries (`.so`) in addition to static ones. Position Independent Code (`-fPIC`) is enforced. |
-| `no-tests` | Optimization | Disables the generation and execution of the internal test suite to reduce build time in automated pipelines. |
+| `--prefix` / `--libdir` / `--openssldir` | Path | Sets the isolated prefix, library subdir (`LIBDIR`, default `lib64`), and runtime PKI config/cert directory (`${OPENSSL_BASE}/pki/tls`). |
+| `-Wl,-Bsymbolic` | Linker | Standalone `ARCHIVE` default (or inherited via `RPM_LD_FLAGS` / `LDFLAGS` from `%iso_setup_env`). Prevents symbol preemption and improves lookup performance. |
+| `-Wl,-z,relro -Wl,-z,now` | Security | Enables Full RELRO to protect GOT entries. Passed in standalone `ARCHIVE` mode or inherited from spec flags. |
+| `-Wl,-s` | Linker | Standalone `ARCHIVE` default (or inherited via `RPM_LD_FLAGS` / `LDFLAGS`). Performs atomic link-time stripping to preserve `.gnu.version` integrity. |
+| `-Wl,-rpath,... -Wl,--disable-new-dtags` | Linker | Embeds `DT_RPATH` pointing to `${OPENSSL_BASE}/${LIBDIR}` at link time (ensuring un-patched `fips.so` retains isolated `DT_RPATH`). Automatically appended if absent from inherited linker flags. |
+| `zlib` | Feature | Enables compression support using system `zlib-devel` headers. |
+| `enable-ktls` | Performance | Enables **Kernel TLS Support** by default in `SSL_FLAGS`. |
+| `enable-fips` | Security | Enabled when `WITH_FIPS=1` (default) to build and install the upstream FIPS provider (`ossl-modules/fips.so`). |
+| `enable-rfc3779` / `enable-sslkeylog` | Protocol | Adds X.509 IP/AS extensions (`rfc3779`) and key-logging hook support (`sslkeylog`). |
+| `no-mdc2 no-ec2m no-sm2 no-sm3 no-sm4` | Security | Disables legacy/unneeded curves and ShangMi algorithms cleanly. |
+| `-DOPENSSL_PEDANTIC_ZEROIZATION` | Security | Enforces strict, audited memory zeroization for sensitive key material. |
+| `enable-ec_nistp_64_gcc_128` | Optimization | Enabled automatically in `SSL_FLAGS` on `linux-x86_64`, `linux-aarch64`, and `linux-ppc64le`. |
+| `enable-buildtest-c++` | Validation | Enabled automatically when `g++` is present in `PATH`. |
+| `shared` | Build | Compiles shared libraries (`.so`) alongside static archives (static `.a` files are subsequently removed in staging). |
+| `no-tests` | Optimization | Passed when `WITH_TESTS!=1` (default `0`) to skip test compilation during `%build`/standalone builds. |
+| `HASHBANGPERL` | Build Env | Exported (default `/usr/bin/perl`) so installed Perl utilities carry clean interpreter shebangs instead of `env`/build-host paths. |
 
-> **RPATH vs. LD_SO_CONF TECHNICAL NOTE**: 
-> The script uses `patchelf --set-rpath "${OPENSSL_BASE}/lib64"` to hardcode the library search path into the binary and shared objects themselves. This makes the build self-sufficient and portable. 
+> **DT_RPATH vs. LD_SO_CONF TECHNICAL NOTE**: 
+> `openssl_build.sh` uses `patchelf --force-rpath --set-rpath "${OPENSSL_BASE}/${LIBDIR}"` (plus `-Wl,--disable-new-dtags` at link time) so ELF artifacts carry `DT_RPATH` rather than `DT_RUNPATH`.
 > 
-> For **RPM mode**, system-level registration via `/etc/ld.so.conf.d/` is omitted to maintain strict environment isolation. In **ARCHIVE mode**, the configuration file is optionally generated to allow external third-party applications to link against these libraries without needing to manage their own internal RPATH metadata.
+> For **RPM mode**, system-level registration via `/etc/ld.so.conf.d/` is omitted to preserve isolation. In **ARCHIVE** and **ALL** modes, `etc/ld.so.conf.d/openssl${OPENSSL_TAG}.conf` is written for the `.tar.xz` bundle; in **ALL** mode, `${RPM_BUILD_ROOT}/etc` is deleted right after tarball creation so the RPM payload matches **RPM** mode identically.
 
 
 ---
@@ -95,16 +104,26 @@ The script utilizes a comprehensive set of directives passed to the OpenSSL `Con
 ## 5. Environment & Dependencies
 
 ### 5.1 Build-Time Requirements
-- **Bash 4.0+**: Essential for modern arrays, `[[ ]]` tests, and `nounset` functionality.
-- **patchelf**: Required for modifying ELF binaries (RPATH/SONAME).
-- **Toolchain**: `gcc`, `make`, `binutils` (for `readelf`), `sed`, `gzip`, `zlib-devel`.
-- **rpm-build**: Required for `rpmbuild` and architecture detection (`rpm --eval`).
-- **Network**: Access to `openssl.org` (ARCHIVE mode only).
+- **Bash 4.0+**: Essential for arrays, `[[ ]]` tests, and `nounset` safety.
+- **patchelf**: Required for modifying ELF metadata (`DT_RPATH` via `--force-rpath`, `DT_SONAME`, `DT_NEEDED`).
+- **Toolchain**: `gcc`, `make`, `perl`, `binutils` (`readelf`), `tar`, `sed`, `gzip`, `zlib-devel` (optional `g++` enables `enable-buildtest-c++`).
+- **wget**: Required in `ARCHIVE` mode (source/CA download); optional in `RPM`/`ALL` modes when `UPDATE_CACERT=1`.
+- **rpm / rpm-build**: Used for `%{_sourcedir}` fallback and integrated RPM spec builds.
 
-### 5.2 Required Global Variables (RPM mode)
-- `RPM_BUILD_ROOT`: Provided by the RPM build system.
-- `OPENSSL_BASE`: The desired final target prefix (defaults to `/opt/lib/openssl`).
-- `SSL_ARCH`: The OpenSSL-specific architecture string (e.g., `linux-x86_64`).
+### 5.2 Environment Variables
+
+| Variable | Modes | Default / Behavior |
+| :--- | :--- | :--- |
+| `RPM_BUILD_ROOT` | `RPM`, `ALL` | **Required.** Staging root passed by `rpmbuild`. |
+| `OPENSSL_BASE` | `RPM`, `ALL`, `ARCHIVE` | **Required** in `RPM`/`ALL` specs (defaults to `${DEFAULT_TARGET_BASE}/openssl`, `/opt/lib/openssl`, in `ARCHIVE` or `ALL` fallback). |
+| `TARGET_CPU` / `TARGET_OS` | All | Optional CPU (`uname -m`) and OS (`linux`) used by `resolve_arch_config()` to derive `SSL_ARCH` and archive names. |
+| `SSL_ARCH` / `SSL_FLAGS` | All | Optional overrides; auto-derived from `TARGET_CPU`/`TARGET_OS` when unset (e.g., `linux-x86_64`, `enable-ec_nistp_64_gcc_128 enable-ktls`). |
+| `LIBDIR` | All | Library directory relative to prefix (default `lib64`). |
+| `SOURCES_BASE` | All | Source/CA bundle directory (auto-resolved via `/usr/src/redhat/SOURCES` or `rpm --eval '%{_sourcedir}'` when unset). |
+| `RPM_OPT_FLAGS` / `RPM_LD_FLAGS` | `RPM`, `ALL` | Spec compiler/linker flags (`RPM_LD_FLAGS` falls back to `LDFLAGS`; isolated `-Wl,-rpath` + `--disable-new-dtags` are injected if absent). |
+| `WITH_FIPS` / `WITH_TESTS` | All | `1` / `0` defaults (`WITH_FIPS=1` builds/installs FIPS provider; `WITH_TESTS=1` omits `no-tests`). |
+| `UPDATE_CACERT` / `CACERT_SRC_URL` | `RPM`, `ALL` | `UPDATE_CACERT=1` attempts a bounded `wget -qN` refresh from `CACERT_SRC_URL` (`https://curl.se/ca/cacert.pem`) with bundled fallback. |
+| `HASHBANGPERL` | All | Exported Perl interpreter path (default `/usr/bin/perl`). |
 
 ---
 
@@ -112,25 +131,23 @@ The script utilizes a comprehensive set of directives passed to the OpenSSL `Con
 
 | Flag | Argument | Description |
 | :--- | :--- | :--- |
-| `--version=` | `X.Y[.Z]` | The version of OpenSSL to build. The minor version is optional. |
-| `--build-mode=`| `ARCHIVE` \| `RPM` \| `ALL` | Determines the operational flow and environment expectations. |
-| `--action=` | `build` \| `install` | (RPM Mode only) Decouples the compilation phase from the staging/patching phase. |
-| `-h`, `--help` | N/A | Display the usage message and exit. |
+| `--version=` | `X.Y[.Z]` | The OpenSSL version to build (e.g., `4.1.1`). Patch version is optional. |
+| `--build-mode=` | `ARCHIVE` \| `RPM` \| `ALL` | Determines lifecycle flow and environment expectations. |
+| `--action=` | `build` \| `install` | (`RPM`/`ALL` modes only) Decouples compilation from staging and metadata patching. |
+| `--purge` | N/A | (`ARCHIVE` mode only) Remove downloaded upstream source tarball after extraction. |
+| `-h`, `--help` | N/A | Display usage message and exit. |
 
 ---
 
 ## 7. Implementation Deep-Dive: The Patching Sequence
 
-The most technical phase of the script occurs in `apply_post_install()`. Below is the step-by-step data sequence:
+After compilation (`./Configure`, `Makefile` `DT_SONAME` rewrite, and phased `make` targets) and staging (`install_sw`, `install_ssldirs`, `install_man_docs`, optional `install_fips`; skipping `install_html_docs`), `apply_post_install()` performs:
 
-1.  **Staging Context**: The script enters `BUILD_FOLDER`. All paths are handled relative to this point using a leading `.` (e.g., `cd .${OPENSSL_BASE}`).
-2.  **Library Renaming**: Standard OpenSSL naming (`libssl.so.3`) is converted to a custom tagged name (`libssl36.so`).
-3.  **Metadata Injection**: 
-    - `patchelf --set-soname libssl36.so` is applied to the library.
-    - `patchelf --replace-needed libcrypto.so.3 libcrypto36.so` is applied to `libssl36.so` to ensure internal consistency.
-4.  **Recursive Patching**: The script iterates through `ossl-modules` and `engines` to repoint their linkages and RPATHs to the isolated library stack.
-5.  **RPATH Hardcoding**: Both libraries and the `openssl` binary receive an RPATH pointing to the deployment prefix's `lib64` directory.
-6.  **Symlink Creation**: Logical symlinks (e.g., `libssl.so -> libssl36.so`) are created to support standard development linking while maintaining the unique underlying file.
+1. **Staging Context & Layout Normalization**: Enters `${BUILD_FOLDER}` (which stays absolute in all modes, including `${SOURCES_BASE}/${OPENSSL_INSTALL_BASE}/build` in `ARCHIVE`), drops `*.dist` configs, renames `man5/config.5` to `openssl.cnf.5`, compresses manpages while retargeting alias symlinks, deletes static `*.a` archives, moves `${TLSDIR}/misc/*` into `bin/`, creates `conf.d` and `pki/CA/{private(0700),certs,crl,newcerts}`, and injects + verifies `.include ${OPENSSL_BASE}/${TLSDIR}/conf.d` in `openssl.cnf`.
+2. **Pkg-config Isolation**: Renames `.pc` files (`libcrypto41.pc`, `libssl41.pc`, `openssl41.pc`) and updates internal `Name`/`-l`/dependencies to the tagged SONAME.
+3. **Library & Binary Metadata Patching**: Applies `patchelf --set-soname`, `--replace-needed`, and `--force-rpath --set-rpath "${OPENSSL_BASE}/${LIBDIR}"` to `libssl`/`libcrypto` and `bin/openssl`, then builds the `.so.<version>` -> `.so.<base>` -> `.so` symlink chain.
+4. **Provider/Engine Patching (FIPS-Safe)**: Scans `ossl-modules` (and `engines-<base>` when present on 3.x) and applies `--replace-needed` + `--force-rpath --set-rpath`, explicitly **skipping `fips.so`** (`! -name "fips.so"`) so its HMAC in `fipsmodule.cnf` is not invalidated.
+5. **CA Bundle Staging**: Calls `install_cacert()` to install `pki/tls/cert.pem` and symlink `pki/tls/certs/ca-bundle.crt`.
 
 ---
 
@@ -139,53 +156,59 @@ The most technical phase of the script occurs in `apply_post_install()`. Below i
 ### Standalone (ARCHIVE Mode)
 ```bash
 # Must be run as 'builder' user. Defaults to /opt/lib/openssl for isolation.
-/bin/bash openssl_build.sh --version=3.6.1 --build-mode=ARCHIVE
+/bin/bash openssl_build.sh --version=4.1.1 --build-mode=ARCHIVE --purge
 ```
 
-### RPM Spec File Integration (RPM Mode)
-This example demonstrates a modern phased implementation within an RPM `.spec` file.
+### RPM Spec File Integration (RPM / ALL Mode)
+Modern phased integration alongside `iso-common.inc` (matching the `openssl-cs-xg.spec` pattern):
 
 ```spec
-# --- Spec File Header Snippet ---
-%define somajor 36
-%define srcprefix /opt/lib/openssl
+%global somajor 41
+%global srcprefix %{srcbase}/openssl
+%define _prefix %{srcprefix}
 
 %build
-# 1. Compilation phase
+%iso_setup_env
 export OPENSSL_BASE=%{srcprefix}
-export SSL_ARCH=linux-x86_64
-%{SOURCE1} --version=%{version} --build-mode=RPM --action=build
+export LIBDIR=%{_lib}
+export TARGET_CPU=%{_target_cpu}
+export TARGET_OS=%{_os}
+export SOURCES_BASE="$(dirname "%{SOURCE2}")"
+export WITH_TESTS=%{with_tests}
+export HASHBANGPERL=%{_prefix_sys}/bin/perl
+export RPM_OPT_FLAGS="${CFLAGS} -Wa,--noexecstack -Wa,--generate-missing-build-notes=yes -DPURIFY"
+export RPM_LD_FLAGS="${LDFLAGS}"
+bash %{SOURCE1} --version=%{version} --build-mode=%{build_mode} --action=build
 
 %install
-# 2. Staging and metadata patching phase
+%iso_clean_buildroot
 export OPENSSL_BASE=%{srcprefix}
-export SSL_ARCH=linux-x86_64
-%{SOURCE1} --version=%{version} --build-mode=RPM --action=install
-
-%files
-# The script handles installation into %{buildroot}%{srcprefix}
-%{srcprefix}
+export LIBDIR=%{_lib}
+export TARGET_CPU=%{_target_cpu}
+export TARGET_OS=%{_os}
+export SOURCES_BASE="$(dirname "%{SOURCE2}")"
+export UPDATE_CACERT=%{update_cacert}
+export WITH_TESTS=%{with_tests}
+bash %{SOURCE1} --version=%{version} --build-mode=%{build_mode} --action=install
+%iso_strip_elf
+# Regenerate fipsmodule.cnf if %%iso_strip_elf strips fips.so afterward
 ```
 
 ### 8.2 Internal Dependency Resolution
-To ensure smooth installation of isolated packages, the accompanying spec file must utilize specialized filters to satisfy custom dependencies without polluting the standard system database:
+To ensure smooth installation of isolated packages, the accompanying spec file filters auto-generated Provides and Requires:
 
-- **Provides Filtering**: Exclude standard library names via `%global __provides_exclude` (e.g., `^lib(ssl\|crypto)\.so\.[0-9\.]+$`) to prevent system-wide library conflicts.
-- **Requires Filtering (Path-Based)**: Uses `%global __requires_exclude_from ^%{srcprefix}/.*$` to prevent the RPM dependency generator from scanning the private library tree for secondary requirements.
-- **Requires Filtering (Symbol-Based)**: Uses a regex via `%global __requires_exclude` (e.g., `libcrypto36.*|libssl36.*`) to strip any auto-generated requirements for the custom-named isolated libraries.
-- **Manual Provides**: Explicitly declare `Provides: libcrypto%{somajor}.so()(64bit)` in the library subpackage to satisfy internal linkage for applications using the isolated stack.
+- **Provides Exclusion**: `%global __provides_exclude_from ^%{srcprefix}/.*$` prevents RPM from advertising isolated libraries or pkg-config files as system-wide provides.
+- **Requires Exclusion**: `%global libsoname_regex lib(ssl|crypto)%{somajor}\\.so.*` and `%global __requires_exclude ^(%{libsoname_regex}|pkgconfig\\((openssl|libssl|libcrypto).*\\)|perl\\(:MODULE_COMPAT_.*)$` prevent unresolved self-requires inside the isolated subpackages.
 
 > **POST-BUILD STRIPPING vs. LINK-TIME STRIPPING TECHNICAL NOTE**:
-> Manual stripping with `strip` or `objcopy` failed because those tools post-process a finished ELF binary, recalculating section offsets and re-indexing the string tables to remove symbols. When combined with `-Wl,-Bsymbolic` and custom `RPATHs`, this process often misaligns the **Symbol Versioning Table** (`.gnu.version`), causing the dynamic loader to read null bytes instead of version strings—leading to the `undefined symbol: , version` crash. By using **`-Wl,-s`** during compilation, the linker generates the ELF structure without a symbol table from the start. This "atomic" creation ensures that the internal bindings, versioning tags, and relocation data are perfectly aligned and structurally optimized by the only tool that fully understands the binary's architecture, resulting in a smaller, hardened, and functionally intact artifact.
+> Manual stripping with `strip` or `objcopy` can misalign `.gnu.version` relative to custom `RPATH` / `-Wl,-Bsymbolic` headers and cause dynamic loader crashes. Passing **`-Wl,-s`** at link time creates stripped binaries cleanly without post-hoc ELF section re-indexing; when a spec also runs post-install stripping (`%iso_strip_elf`) on `fips.so`, `openssl fipsinstall` must regenerate `fipsmodule.cnf` afterward so the FIPS HMAC matches the final binary.
 
 ---
 
 ## 9. Implementation of CA-Bundle
 
-To ensure the isolated OpenSSL build is fully functional for TLS verification without relying on host-system certificate stores, the script implements an automated CA-Bundle deployment.
-
 ### 9.1 Data Acquisition
-The script retrieves the curated `cacert.pem` bundle from the [curl.se](https://curl.se/ca/cacert.pem) upstream repository. This occurs during the `prepare_sources` phase in **ARCHIVE** mode. For **RPM** mode, this file should be provided as a secondary source within the spec file pipeline to maintain offline build reproducibility.
+In **ARCHIVE** mode, `prepare_sources()` downloads `cacert.pem` alongside the OpenSSL tarball into `SOURCES_BASE`. In **RPM** and **ALL** modes, the spec provides a bundled `cacert.pem` in `SOURCES_BASE`, and when `UPDATE_CACERT=1` (default) `install_cacert()` attempts a bounded refresh (`wget -qN --timeout=15 --tries=1` from `CACERT_SRC_URL`), validates non-empty PEM content (`-----BEGIN CERTIFICATE-----`), and falls back safely to the bundled copy in offline/air-gapped build environments.
 
 ### 9.2 Path Hierarchy & Symbolism
 The bundle is installed into the isolated prefix to maintain strict environment decoupling:
