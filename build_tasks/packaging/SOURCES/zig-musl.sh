@@ -118,7 +118,7 @@ if [ "$1" = "cargo" ]; then
       export "AR_${TARGET_SNAKE}=${WIN_ARCH_PREFIX}-w64-mingw32-ar"
     fi
   else
-    export "CARGO_TARGET_${CARGO_TARGET_KEY}_RUSTFLAGS=-C linker=${SELF} -C link-self-contained=no"
+    export "CARGO_TARGET_${CARGO_TARGET_KEY}_RUSTFLAGS=-C linker=${SELF} -C link-self-contained=no${RUSTFLAGS:+ ${RUSTFLAGS}}"
     export "CC_${TARGET_SNAKE}=${SELF}"
     export "TARGET_CC=${SELF}"
     export "CXX_${TARGET_SNAKE}=${SELF} c++"
