@@ -89,16 +89,16 @@ flowchart TD
 ## 3. Data Flow and Control Logic
 
 ### Operational Flow & Code Relations
-1. **Transcript & Parameter Binding (`Section 0` & `Section 5`):** Enforces mutually exclusive `Install` vs. `Verify` parameter sets, initializes `$exitCode = 0`, and optionally creates `$LogPath` parent directories before `Start-Transcript`.
+1. **Transcript & Parameter Binding (`Section 0` & `Section 5`):** Enforces `Install`, `Verify`, and `Help` (`-Help` / `-h` -> `Show-Usage` and exit `0`) parameter sets, validates `-Wait [max_sec]` (`Resolve-WaitTimeout`), initializes `$exitCode = 0`, and optionally creates `$LogPath` parent directories before `Start-Transcript`.
 2. **Pre-Flight (`Section 2` & `Section 3`):**
    - `Assert-WsusConfiguration` calls `Get-RegistryValue` (and optionally `Set-RegistryDword`) to validate `UseWUServer`/`WUServer` and inspect `DisableDualScan`, `DoNotConnectToWindowsUpdateInternetLocations`, and WUfB deferral keys.
    - `Assert-UpdateServicesReady` verifies `wuauserv` and `TrustedInstaller` exist and are not `Disabled`.
    - `Import-PSWindowsUpdateModule` checks loaded/available modules (`>= 2.0.0.0`), bootstrapping `NuGet` and `PSWindowsUpdate` if missing and approved by `ShouldProcess`.
    - If `-IncludeMicrosoftUpdate` is passed, `Register-MicrosoftUpdateService` checks `Test-MicrosoftUpdateServiceRegistered` and registers Microsoft Update (`7971f918-a847-4430-9279-4a52d1efe18d`) via `Add-WUServiceManager -MicrosoftUpdate` (honoring `ShouldProcess`).
 3. **Mode Execution (`Section 4` & `Section 5`):**
-   - **`-VerifyOnly`:** Calls `Show-UpdateAuditReport` (`Show-RecentHotFixSummary` + `Show-RecentUpdateHistory` via `Get-WuaUpdateHistory`), scans `Get-WindowsUpdate` via `Invoke-WithoutWhatIf`, calls `Test-PendingReboot`, and sets exit code `40` (pending updates), `41` (pending reboot), or `42` (both).
-   - **`-WhatIf`:** Skips installation via `ShouldProcess`, performs a read-only `Get-WindowsUpdate` preview and `Test-PendingReboot`, and exits `0`.
-   - **Install:** Runs `Install-WindowsUpdate -AcceptAll -IgnoreReboot`, renders `Result` and `Status` via `Format-TableText`, inspects `Result -eq 'Failed'`, non-zero `HResult` (hex), and `$installErrors` (exiting `31` or `32` on failures), prints the audit report and reboot state, and schedules `shutdown.exe` only when `$failedUpdates.Count -eq 0 -and $installErrors.Count -eq 0 -and $rebootState.IsPending -and $AutoReboot`.
+   - **`-VerifyOnly`:** If `-Wait` is supplied, polls `Wait-UpdateOperationsCompletion` first so post-reboot servicing finishes (exiting `33` if the guardrail expires); then calls `Show-UpdateAuditReport` (`Show-RecentHotFixSummary` + `Show-RecentUpdateHistory` via `Get-WuaUpdateHistory`), scans `Get-WindowsUpdate` via `Invoke-WithoutWhatIf`, calls `Test-PendingReboot`, and sets exit code `40` (pending updates), `41` (pending reboot), or `42` (both).
+   - **`-WhatIf`:** Skips installation and `-Wait` polling via `ShouldProcess`, performs a read-only `Get-WindowsUpdate` preview and `Test-PendingReboot`, and exits `0`.
+   - **Install:** Records `$installStartUtc`, runs `Install-WindowsUpdate -AcceptAll -IgnoreReboot`, renders `Result` and `Status` via `Format-TableText`, inspects `Result -eq 'Failed'`, non-zero `HResult` (hex), and `$installErrors`, optionally monitors live per-KB WUA/CBS completion via `Wait-UpdateOperationsCompletion` when `-Wait` is enabled (reconciling background completions/failures), prints the audit report and reboot state, exits `31`/`32`/`33` on failures/timeouts, and schedules `shutdown.exe` only when clean and `$rebootState.IsPending -and $AutoReboot`.
 4. **Cleanup & Audit Summary:** `finally` emits `Write-RemediationGuidance` (on failures) and `Write-AuditSummary` before stopping any active transcript and exiting with `$exitCode`.
 
 ### Sequence Diagram
@@ -127,16 +127,22 @@ sequenceDiagram
     end
     Mod-->>Main: Module imported
     alt -VerifyOnly
+        opt -Wait specified
+            Main->>OS: Wait-UpdateOperationsCompletion (WUA + TiWorker/CBS)
+        end
         Main->>OS: Show-UpdateAuditReport (Get-HotFix + QueryHistory)
         Main->>WUA: Get-WindowsUpdate (WithoutWhatIf)
         Main->>OS: Test-PendingReboot
-        Main-->>Caller: Audit Summary -> Exit 0 if clean, else 40/41/42
+        Main-->>Caller: Audit Summary -> Exit 0 if clean, else 33/40/41/42
     else Install Mode
         Main->>WUA: Install-WindowsUpdate -AcceptAll -IgnoreReboot
         WUA-->>Main: InstallResults + InstallErrors
+        opt -Wait specified
+            Main->>OS: Wait-UpdateOperationsCompletion (live per-KB + active ops)
+        end
         Main->>OS: Show-UpdateAuditReport + Test-PendingReboot
-        alt Any failed KB or install error
-            Main-->>Caller: Failure table + Remediation + Audit Summary -> Exit 31/32
+        alt Any failed KB, install error, or -Wait guardrail exceeded
+            Main-->>Caller: Failure table + Remediation + Audit Summary -> Exit 31/32/33
         else Clean and -AutoReboot and IsPending
             Main->>OS: shutdown.exe /r /t RebootDelaySeconds /d p:2:17
             Main-->>Caller: Audit Summary -> Exit 0
@@ -156,7 +162,7 @@ sequenceDiagram
 PowerShell uses distinct output streams ("channels") rather than Go-style channels; `win_updates.ps1` isolates each stream intentionally:
 - **Success Stream (`1` / `Write-Output`):** Timestamped `[INFO]` messages and pre-rendered plain-text tables from `Format-TableText` (`Out-String -Width 4096`), preventing PowerShell formatting objects from colliding with string logs or wrapping at 80 columns.
 - **Warning Stream (`3` / `Write-Warning`):** `[WARN]` diagnostics (e.g., `-AllowPublicFallback`, WinRM session warning, WUfB deferral warning, `shutdown.exe` `1190`).
-- **Error Stream (`2` / `Write-Error`):** `[ERROR]` diagnostics emitted with `-ErrorAction Continue` inside `Write-Log` so all failing KBs and compliance checks print before exiting with `$exitCode = 1`.
+- **Error Stream (`2` / `Write-Error`):** `[ERROR]` diagnostics emitted with `-ErrorAction Continue` inside `Write-UpdateLog` so all failing KBs and compliance checks print before exiting with `$exitCode = 1`.
 
 ---
 
@@ -243,7 +249,7 @@ flowchart TD
 - **Modular Single-Responsibility Helpers:** Clear separation across five documented sections (`Logging`, `Registry/Policy`, `Service/Module Pre-Flight`, `Diagnostics/Reboot`, `Orchestration`) with zero duplicated hotfix or registry-write logic.
 - **Safety Guards:** Mutually exclusive parameter sets (`Install` vs. `Verify`), `SupportsShouldProcess` (`-WhatIf`/`-Confirm`), fail-closed WSUS check, idempotent `Set-RegistryDword`, and `$null`-filtered collection wrappers.
 - **Maintainability:** Full PowerShell comment-based help (`.SYNOPSIS`, `.DESCRIPTION`, `.PARAMETER`, `.EXAMPLE`, `.NOTES`), inline rationale comments, and explicit exit codes (`0`/`1`).
-- **Known Operational Trade-Off:** `Write-Log` routes `[INFO]` text through `Write-Output` for straightforward CI/transcript capture rather than emitting structured PowerShell objects; downstream callers should evaluate `$LASTEXITCODE` and console logs rather than parsing pipeline objects.
+- **Known Operational Trade-Off:** `Write-UpdateLog` routes `[INFO]` text through `Write-Output` for straightforward CI/transcript capture rather than emitting structured PowerShell objects; downstream callers should evaluate `$LASTEXITCODE` and console logs rather than parsing pipeline objects.
 
 ---
 
@@ -261,6 +267,8 @@ flowchart TD
 | `-BlockInternetUpdateLocations` | `[switch]` | All | Cannot combine with `-IncludeMicrosoftUpdate` | `$false` | Idempotently writes `DoNotConnectToWindowsUpdateInternetLocations = 1` (`REG_DWORD`) under the same policy key. |
 | `-IncludeMicrosoftUpdate` | `[switch]` | All | Requires `-AllowPublicFallback` or `-BypassWsus` when WSUS is active; cannot combine with `-BlockInternetUpdateLocations` | `$false` | Registers (if absent) and scans Microsoft Update so Office, SQL Server, and other Microsoft products are included. |
 | `-BypassWsus` | `[switch]` | All | Cannot combine with `-DisableDualScan` or `-BlockInternetUpdateLocations` | `$false` | Ignores WSUS policy without altering GPO registry keys and forces scans/installs directly against Windows Update (or Microsoft Update with `-IncludeMicrosoftUpdate`). |
+| `-Wait [max_sec]` | `[switch]` + optional `[int]` | `Install`, `Verify` | Non-negative integer max guardrail in seconds (`0` = no limit) | `$false` (`7200` / 2H guardrail when `-Wait` omits value) | Monitors live WUA per-KB history completion plus active OS servicing workers (`WUA.Installer.IsBusy`, `TiWorker.exe`, `TrustedInstaller`, `wusa.exe`, `MoUsoCoreWorker.exe`, `SetupHost.exe`, `PSJob`) and proceeds immediately once all updates and operations finish. |
+| `-Help` (`-h`) | `[switch]` | `Help` (Mandatory) | Mutually exclusive with `Install` and `Verify` parameters | `$false` | Displays concise CLI usage, grouped options, examples, and exit codes (`Show-Usage`), then exits `0`. |
 | `-WhatIf` / `-Confirm` | `[switch]` | All | Standard `SupportsShouldProcess` | `$false` | Previews state changes (module install, Microsoft Update registration, registry writes, update install, reboot) without mutating the host. |
 
 ### Exit Codes Reference
@@ -268,7 +276,7 @@ flowchart TD
 | Exit Code | Symbolic Name | Category | Meaning / Recommended Handler |
 | :--- | :--- | :--- | :--- |
 | **`0`** | `Success` | Success | Run succeeded (`Install`, `-VerifyOnly` clean, or `-WhatIf` preview). |
-| **`10`** | `InvalidParameterCombination` | Policy / CLI | Conflicting flags passed (e.g., `-BypassWsus` + `-DisableDualScan`, or `-IncludeMicrosoftUpdate` + `-BlockInternetUpdateLocations`). |
+| **`10`** | `InvalidParameterCombination` | Policy / CLI | Conflicting flags passed (e.g., `-BypassWsus` + `-DisableDualScan`, `-IncludeMicrosoftUpdate` + `-BlockInternetUpdateLocations`, or invalid `-Wait` timeout). |
 | **`11`** | `WsusPolicyInactive` | WSUS Policy | WSUS not active and neither `-AllowPublicFallback` nor `-BypassWsus` was passed. Apply WSUS GPO or pass opt-in switch. |
 | **`12`** | `WsusMicrosoftUpdateBlocked` | WSUS Policy | WSUS active and `-IncludeMicrosoftUpdate` passed without `-AllowPublicFallback` or `-BypassWsus`. |
 | **`13`** | `PolicyWriteError` | WSUS Policy | Failed to write `DisableDualScan` or `DoNotConnectToWindowsUpdateInternetLocations` under `HKLM:\SOFTWARE\Policies\...`. |
@@ -279,6 +287,7 @@ flowchart TD
 | **`30`** | `UpdateScanError` | Scan / Install | `Get-WindowsUpdate` scan threw an error (WSUS unreachable, network timeout, or WUA COM scan failure). |
 | **`31`** | `UpdateInstallFailed` | Scan / Install | One or more updates returned `Result = 'Failed'` or non-zero `HResult` (auto-reboot skipped). |
 | **`32`** | `UpdateInstallError` | Scan / Install | `Install-WindowsUpdate` emitted non-terminating error records or threw a terminating COM/cmdlet exception (`0x80070005`, etc.). |
+| **`33`** | `WaitTimeout` | Scan / Install | `-Wait` max guardrail elapsed while updates or background WUA/CBS servicing remained active (auto-reboot skipped). |
 | **`40`** | `VerifyPendingUpdates` | Verification | `-VerifyOnly` detected remaining pending updates (`RebootRequired = False`). Re-run install mode. |
 | **`41`** | `VerifyPendingReboot` | Verification | `-VerifyOnly` detected a pending reboot with zero pending updates. Reboot host and re-verify. |
 | **`42`** | `VerifyPendingUpdatesAndReboot` | Verification | `-VerifyOnly` detected **both** pending updates and a pending reboot. Reboot host, then run install mode. |
@@ -306,6 +315,10 @@ switch ($LASTEXITCODE) {
 ### Scenario A: GPO / WSUS-Managed Server (Standard Patch Window)
 ```powershell
 .\win_updates.ps1 -AutoReboot -LogPath "C:\Logs\Patching\win_updates.log"
+# Wait up to default 2H (7200s), custom 1H (3600s), or indefinitely (0) for background servicing:
+.\win_updates.ps1 -Wait -AutoReboot
+.\win_updates.ps1 -Wait 3600 -AutoReboot
+.\win_updates.ps1 -Wait 0 -AutoReboot
 ```
 **Sample Output (Clean WSUS Server, No Pending Updates):**
 ```text
