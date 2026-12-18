@@ -142,6 +142,7 @@ Source10:       zig-musl.sh
 Source11:       pkg-deb.sh
 Source12:       go-toolchain.inc
 Source13:       pkg-common.inc
+Source14:       pkg-verify.sh
 
 # ------------------------------------------------------------------------------
 # 7. Build-Time Dependencies
@@ -198,7 +199,7 @@ Configure `%build` to locate the SQLite source files and compile the static libr
 # 9. Compilation & Multi-Target Packaging Phase
 # ------------------------------------------------------------------------------
 %build
-chmod +x %{SOURCE10} %{SOURCE11} 2>/dev/null || :
+chmod +x %{SOURCE10} %{SOURCE11} %{SOURCE14} 2>/dev/null || :
 export GOPROXY="%{go_proxy}"
 export CGO_ENABLED=1
 
@@ -285,9 +286,9 @@ Because the binary is statically linked against musl libc, `pkg-verify.sh check`
 %if %{with check}
 %check
 # 1. Static ELF integrity inspection (asserts no PT_INTERP) and version execution
-%{SOURCE10} check "bin/%{name}" "%{version}"
+bash %{SOURCE14} check "bin/%{name}" "%{version}" "%{version_flag}"
 %if %{with windows}
-%{SOURCE10} check-win "bin/windows/%{name}.exe"
+bash %{SOURCE14} check-win "bin/windows/%{name}.exe"
 %endif
 
 # 2. Optional: Upstream unit testsuite (DISABLED by default; enable with --with testsuite)

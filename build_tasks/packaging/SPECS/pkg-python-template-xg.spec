@@ -1,0 +1,166 @@
+# ==============================================================================
+# RPM Spec Template for EL8+ Python Packages (PEP 517 + Auto-Dependencies)
+# ==============================================================================
+#
+# INSTRUCTIONS FOR CREATING A NEW PYTHON PACKAGE:
+#   TIP: To automate scaffolding, use TEMPLATE/SOURCES/pkg-make.sh:
+#        /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh --platform python --name <name> --version <ver> [options]
+#
+#   Manual Steps:
+#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#        cp /usr/src/packages/TEMPLATE/SPECS/pkg-python-template-xg.spec SPECS/python-<name>-xg.spec
+#        cp /usr/src/packages/TEMPLATE/SOURCES/{python-common.inc,pkg-pydeps.py,pkg-pybuild.sh,pkg-pyverify.sh} SOURCES/
+#        # (When using /opt/lib C isolation: also copy iso-common.inc, pkg-isostrip.sh, pkg-checkiso.sh)
+#   2. Set feature toggles below:
+#        py_isolated:          0 = /usr Python stack (pythonXXX, default);
+#                              1 = isolated /opt/lib/pythonXXX (pythonXXX-cs)
+#        py_owner / py_group:  root/root default; set to non-root admin user when py_isolated=1
+#        is_pure_python:       1 = noarch (%%{python3_sitelib}); 0 = archful (%%{python3_sitearch})
+#        is_bundled_app:       0 = shared site-packages RPM; 1 = standalone /opt/<name> venv
+#        use_cffi / use_cython / use_rust: native build helpers (1 = enable)
+#        allow_isolated_build: 0 = strict offline --no-build-isolation;
+#                              1 = ephemeral /tmp PEP 517 venv for unpackaged build backends (e.g. maturin)
+#        use_iso_deps:         1 = link against /opt/lib/<dep> C libraries
+#        is_daemon:            1 = enable systemd service/sysusers/tmpfiles/.env
+#   3. Replace all <placeholder> tags and place source archive in SOURCES/.
+#
+# BUILDING INSTRUCTIONS:
+#   1. Default Python (3.13):
+#        rpmbuild -ba SPECS/python-<name>-xg.spec
+#   2. Target Python 3.14 / 3.15 (non-isolated /usr or isolated /opt/lib/pythonXXX):
+#        rpmbuild --define "pyver 3.14" -ba SPECS/python-<name>-xg.spec
+#        rpmbuild --with isolated --define "pyver 3.15" -ba SPECS/python-<name>-xg.spec
+#        (Legacy single-prefix override if needed: --with isolated --define "pyver 3.15" --define "py_prefix /opt/lib/python3" --define "py_devel_pkg python-cs-devel")
+#   3. Multi-version sequential build:
+#        SOURCES/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.14
+# ==============================================================================
+
+%global _build_id_links none
+%global debug_package %{nil}
+
+%bcond_with     isolated
+%bcond_with     tests
+%bcond_with     docs
+%bcond_without  auto_br
+%bcond_without  auto_req
+
+%include %{_sourcedir}/python-common.inc
+
+# Feature toggles (overriding defaults in python-common.inc; preserve CLI --define overrides)
+%{!?py_owner:%global py_owner                root}
+%{!?py_group:%global py_group                root}
+%global is_pure_python       <is_pure_python>
+%global is_bundled_app       0
+%global use_cffi             <use_cffi>
+%global use_cython           <use_cython>
+%global use_rust             <use_rust>
+%global allow_isolated_build <allow_isolated_build>
+%global use_iso_deps         0
+%global clean_c_sources      1
+%global is_global_default    0
+%global is_daemon            0
+
+# Package Identity & Upstream Source Root
+%global srcname              <name>
+%global src_root             <src_root>
+%global modname              %{nil}
+%global license_file         <license_file>
+%global doclist              <doclist>
+# Optional C isolation deps (active when use_iso_deps = 1)
+%global libdep1              %{nil}
+%global libpkg1              %{nil}
+
+# Compute interpreter paths, %%__pythondist_path, %%__provides_exclude_from, and RPATH rules
+%py_init
+
+%global pkg_summary          <summary>
+%global pkg_desc             <description>
+
+Name:           python-%{srcname}
+Version:        <version>
+Release:        <release_num>%{?dist}.%{__channel}
+Summary:        %{pkg_summary}
+Group:          Development/Libraries
+License:        <license>
+URL:            <url>
+Source0:        <source0>
+
+%if %{is_daemon}
+Source20:       %{srcname}.service
+Source21:       %{srcname}.sysusers.conf
+Source22:       %{srcname}.tmpfiles.conf
+Source23:       %{srcname}.env
+%endif
+
+Source90:       pkg-pydeps.py
+Source91:       pkg-pybuild.sh
+Source92:       pkg-pyverify.sh
+%if %{use_iso_deps} && ! %{is_pure_python}
+Source98:       pkg-isostrip.sh
+Source99:       pkg-checkiso.sh
+%endif
+
+%if %{is_pure_python} && ! %{is_bundled_app}
+BuildArch:      noarch
+%endif
+
+%py_common_buildrequires
+
+%description
+%{pkg_desc}
+
+%package -n %{py_subpkg_name}
+Summary:        %{pkg_summary}
+Group:          Development/Libraries
+%if %{is_pure_python} && ! %{is_bundled_app}
+BuildArch:      noarch
+%endif
+%if %{is_bundled_app} || %{with isolated}
+Requires:       %{__python3}
+%endif
+
+%description -n %{py_subpkg_name}
+%{pkg_desc}
+
+
+%prep
+%autosetup -p1 -n %{src_root}
+%py_check_buildrequires
+
+
+%if 0%{?rhel} >= 9 || 0%{?fedora} >= 30
+%if %{with auto_br}
+%generate_buildrequires
+%py_gen_buildrequires
+%endif
+%endif
+
+
+%build
+%py_pep517_build
+
+
+%install
+%py_clean_buildroot
+%py_pep517_install
+%py_install_daemon
+
+
+%check
+%py_verify_install
+%py_run_tests
+
+
+%py_systemd_scriptlets
+
+
+%files -n %{py_subpkg_name} -f python_pkg.files
+%defattr(-,root,root,-)
+%license %{license_file}
+%doc %{doclist}
+%py_files_daemon
+
+
+%changelog
+* <changelog_date> <maintainer> - <version>-<release_num>
+- Packaged via pkg-python-template-xg.spec

@@ -1,8 +1,8 @@
 #!/bin/bash
 # ==============================================================================
 # Script:      /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh
-# Purpose:     Universal package scaffold generator for Rust and Go specfiles.
-# Applicability: Automates creation of 100% static musl RPM & Debian packages.
+# Purpose:     Universal package scaffold generator for Rust, Go, and Python specs.
+# Applicability: Static musl RPM/Deb/Tarball (Rust/Go) & EL8+ PEP 517 Python RPMs.
 #
 # Objectives:
 #   Generate ready-to-build <topdir>/SPECS/<name>-xg.spec files, canonical
@@ -25,10 +25,10 @@
 #   4. Validates generated spec with `rpmlint` and outputs ready-to-run `rpmbuild` commands.
 #
 # Synopsis:
-#   pkg-make.sh --platform <rust|go> --name <pkg> --version <ver> [options]
+#   pkg-make.sh --platform <rust|go|python> --name <pkg> --version <ver> [options]
 #
 # Required Options:
-#   --platform <rust|go>        : Target language compilation ecosystem
+#   --platform <rust|go|python> : Target language compilation ecosystem
 #   --name <package>            : Package name (lowercase alphanumeric + hyphens)
 #   --version <version>         : Upstream semantic version (e.g. 1.4.0)
 #
@@ -64,6 +64,18 @@
 #
 # Rust Specific Options:
 #   --features <features>       : Cargo feature flags (e.g. "clipboard,pcre2")
+#
+# Python Specific Options:
+#   --pyver <X.Y>               : Default Python version (default: 3.13)
+#   --py-isolated               : Target isolated /opt/lib/pythonXXX runtime (pythonXXX-cs; py_isolated 1)
+#   --py-prefix <dir>           : Custom Python prefix (default: /opt/lib/pythonXXX when isolated)
+#   --py-owner <user>           : Non-root owner for %defattr (default: root)
+#   --py-group <group>          : Group owner for %defattr (default: root)
+#   --bundled-app               : Bundle full PyPI closure into /opt/<name> venv (is_bundled_app 1)
+#   --allow-isolated-build      : Enable ephemeral /tmp PEP 517 backend build (allow_isolated_build 1)
+#   --iso-deps                  : Link /opt/lib/<dep> isolated C libs (use_iso_deps 1)
+#   --libdep1 <dir>             : Isolated C lib directory under /opt/lib (e.g. libgit2)
+#   --libpkg1 <pkg>             : pkg-config package name for --libdep1
 # ==============================================================================
 set -eo pipefail
 
@@ -85,6 +97,7 @@ SUMMARY=""
 DESC=""
 LICENSE="Apache-2.0"
 GROUP="Applications/System"
+GROUP_SET=0
 GIT_HASH=""
 SRC_ROOT=""
 BIN_NAME=""
@@ -112,13 +125,27 @@ BUILD_TAGS=""
 # Rust specific flags
 CARGO_FEATURES=""
 
+# Python specific flags
+PYVER="3.13"
+PY_ISOLATED=0
+PY_PREFIX=""
+PY_OWNER="root"
+PY_GROUP="root"
+IS_BUNDLED_APP=0
+ALLOW_ISOLATED_BUILD=0
+ALLOW_ISOLATED_SET=0
+USE_ISO_DEPS=0
+PY_LIBDEP1=""
+PY_LIBPKG1=""
+SOURCE_BASENAME=""
+
 # Show detailed CLI help message and exit non-zero
 usage() {
   cat << EOF
-Usage: $(basename "$0") --platform <rust|go> --name <package> --version <version> [options]
+Usage: $(basename "$0") --platform <rust|go|python> --name <package> --version <version> [options]
 
 Required Options:
-  --platform <rust|go>        Target language platform
+  --platform <rust|go|python> Target language platform
   --name <package>            Package name (lowercase alphanumeric + hyphens)
   --version <version>         Upstream semantic version (e.g. 1.4.0)
 
@@ -155,6 +182,18 @@ Go Specific Options:
 
 Rust Specific Options:
   --features <features>       Cargo feature flags (e.g. "clipboard,pcre2")
+
+Python Specific Options:
+  --pyver <X.Y>               Default Python version (default: 3.13)
+  --py-isolated               Target isolated /opt/lib/pythonXXX runtime (pythonXXX-cs; py_isolated 1)
+  --py-prefix <dir>           Custom Python prefix (default: /opt/lib/pythonXXX when isolated)
+  --py-owner <user>           Non-root owner for isolated/bundled %files (default: root)
+  --py-group <group>          Group owner for isolated/bundled %files (default: root)
+  --bundled-app               Bundle full PyPI closure into /opt/<name> venv (is_bundled_app 1)
+  --allow-isolated-build      Enable ephemeral /tmp PEP 517 backend build (allow_isolated_build 1)
+  --iso-deps                  Link /opt/lib/<dep> isolated C libs (use_iso_deps 1)
+  --libdep1 <dir>             Isolated C lib directory under /opt/lib (e.g. libgit2)
+  --libpkg1 <pkg>             pkg-config package name for --libdep1
 
   --version-flag <flag>       Version flag for %check (default: --version, or 'none')
   --check-version <ver>       Expected version substring in %check (default: %{version})
@@ -218,6 +257,7 @@ while [ $# -gt 0 ]; do
       ;;
     --group)
       GROUP="$2"
+      GROUP_SET=1
       shift 2
       ;;
     --deb-depends)
@@ -275,6 +315,50 @@ while [ $# -gt 0 ]; do
       ;;
     --features)
       CARGO_FEATURES="$2"
+      shift 2
+      ;;
+    --pyver)
+      PYVER="$2"
+      shift 2
+      ;;
+    --py-isolated)
+      PY_ISOLATED=1
+      shift
+      ;;
+    --py-prefix)
+      PY_PREFIX="$2"
+      PY_ISOLATED=1
+      shift 2
+      ;;
+    --py-owner)
+      PY_OWNER="$2"
+      shift 2
+      ;;
+    --py-group)
+      PY_GROUP="$2"
+      shift 2
+      ;;
+    --bundled-app)
+      IS_BUNDLED_APP=1
+      shift
+      ;;
+    --allow-isolated-build)
+      ALLOW_ISOLATED_BUILD=1
+      ALLOW_ISOLATED_SET=1
+      shift
+      ;;
+    --iso-deps)
+      USE_ISO_DEPS=1
+      shift
+      ;;
+    --libdep1)
+      PY_LIBDEP1="$2"
+      USE_ISO_DEPS=1
+      shift 2
+      ;;
+    --libpkg1)
+      PY_LIBPKG1="$2"
+      USE_ISO_DEPS=1
       shift 2
       ;;
     --version-flag)
@@ -336,9 +420,13 @@ if [ -z "$PLATFORM" ] || [ -z "$NAME" ] || [ -z "$VERSION" ]; then
 fi
 
 PLATFORM="$(echo "$PLATFORM" | tr '[:upper:]' '[:lower:]')"
-if [ "$PLATFORM" != "rust" ] && [ "$PLATFORM" != "go" ]; then
-  echo "ERROR: --platform must be either 'rust' or 'go'." >&2
+if [ "$PLATFORM" != "rust" ] && [ "$PLATFORM" != "go" ] && [ "$PLATFORM" != "python" ]; then
+  echo "ERROR: --platform must be 'rust', 'go', or 'python'." >&2
   exit 1
+fi
+
+if [ "$PLATFORM" = "python" ] && [ "$GROUP_SET" -eq 0 ] && [ "$IS_DAEMON" -eq 0 ] && [ "$IS_BUNDLED_APP" -eq 0 ]; then
+  GROUP="Development/Libraries"
 fi
 
 for item in "${EXCLUDES[@]}"; do
@@ -352,9 +440,13 @@ for item in "${EXCLUDES[@]}"; do
   esac
 done
 
-[ -z "$SUMMARY" ] && SUMMARY="Static ${PLATFORM^} service and utility"
+[ -z "$SUMMARY" ] && { [ "$PLATFORM" = "python" ] && SUMMARY="Python ${NAME} package" || SUMMARY="Static ${PLATFORM^} service and utility"; }
 if [ -z "$DESC" ]; then
-  DESC="${NAME} - packaged via Antigravity static packaging framework."
+  if [ "$PLATFORM" = "python" ]; then
+    DESC="${NAME} - Python package built via Antigravity RPM packaging framework."
+  else
+    DESC="${NAME} - packaged via Antigravity static packaging framework."
+  fi
 elif [[ "$DESC" == @* ]]; then
   file_path="${DESC#@}"
   if [ -f "$file_path" ]; then
@@ -392,15 +484,31 @@ if [ -z "$GIT_HASH" ]; then
   fi
 fi
 
-[ -z "$SRC_ROOT" ] && SRC_ROOT="${NAME}-main"
+if [ "$PLATFORM" != "python" ] && [ -z "$SRC_ROOT" ]; then
+  SRC_ROOT="${NAME}-main"
+fi
 
 # Default Debian dependencies if not explicitly specified
 if [ -z "$DEB_DEPENDS" ] && [ "$IS_DAEMON" -eq 1 ]; then
   DEB_DEPENDS="systemd (>= 239)"
 fi
 
-TARGET_SPEC="${SPECS_DIR}/${NAME}-xg.spec"
-TARGET_SOURCE="${SOURCES_DIR}/${NAME}-${VERSION}-${GIT_HASH}-src.zip"
+if [ "$PLATFORM" = "python" ]; then
+  if [ "$IS_BUNDLED_APP" -eq 1 ]; then
+    TARGET_SPEC="${SPECS_DIR}/${NAME}-xg.spec"
+  else
+    TARGET_SPEC="${SPECS_DIR}/python-${NAME}-xg.spec"
+  fi
+  if [ -n "$SOURCE_ARCH" ]; then
+    SOURCE_BASENAME="$(basename "$SOURCE_ARCH")"
+  else
+    SOURCE_BASENAME="${NAME}-${VERSION}.tar.gz"
+  fi
+  TARGET_SOURCE="${SOURCES_DIR}/${SOURCE_BASENAME}"
+else
+  TARGET_SPEC="${SPECS_DIR}/${NAME}-xg.spec"
+  TARGET_SOURCE="${SOURCES_DIR}/${NAME}-${VERSION}-${GIT_HASH}-src.zip"
+fi
 
 echo "==> Scaffolding ${PLATFORM^^} package: ${NAME} (${VERSION}-${RELEASE})"
 
@@ -414,7 +522,58 @@ cleanup_tmp_src() {
   fi
 }
 
-if [ -n "$SOURCE_ARCH" ] && [ -f "$SOURCE_ARCH" ]; then
+PY_PREVIEW_JSON=""
+if [ "$PLATFORM" = "python" ]; then
+  if [ -n "$SOURCE_ARCH" ] && [ -f "$SOURCE_ARCH" ]; then
+    mkdir -p "${SOURCES_DIR}"
+    if [ "$(cd "$(dirname "$SOURCE_ARCH")" && pwd)/$(basename "$SOURCE_ARCH")" != "$TARGET_SOURCE" ]; then
+      cp -af "$SOURCE_ARCH" "$TARGET_SOURCE"
+      echo "==> Copied Python source archive to: $TARGET_SOURCE"
+    fi
+    TMP_SRC_DIR="$(mktemp -d -t "py_inspect_XXXXXX")"
+    trap cleanup_tmp_src EXIT
+    if [[ "$SOURCE_ARCH" == *.zip ]]; then
+      unzip -q "$SOURCE_ARCH" -d "$TMP_SRC_DIR"
+    else
+      tar -xf "$SOURCE_ARCH" -C "$TMP_SRC_DIR"
+    fi
+    entries=("$TMP_SRC_DIR"/*)
+    if [ ${#entries[@]} -eq 1 ] && [ -d "${entries[0]}" ]; then
+      _insp_dir="${entries[0]}"
+      [ -z "$SRC_ROOT" ] && SRC_ROOT="$(basename "${entries[0]}")"
+    else
+      _insp_dir="$TMP_SRC_DIR"
+      [ -z "$SRC_ROOT" ] && SRC_ROOT="${NAME}-${VERSION}"
+    fi
+    [ -z "$LICENSE_FILE" ] && LICENSE_FILE="$(cd "$_insp_dir" && ls -1 LICENSE* COPYING* 2>/dev/null | head -n1 || true)"
+    [ -z "$LICENSE_FILE" ] && LICENSE_FILE="LICENSE"
+    [ -z "$DOCLIST" ] && DOCLIST="$(cd "$_insp_dir" && ls -1 README* CHANGELOG* 2>/dev/null | tr '\n' ' ' | xargs || true)"
+    [ -z "$DOCLIST" ] && DOCLIST="README.md"
+    if [ -x "${TEMPLATE_SOURCES_DIR}/pkg-pydeps.py" ]; then
+      _py_runner=""
+      _py_pkgver="${PYVER//./}"
+      _iso_pref="${PY_PREFIX:-/opt/lib/python${_py_pkgver}}"
+      for _cand in "${_iso_pref}/bin/python${PYVER}" "python${PYVER}" python3.13 python3.14 python3.15 "/opt/lib/python3/bin/python${PYVER}" python3; do
+        if command -v "$_cand" >/dev/null 2>&1; then
+          _py_runner="$_cand"
+          break
+        fi
+      done
+      if [ -n "$_py_runner" ]; then
+        PY_PREVIEW_JSON="$("$_py_runner" "${TEMPLATE_SOURCES_DIR}/pkg-pydeps.py" --src-dir "$_insp_dir" --pyver "$PYVER" --mode spec-preview --json || true)"
+      fi
+    fi
+    cleanup_tmp_src
+    trap - EXIT
+  else
+    [ -z "$SRC_ROOT" ] && SRC_ROOT="${NAME}-${VERSION}"
+    [ -z "$LICENSE_FILE" ] && LICENSE_FILE="LICENSE"
+    [ -z "$DOCLIST" ] && DOCLIST="README.md"
+    if [ ! -f "$TARGET_SOURCE" ]; then
+      echo "NOTICE: Source archive not yet present at: $TARGET_SOURCE"
+    fi
+  fi
+elif [ -n "$SOURCE_ARCH" ] && [ -f "$SOURCE_ARCH" ]; then
   echo "==> Preparing canonical source zip with ${NAME}-main root..."
   TMP_SRC_DIR="$(mktemp -d -t "src_convert_XXXXXX")"
   trap cleanup_tmp_src EXIT
@@ -462,23 +621,36 @@ sync_helper() {
   fi
 }
 
-sync_helper "pkg-common.inc"
-sync_helper "iso-common.inc"
-sync_helper "pkg-verify.sh"
-sync_helper "pkg-apxs.sh"
-sync_helper "pkg-isostrip.sh"
-sync_helper "pkg-checkiso.sh"
-if [ "$PLATFORM" = "rust" ]; then
-  sync_helper "rust-toolchain.inc"
-  sync_helper "zig-musl.sh"
-else
-  sync_helper "go-toolchain.inc"
-  if [ "$USE_CGO" -eq 1 ] || [ -f "${SOURCES_DIR}/zig-musl.sh" ]; then
-    sync_helper "zig-musl.sh"
+if [ "$PLATFORM" = "python" ]; then
+  sync_helper "python-common.inc"
+  sync_helper "pkg-pydeps.py"
+  sync_helper "pkg-pybuild.sh"
+  sync_helper "pkg-pyverify.sh"
+  sync_helper "pkg-pymatrix.sh"
+  if [ "$USE_ISO_DEPS" -eq 1 ] || [ "$PY_ISOLATED" -eq 1 ]; then
+    sync_helper "iso-common.inc"
+    sync_helper "pkg-isostrip.sh"
+    sync_helper "pkg-checkiso.sh"
   fi
-fi
-if [[ ! " ${EXCLUDES[*]} " =~ " deb " ]] && [[ ! " ${EXCLUDES[*]} " =~ " debian " ]]; then
-  sync_helper "pkg-deb.sh"
+else
+  sync_helper "pkg-common.inc"
+  sync_helper "iso-common.inc"
+  sync_helper "pkg-verify.sh"
+  sync_helper "pkg-apxs.sh"
+  sync_helper "pkg-isostrip.sh"
+  sync_helper "pkg-checkiso.sh"
+  if [ "$PLATFORM" = "rust" ]; then
+    sync_helper "rust-toolchain.inc"
+    sync_helper "zig-musl.sh"
+  else
+    sync_helper "go-toolchain.inc"
+    if [ "$USE_CGO" -eq 1 ] || [ -f "${SOURCES_DIR}/zig-musl.sh" ]; then
+      sync_helper "zig-musl.sh"
+    fi
+  fi
+  if [[ ! " ${EXCLUDES[*]} " =~ " deb " ]] && [[ ! " ${EXCLUDES[*]} " =~ " debian " ]]; then
+    sync_helper "pkg-deb.sh"
+  fi
 fi
 
 if [ "$IS_DAEMON" -eq 1 ]; then
@@ -493,6 +665,8 @@ fi
 # ------------------------------------------------------------------------------
 if [ "$PLATFORM" = "rust" ]; then
   TEMPLATE_BASENAME="pkg-rust-template-xg.spec"
+elif [ "$PLATFORM" = "python" ]; then
+  TEMPLATE_BASENAME="pkg-python-template-xg.spec"
 else
   TEMPLATE_BASENAME="pkg-go-template-xg.spec"
 fi
@@ -543,9 +717,22 @@ export PKG_EXTRA_BUILD_REQUIRES="${BUILD_REQUIRES[*]}"
 export PKG_EXTRA_REQUIRES="${REQUIRES[*]}"
 export PKG_DEB_DEPENDS="${DEB_DEPENDS}"
 export PKG_EXCLUDES="${EXCLUDES[*]}"
+export PKG_PYVER="${PYVER}"
+export PKG_PY_ISOLATED="${PY_ISOLATED}"
+export PKG_PY_PREFIX="${PY_PREFIX}"
+export PKG_PY_OWNER="${PY_OWNER}"
+export PKG_PY_GROUP="${PY_GROUP}"
+export PKG_IS_BUNDLED_APP="${IS_BUNDLED_APP}"
+export PKG_ALLOW_ISOLATED_BUILD="${ALLOW_ISOLATED_BUILD}"
+export PKG_ALLOW_ISOLATED_SET="${ALLOW_ISOLATED_SET}"
+export PKG_USE_ISO_DEPS="${USE_ISO_DEPS}"
+export PKG_PY_LIBDEP1="${PY_LIBDEP1}"
+export PKG_PY_LIBPKG1="${PY_LIBPKG1}"
+export PKG_SOURCE_BASENAME="${SOURCE_BASENAME}"
+export PKG_PY_PREVIEW_JSON="${PY_PREVIEW_JSON}"
 
 python3 << 'PYEOF'
-import os, re, sys
+import json, os, re, sys
 
 template_file = os.environ["PKG_TEMPLATE_FILE"]
 target_spec   = os.environ["PKG_TARGET_SPEC"]
@@ -623,7 +810,9 @@ UNRESOLVED_TOKENS = (
     "<license>", "<url>", "<git_hash>", "<changelog_date>", "<maintainer>",
     "<deb_depends>", "<cargo_features>", "<goipath>", "<cmd_path>",
     "<build_tags>", "<version_ldflags>", "<summary_description>",
-    "<description_of_daemon>",
+    "<description_of_daemon>", "<source0>", "<src_root>", "<license_file>",
+    "<doclist>", "<is_pure_python>", "<use_cffi>", "<use_cython>",
+    "<use_rust>", "<allow_isolated_build>",
 )
 
 # Verify no unsubstituted <placeholder> tokens remain before writing generated files
@@ -631,6 +820,17 @@ def assert_no_placeholders(text, path):
     found = [tok for tok in UNRESOLVED_TOKENS if tok in text]
     if found:
         sys.exit(f"ERROR: Unresolved template placeholder(s) in {path}: {', '.join(found)}")
+
+py_preview_raw = os.environ.get("PKG_PY_PREVIEW_JSON", "").strip()
+py_preview = json.loads(py_preview_raw) if (platform == "python" and py_preview_raw) else {}
+
+if platform == "python" and py_preview:
+    if (not summary or summary.startswith("Python ")) and py_preview.get("summary"):
+        summary = py_preview["summary"]
+    if license_str == "Apache-2.0" and py_preview.get("license"):
+        license_str = py_preview["license"]
+    if ("github.com/local/" in repo_url or "github.com/example/" in repo_url) and py_preview.get("url"):
+        repo_url = py_preview["url"]
 
 # Replace metadata
 safe_summary = escape_rpm_pct(summary)
@@ -645,32 +845,34 @@ content = content.replace("<changelog_date>", chg_date)
 content = content.replace("<maintainer>", maintainer)
 deb_replacement = deb_depends if deb_depends else "%{nil}"
 content = content.replace("<deb_depends>", deb_replacement)
-content = must_sub(r"^Group:\s+.*$", f"Group:          {group}", content, "group", count=1, flags=re.MULTILINE)
-if src_root != f"{name}-main":
-    content = must_sub(r"%global src_root\s+\S+", f"%global src_root        {src_root}", content, "src_root")
-if bin_name:
-    content = must_sub(r"%global bin_name\s+\S+", f"%global bin_name        {bin_name}", content, "bin_name")
-if license_file:
-    content = must_sub(r"%global license_file\s+\S+", f"%global license_file    {license_file}", content, "license_file")
-if completion_cmd:
-    content = must_sub(r"%global completion_cmd\s+\S+", f"%global completion_cmd  {completion_cmd}", content, "completion_cmd")
-if version_flag != "--version":
-    content = must_sub(r"%global version_flag\s+\S+", f"%global version_flag    {version_flag}", content, "version_flag")
-extra_globals = []
-if check_version:
-    extra_globals.append(f"%global check_version   {check_version}")
-if doclist:
-    extra_globals.append(f"%global doclist         {doclist}")
-if deb_section:
-    extra_globals.append(f"%global deb_section     {deb_section}")
-if extra_globals:
-    content = must_sub(
-        r"(%global pkgver[^\n]+\n)",
-        lambda m: m.group(1) + "\n".join(extra_globals) + "\n",
-        content,
-        "extra_globals",
-        count=1,
-    )
+content = must_sub(r"^Group:\s+.*$", f"Group:          {group}", content, "group", count=(0 if platform == "python" else 1), flags=re.MULTILINE)
+
+if platform != "python":
+    if src_root != f"{name}-main":
+        content = must_sub(r"%global src_root\s+\S+", f"%global src_root        {src_root}", content, "src_root")
+    if bin_name:
+        content = must_sub(r"%global bin_name\s+\S+", f"%global bin_name        {bin_name}", content, "bin_name")
+    if license_file:
+        content = must_sub(r"%global license_file\s+\S+", f"%global license_file    {license_file}", content, "license_file")
+    if completion_cmd:
+        content = must_sub(r"%global completion_cmd\s+\S+", f"%global completion_cmd  {completion_cmd}", content, "completion_cmd")
+    if version_flag != "--version":
+        content = must_sub(r"%global version_flag\s+\S+", f"%global version_flag    {version_flag}", content, "version_flag")
+    extra_globals = []
+    if check_version:
+        extra_globals.append(f"%global check_version   {check_version}")
+    if doclist:
+        extra_globals.append(f"%global doclist         {doclist}")
+    if deb_section:
+        extra_globals.append(f"%global deb_section     {deb_section}")
+    if extra_globals:
+        content = must_sub(
+            r"(%global pkgver[^\n]+\n)",
+            lambda m: m.group(1) + "\n".join(extra_globals) + "\n",
+            content,
+            "extra_globals",
+            count=1,
+        )
 
 # Multi-line description formatting with backslashes
 desc_lines = [escape_rpm_pct(l.replace("\\", "")) for l in desc.strip().splitlines()]
@@ -691,6 +893,66 @@ if platform == "rust":
     feat_repl = f"--features \"{cargo_feat}\"" if cargo_feat else "%{nil}"
     content = content.replace("<cargo_features>", feat_repl)
     content = must_sub(r"%global use_sqlite\s+\d+", f"%global use_sqlite         {use_sqlite}", content, "use_sqlite")
+elif platform == "python":
+    pyver_cfg = os.environ.get("PKG_PYVER", "3.13")
+    py_iso = os.environ.get("PKG_PY_ISOLATED", "0")
+    py_pref = os.environ.get("PKG_PY_PREFIX", "").strip()
+    py_own = os.environ.get("PKG_PY_OWNER", "root").strip()
+    py_grp = os.environ.get("PKG_PY_GROUP", "root").strip()
+    py_bundled = os.environ.get("PKG_IS_BUNDLED_APP", "0")
+    py_iso_deps = os.environ.get("PKG_USE_ISO_DEPS", "0")
+    py_libdep1 = os.environ.get("PKG_PY_LIBDEP1", "").strip()
+    py_libpkg1 = os.environ.get("PKG_PY_LIBPKG1", "").strip()
+    src_base = os.environ.get("PKG_SOURCE_BASENAME", f"{name}-{version}.tar.gz")
+
+    is_pure = py_preview.get("is_pure_python", 1)
+    u_cffi = py_preview.get("use_cffi", 0)
+    u_cython = py_preview.get("use_cython", 0)
+    u_rust = py_preview.get("use_rust", 0)
+    allow_iso = os.environ["PKG_ALLOW_ISOLATED_BUILD"] if os.environ.get("PKG_ALLOW_ISOLATED_SET") == "1" else str(py_preview.get("allow_isolated_build_recommended", 0))
+
+    content = content.replace("<source0>", src_base)
+    content = content.replace("<src_root>", src_root)
+    content = content.replace("<license_file>", license_file or "LICENSE")
+    content = content.replace("<doclist>", doclist or "README.md")
+    content = content.replace("<is_pure_python>", str(is_pure))
+    content = content.replace("<use_cffi>", str(u_cffi))
+    content = content.replace("<use_cython>", str(u_cython))
+    content = content.replace("<use_rust>", str(u_rust))
+    content = content.replace("<allow_isolated_build>", str(allow_iso))
+
+    if int(py_iso) == 1:
+        content = must_sub(r"%bcond_with\s+isolated\b", "%bcond_without  isolated", content, "isolated")
+    content = must_sub(r"(?:%\{\!\?py_owner:)?%global py_owner\s+\S+\}?", f"%{{!?py_owner:%global py_owner             {py_own}}}", content, "py_owner")
+    content = must_sub(r"(?:%\{\!\?py_group:)?%global py_group\s+\S+\}?", f"%{{!?py_group:%global py_group             {py_grp}}}", content, "py_group")
+    content = must_sub(r"%global is_bundled_app\s+\d+", f"%global is_bundled_app       {py_bundled}", content, "is_bundled_app")
+    content = must_sub(r"%global use_iso_deps\s+\d+", f"%global use_iso_deps         {py_iso_deps}", content, "use_iso_deps")
+    if pyver_cfg != "3.13":
+        content = must_sub(
+            r"(%\{!\?py_owner:[^\n]+\n)",
+            lambda m: f"%global pyver                {pyver_cfg}\n" + m.group(1),
+            content,
+            "pyver",
+            count=1,
+        )
+    if py_pref:
+        content = must_sub(
+            r"(%\{!\?py_owner:[^\n]+\n)",
+            lambda m: f"%global py_prefix            {py_pref}\n" + m.group(1),
+            content,
+            "py_prefix",
+            count=1,
+        )
+    if py_libdep1:
+        content = must_sub(r"%global libdep1\s+\S+", f"%global libdep1              {py_libdep1}", content, "libdep1")
+    if py_libpkg1:
+        content = must_sub(r"%global libpkg1\s+\S+", f"%global libpkg1              {py_libpkg1}", content, "libpkg1")
+
+    # Auto-add detected native BuildRequires (skip duplicates handled by python-common.inc)
+    handled_by_inc = {"gcc", "rust", "cargo", "libffi-devel"}
+    for nbr in py_preview.get("native_buildrequires", []):
+        if nbr not in handled_by_inc and nbr not in b_reqs:
+            b_reqs.append(nbr)
 else:
     content = content.replace("<goipath>", goipath)
     content = content.replace("<cmd_path>", cmd_path)
@@ -708,9 +970,10 @@ for r in reqs:
     extra_deps.append(f"Requires:       {r}")
 if extra_deps:
     inject_str = "\n".join(extra_deps) + "\n"
-    if "%pkg_common_buildrequires" not in content:
-        sys.exit("ERROR: Template missing %pkg_common_buildrequires anchor")
-    content = content.replace("%pkg_common_buildrequires", inject_str + "%pkg_common_buildrequires", 1)
+    anchor = "%py_common_buildrequires" if platform == "python" else "%pkg_common_buildrequires"
+    if anchor not in content:
+        sys.exit(f"ERROR: Template missing {anchor} anchor")
+    content = content.replace(anchor, inject_str + anchor, 1)
 
 # Daemon systemd services & directives activation
 if is_daemon == 1:
@@ -768,57 +1031,58 @@ if is_daemon == 1:
     content = must_sub(r"%global is_daemon\s+\d+", "%global is_daemon          1", content, "is_daemon")
 
 # ------------------------------------------------------------------------------
-# Handle Packaging Exclusions (--exclude windows,deb,rpm,archive)
+# Handle Packaging Exclusions (--exclude windows,deb,rpm,archive) for Go / Rust
 # ------------------------------------------------------------------------------
-if "windows" in excludes:
-    content = must_sub(r"%global enable_windows\s+\d+", "%global enable_windows     0", content, "enable_windows")
+if platform != "python":
+    if "windows" in excludes:
+        content = must_sub(r"%global enable_windows\s+\d+", "%global enable_windows     0", content, "enable_windows")
 
-if "deb" in excludes:
-    content = must_sub(r"%global enable_deb\s+\d+", "%global enable_deb         0", content, "enable_deb")
+    if "deb" in excludes:
+        content = must_sub(r"%global enable_deb\s+\d+", "%global enable_deb         0", content, "enable_deb")
 
-if "archive" in excludes:
-    content = must_sub(r"%global enable_archive\s+\d+", "%global enable_archive     0", content, "enable_archive")
+    if "archive" in excludes:
+        content = must_sub(r"%global enable_archive\s+\d+", "%global enable_archive     0", content, "enable_archive")
 
-if "rpm" in excludes:
-    if "%bcond_without rpm\n" not in content:
-        sys.exit("ERROR: Template missing '%bcond_without rpm' directive")
-    content = content.replace("%bcond_without rpm\n", "%bcond_with rpm\n")
+    if "rpm" in excludes:
+        if "%bcond_without rpm\n" not in content:
+            sys.exit("ERROR: Template missing '%bcond_without rpm' directive")
+        content = content.replace("%bcond_without rpm\n", "%bcond_with rpm\n")
 
-# Update Building Instructions comment in spec header based on exclusions
-inst_lines = ["# BUILDING INSTRUCTIONS:"]
-inst_idx = 1
-if "rpm" not in excludes:
-    inst_lines.append(f"#   {inst_idx}. Linux RPM Build:\n#        rpmbuild -ba SPECS/{name}-xg.spec")
-    inst_idx += 1
-if "archive" not in excludes:
-    inst_lines.append(f"#   {inst_idx}. Build Linux Generic Tarball in STAGING:\n#        rpmbuild --with archive -ba SPECS/{name}-xg.spec")
-    inst_idx += 1
-if "deb" not in excludes:
-    inst_lines.append(f"#   {inst_idx}. Build Debian Package in STAGING:\n#        rpmbuild --with deb -ba SPECS/{name}-xg.spec")
-    inst_idx += 1
-if "windows" not in excludes:
-    inst_lines.append(f"#   {inst_idx}. Build Windows Zipball in STAGING:\n#        rpmbuild --with windows -ba SPECS/{name}-xg.spec")
-    inst_idx += 1
+    # Update Building Instructions comment in spec header based on exclusions
+    inst_lines = ["# BUILDING INSTRUCTIONS:"]
+    inst_idx = 1
+    if "rpm" not in excludes:
+        inst_lines.append(f"#   {inst_idx}. Linux RPM Build:\n#        rpmbuild -ba SPECS/{name}-xg.spec")
+        inst_idx += 1
+    if "archive" not in excludes:
+        inst_lines.append(f"#   {inst_idx}. Build Linux Generic Tarball in STAGING:\n#        rpmbuild --with archive -ba SPECS/{name}-xg.spec")
+        inst_idx += 1
+    if "deb" not in excludes:
+        inst_lines.append(f"#   {inst_idx}. Build Debian Package in STAGING:\n#        rpmbuild --with deb -ba SPECS/{name}-xg.spec")
+        inst_idx += 1
+    if "windows" not in excludes:
+        inst_lines.append(f"#   {inst_idx}. Build Windows Zipball in STAGING:\n#        rpmbuild --with windows -ba SPECS/{name}-xg.spec")
+        inst_idx += 1
 
-active_flags = []
-if "archive" not in excludes: active_flags.append("--with archive")
-if "deb" not in excludes: active_flags.append("--with deb")
-if "windows" not in excludes: active_flags.append("--with windows")
+    active_flags = []
+    if "archive" not in excludes: active_flags.append("--with archive")
+    if "deb" not in excludes: active_flags.append("--with deb")
+    if "windows" not in excludes: active_flags.append("--with windows")
 
-if active_flags:
-    flag_str = " ".join(active_flags)
-    inst_lines.append(f"#   {inst_idx}. Build All Active Targets:\n#        rpmbuild {flag_str} -ba SPECS/{name}-xg.spec")
-inst_lines.append("#   Optional QA / Dependency Flags:\n#        --with testsuite, --with lint, --with audit, --without update_deps")
+    if active_flags:
+        flag_str = " ".join(active_flags)
+        inst_lines.append(f"#   {inst_idx}. Build All Active Targets:\n#        rpmbuild {flag_str} -ba SPECS/{name}-xg.spec")
+    inst_lines.append("#   Optional QA / Dependency Flags:\n#        --with testsuite, --with lint, --with audit, --without update_deps")
 
-inst_block = "\n".join(inst_lines)
-content = must_sub(
-    r"# BUILDING INSTRUCTIONS:.*?(?=# TECHNICAL ARCHITECTURE:)",
-    lambda _: inst_block + "\n#\n",
-    content,
-    "building_instructions",
-    count=1,
-    flags=re.DOTALL,
-)
+    inst_block = "\n".join(inst_lines)
+    content = must_sub(
+        r"# BUILDING INSTRUCTIONS:.*?(?=# TECHNICAL ARCHITECTURE:)",
+        lambda _: inst_block + "\n#\n",
+        content,
+        "building_instructions",
+        count=1,
+        flags=re.DOTALL,
+    )
 
 assert_no_placeholders(content, target_spec)
 with open(target_spec, "w") as f:
@@ -829,11 +1093,19 @@ chmod 0644 "$TARGET_SPEC"
 echo "==> Successfully generated spec file: $TARGET_SPEC"
 
 # ------------------------------------------------------------------------------
-# 6. Spec Verification via rpmlint
+# 6. Spec Verification via rpmspec & rpmlint
 # ------------------------------------------------------------------------------
+if command -v rpmspec > /dev/null 2>&1; then
+  echo "==> Validating spec parse via rpmspec (${TARGET_SPEC})..."
+  rpmspec --define "_topdir ${TOPDIR}" --define "_sourcedir ${SOURCES_DIR}" -P "$TARGET_SPEC" >/dev/null
+fi
 if command -v rpmlint > /dev/null 2>&1; then
   echo "==> Running rpmlint validation on ${TARGET_SPEC}..."
-  rpmlint "$TARGET_SPEC" || true
+  if [ "$SOURCES_DIR" = "/usr/src/redhat/SOURCES" ]; then
+    rpmlint "$TARGET_SPEC" || true
+  else
+    echo "NOTICE: Skipping rpmlint external _sourcedir query check for custom RPM_TOPDIR='${TOPDIR}' (validated via rpmspec)."
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -885,7 +1157,13 @@ if [ ${#EXCLUDES[@]} -gt 0 ]; then
   echo "Excluded:        ${EXCLUDES[*]}"
 fi
 echo ""
-if [ ${#active_targets[@]} -gt 0 ]; then
+if [ "$PLATFORM" = "python" ]; then
+  echo "To build Python RPM (default pyver=${PYVER}):"
+  echo "  rpmbuild -ba $TARGET_SPEC"
+  echo "To build for another Python stack (/usr or isolated /opt/lib/python*):"
+  echo "  rpmbuild --define \"pyver 3.14\" -ba $TARGET_SPEC"
+  echo "  rpmbuild --with isolated --define \"pyver 3.15\" -ba $TARGET_SPEC"
+elif [ ${#active_targets[@]} -gt 0 ]; then
   echo "To build active release targets (${targets_str}):"
   echo "  rpmbuild ${flags_str:+${flags_str} }-ba $TARGET_SPEC"
 else

@@ -47,7 +47,7 @@ Automation for building, packaging, and validating core system components.
 - `shellcheck_build.sh`: Cross-target `koalaman/shellcheck` source builder producing statically linked Linux `amd64` binaries (`builders/linux.x86_64`) and standalone Windows `x86_64` executables (`builders/windows.x86_64`) from Cygwin/MSYS2 via WSL Docker or native Linux, embedding the 7-character Git commit SHA in release archives.
 - `vscode_package.sh`: Automated Microsoft Visual Studio Code stable release pipeline downloading and SHA-256 verifying `vscode_cli` and `vscode` IDE archives, pruning redundant licenses/locales/policies, transcoding Linux archives via WSL/Linux ext4 (`xz -9 -T0`) preserving setuid permissions, and atomically staging packages.
 - `gosanitize/`: Cross-platform Go utility (`main.go`) that autodetects Linux ELF and Windows PE binaries and safely strips embedded Go `buildinfo` metadata in-place with atomic writes, Authenticode guards, and optional backup preservation.
-- `packaging/`: Multi-distribution packaging framework for universal Rust and Go applications, automating static musl compilation, Zig cross-compilation, and unified RPM, Debian (.deb), Linux (.tar.xz), and Windows (.zip) artifact generation.
+- `packaging/`: Multi-distribution packaging framework for universal Rust and Go applications, automating static musl compilation, Zig cross-compilation, and unified RPM, Debian (.deb), Linux (.tar.xz), and Windows (.zip) artifact generation. C and Python also supported.
 
 ### 3. Git Management (`/git_repomgr`)
 Tools for orchestrating large-scale repository synchronization and user management.
@@ -92,7 +92,6 @@ Low-level system adjustments and service delegations.
 ### 6. Python Engineering & Lifecycle (`/python_systools`)
 A comprehensive suite for managing multi-version Python environments and package health.
 - `python_build.sh`: Isolated, relocatable, and production-grade Python 3.13+ build orchestrator.
-- `python_buildenv.sh`: Centralized orchestration layer for Python RPM packaging and metadata synchronization.
 - `py_module_manager.sh`: Modular utility to manage Python package lifecycles (backup/restore/sync).
 - `inspect_python.py`: Quality Auditor for newly built Python binaries (Path isolation, ELF audit).
 - `python_sysdiags.py`: Comprehensive verification of Python interpreter build and OpenSSL linkage.

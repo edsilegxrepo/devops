@@ -39,6 +39,9 @@
 #     linting, security audit, and unit tests are opt-in via --with flags.
 # ==============================================================================
 
+%global _build_id_links none
+%global debug_package %{nil}
+
 # Common toolchain definitions, architecture mappings, and sanity checks
 %include %{_sourcedir}/rust-toolchain.inc
 

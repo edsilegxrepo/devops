@@ -37,6 +37,9 @@
 #     with QA_RPATHS=0x0002 allowing %%{srcbase}/* while keeping relative/empty/'..' fatal.
 # ==============================================================================
 
+%global _build_id_links none
+%global debug_package %{nil}
+
 # Common isolation directives, defaults, and lifecycle macros (loads macros-cs.inc)
 %include %{_sourcedir}/iso-common.inc
 

@@ -43,6 +43,9 @@
 #     linting, security audit, and unit tests are opt-in via --with flags.
 # ==============================================================================
 
+%global _build_id_links none
+%global debug_package %{nil}
+
 # Common Go toolchain validation, completion paths, and package definitions
 %include %{_sourcedir}/go-toolchain.inc
 
