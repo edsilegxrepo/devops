@@ -11,7 +11,7 @@
 # Designed for maximum safety: Atomic operations, isolated sandboxing, & strict checks.
 # Supports:
 #   -h, --help        : Display this structural system help documentation matrix.
-#   -f, --force       : Force re-installation of the latest stable version and bypass disk capacity warnings.
+#   -f, --force       : Force re-installation of a non-active kernel already on disk and bypass disk capacity warnings (refuses overwriting the running kernel's live /lib/modules).
 #   --purge-list      : Safely list redundant custom mainline and packaged distribution kernels eligible for removal.
 #   --purge           : Safely remove redundant older custom mainline kernels and older packaged distribution kernels (keeps current active and latest packaged distribution kernel).
 #   --detect          : Scan system and print all operations that would be performed without executing writes or deletions (dry-run).
@@ -43,7 +43,8 @@
 #
 #   2. Custom Mainline Sweep (Direct Filesystem Deletions):
 #      Scans /lib/modules/* directory structures.
-#      Matches active and package ownership (via dpkg-query -S).
+#      Matches active and package ownership (via dpkg-query -S on /usr/lib/modules
+#      and /lib/modules, plus PACKAGED_KERNELS).
 #      Directly deletes custom compiled or downloaded kernel artifacts 
 #      from /boot, /lib/modules, and /usr/src/ headers if untracked.
 #
@@ -69,10 +70,12 @@
 #                                           [update-grub rebuild]
 # ==============================================================================
 set -euo pipefail
+umask 022
 
 MAINLINE_INDEX_URL="https://kernel.ubuntu.com/mainline/"
 LOG_FILE="/var/log/kernel_updater.log"
-CURL_OPTS=(-sSf -C - --connect-timeout 15 --speed-limit 10240 --speed-time 30 --max-time 900 --retry 5 --retry-delay 3 --retry-all-errors)
+CURL_OPTS=(-sSf --connect-timeout 15 --speed-limit 10240 --speed-time 30 --max-time 900 --retry 5 --retry-delay 3 --retry-all-errors)
+PROBE_CURL_OPTS=(-sSf --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 2)
 
 # ==============================================================================
 # ENVIRONMENT & FOUNDATION LIBRARY INITIALIZATION
@@ -108,9 +111,10 @@ Manages cutting-edge upstream kernels safely outside the native APT package data
 
 Options:
   -h, --help        Show this help message layout matrix and exit.
-  -f, --force       Force the system to re-download, unpack, and re-verify the
-                    latest upstream kernel even if it matches the active runtime version,
-                    or bypass pre-flight storage capacity warnings.
+  -f, --force       Force the system to re-download, unpack, and reinstall a
+                    non-active latest upstream kernel already on disk, or bypass
+                    pre-flight storage capacity warnings. (Refuses overwriting
+                    the currently running kernel's live /lib/modules tree.)
   --purge-list      Scan the system and securely display older custom mainline 
                     kernels and older packaged distribution kernels eligible for removal.
   --purge           Safely remove redundant older custom mainline kernels and older 
@@ -129,31 +133,35 @@ EOF
 # COMPONENT: INPUT VALIDATION & PARSING
 # ------------------------------------------------------------------------------
 # Configures initial control flags based on command line options.
-# Constraints: Only supports one parameter at a time.
+# Constraints: Supports combining compatible flags; rejects unknown/conflicting flags.
 # ==============================================================================
-# Parse CLI parameters safely
+# Parse CLI parameters safely (reject unknown/extra arguments and conflicting flags)
 FORCE_INSTALL=false
 PURGE_LIST=false
 PURGE_EXECUTE=false
 DETECT_MODE=false
 
-if [ $# -gt 0 ]; then
+while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
             show_help
             exit 0
             ;;
         -f|--force)
-            FORCE_INSTALL=true 
+            FORCE_INSTALL=true
+            shift
             ;;
         --purge-list)
-            PURGE_LIST=true 
+            PURGE_LIST=true
+            shift
             ;;
         --purge)
-            PURGE_EXECUTE=true 
+            PURGE_EXECUTE=true
+            shift
             ;;
         --detect)
             DETECT_MODE=true
+            shift
             ;;
         *)
             echo "[-] Usage Error: Unknown argument '$1'" >&2
@@ -161,6 +169,11 @@ if [ $# -gt 0 ]; then
             exit 1
             ;;
     esac
+done
+
+if [ "$PURGE_LIST" = true ] && [ "$PURGE_EXECUTE" = true ]; then
+    echo "[-] Usage Error: --purge-list and --purge are mutually exclusive." >&2
+    exit 1
 fi
 
 # ==============================================================================
@@ -175,8 +188,15 @@ require_root
 # Ensure running on a supported Ubuntu, Debian, or Linux Mint distribution
 validate_debian_os
 
-# Touch log file to ensure permissions are verified early
-touch "$LOG_FILE"
+# Verify required CLI tools up front before downloading or modifying anything
+verify_dependencies curl dpkg-deb dpkg-query sha256sum awk depmod update-initramfs update-grub
+
+# Ensure log file exists with restricted permissions (0640)
+if [[ ! -e "$LOG_FILE" ]]; then
+    install -m 0640 /dev/null "$LOG_FILE"
+else
+    chmod 0640 "$LOG_FILE" 2>/dev/null || true
+fi
 
 # Enforce script-wide exclusive locking to prevent concurrent executions
 exec 9>/run/kernel_updater.lock
@@ -227,76 +247,161 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
     
     FOUND_ANY=false
     
-    # 1. Identify packaged distribution kernels to purge (keeping the latest and currently active)
-    PACKAGED_KERNELS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | \
-        sed -nr 's/^[ih]i  linux-image-(unsigned-)?([0-9]+\.[0-9]+\.[0-9]+.*)/\2/p' | \
-        "${SORT_CMD[@]}" | uniq)
-    
+    # Helper: Determine if a /lib/modules/<ver> directory is owned by dpkg (usrmerge-safe)
+    is_packaged_module_dir() {
+        local ver="$1"
+        if dpkg-query -S "/usr/lib/modules/${ver}" >/dev/null 2>&1 || \
+           dpkg-query -S "/lib/modules/${ver}" >/dev/null 2>&1; then
+            return 0
+        fi
+        local pkg_ver
+        for pkg_ver in "${PACKAGED_KERNELS_ARR[@]}"; do
+            if [[ "${pkg_ver}" == "${ver}" ]]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    # 1. Identify packaged distribution kernels to purge (keeping latest, active, and held packages)
+    PACKAGED_KERNELS_RAW=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | \
+        sed -nr 's/^([ih])i  linux-image-(unsigned-)?([0-9]+\.[0-9]+\.[0-9]+.*)/\1 \3/p' || true)
+
+    PACKAGED_HELD_KERNELS=()
+    PACKAGED_ALL_UNSORTED=()
+    while read -r st kver; do
+        [ -n "${kver:-}" ] || continue
+        PACKAGED_ALL_UNSORTED+=("$kver")
+        if [[ "$st" == "h" ]]; then
+            PACKAGED_HELD_KERNELS+=("$kver")
+        fi
+    done <<< "$PACKAGED_KERNELS_RAW"
+
+    PACKAGED_KERNELS=""
+    if [ ${#PACKAGED_ALL_UNSORTED[@]} -gt 0 ]; then
+        PACKAGED_KERNELS=$(printf "%s\n" "${PACKAGED_ALL_UNSORTED[@]}" | "${SORT_CMD[@]}" | uniq)
+    fi
+
+    PACKAGED_KERNELS_ARR=()
+    if [ -n "$PACKAGED_KERNELS" ]; then
+        mapfile -t PACKAGED_KERNELS_ARR <<< "$PACKAGED_KERNELS"
+    fi
+
     # Extract newest packaged version string
-    LATEST_PACKAGED_KERNEL=$(echo "$PACKAGED_KERNELS" | tail -n1)
-    
-    # Select packaged kernels that are eligible for purging (not the latest or currently active)
+    LATEST_PACKAGED_KERNEL=""
+    if [ ${#PACKAGED_KERNELS_ARR[@]} -gt 0 ]; then
+        LATEST_PACKAGED_KERNEL="${PACKAGED_KERNELS_ARR[${#PACKAGED_KERNELS_ARR[@]}-1]}"
+    fi
+
+    # Select packaged kernels that are eligible for purging (not latest, active, or held)
     PACKAGED_KERNELS_TO_PURGE=()
-    for kver in $PACKAGED_KERNELS; do
+    for kver in "${PACKAGED_KERNELS_ARR[@]}"; do
         if [ "$kver" = "$LATEST_PACKAGED_KERNEL" ]; then continue; fi
         if [ "$kver" = "$CURRENT_ACTIVE" ]; then continue; fi
+        is_held=false
+        for hkver in "${PACKAGED_HELD_KERNELS[@]}"; do
+            if [ "$hkver" = "$kver" ]; then
+                is_held=true
+                break
+            fi
+        done
+        if [ "$is_held" = true ]; then
+            log_info "Preserving held packaged kernel: $kver"
+            continue
+        fi
         PACKAGED_KERNELS_TO_PURGE+=("$kver")
     done
-    
+
     # Identify the newest custom mainline kernel to protect it from purging
     custom_versions=()
     for dir in /lib/modules/*; do
-        [ -d "$dir" ] || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
         cver=$(basename "$dir")
         [[ "$cver" =~ ^[0-9][0-9a-zA-Z.-]+$ ]] || continue
-        dpkg-query -S "/lib/modules/$cver" >/dev/null 2>&1 && continue
+        is_packaged_module_dir "$cver" && continue
         custom_versions+=("$cver")
     done
-    
+
     latest_custom_kernel=""
     if [ ${#custom_versions[@]} -gt 0 ]; then
         latest_custom_kernel=$(printf "%s\n" "${custom_versions[@]}" | "${SORT_CMD[@]}" | tail -n1)
     fi
 
-    # 2. Scan and handle custom, untracked kernels
-    # Reads modules directory to find non-dpkg-registered custom mainline modules
+    # Warn about orphaned /boot/vmlinuz-* images lacking a /lib/modules/<ver> directory
+    for vml in /boot/vmlinuz-*; do
+        [ -f "$vml" ] && [ ! -L "$vml" ] || continue
+        vml_ver=$(basename "$vml")
+        vml_ver="${vml_ver#vmlinuz-}"
+        if [[ ! -d "/lib/modules/${vml_ver}" ]]; then
+            log_warn "Orphaned boot image detected without /lib/modules/${vml_ver}: ${vml}"
+        fi
+    done
+
+    # Build list of custom kernels eligible for purging
+    CUSTOM_KERNELS_TO_PURGE=()
+    CUSTOM_KERNELS_KEPT=()
     for mod_dir in /lib/modules/*; do
-        if [ ! -d "$mod_dir" ]; then continue; fi
+        [ -d "$mod_dir" ] && [ ! -L "$mod_dir" ] || continue
         kver=$(basename "$mod_dir")
-        
+
         # RULE 1: Never target the active running kernel
-        if [ "$kver" = "$CURRENT_ACTIVE" ]; then continue; fi
-        
-        # RULE 2: Protect distribution kernels via precise dpkg query filtering
-        if dpkg-query -S "/lib/modules/$kver" >/dev/null 2>&1; then continue; fi
-        
+        if [ "$kver" = "$CURRENT_ACTIVE" ]; then
+            CUSTOM_KERNELS_KEPT+=("$kver")
+            continue
+        fi
+
+        # RULE 2: Protect distribution kernels (usrmerge-safe dpkg check + PACKAGED_KERNELS)
+        if is_packaged_module_dir "$kver"; then continue; fi
+
         # RULE 4: Protect the newest custom mainline kernel (even if not booted yet)
-        if [ "$kver" = "$latest_custom_kernel" ]; then continue; fi
-        
+        if [ "$kver" = "$latest_custom_kernel" ]; then
+            CUSTOM_KERNELS_KEPT+=("$kver")
+            continue
+        fi
+
+        CUSTOM_KERNELS_TO_PURGE+=("$kver")
+    done
+
+    # 2. Scan and handle custom, untracked kernels
+    for kver in "${CUSTOM_KERNELS_TO_PURGE[@]}"; do
         FOUND_ANY=true
-        
+
         if [ "$PURGE_LIST" = true ]; then
             log_warn "ELIGIBLE FOR PURGE: Custom Kernel [ $kver ]"
         fi
-        
+
         if [ "$DETECT_MODE" = true ]; then
             log_info "[DETECT] Would purge custom kernel components for version: $kver"
         fi
-        
+
         if [ "$PURGE_EXECUTE" = true ]; then
             log_warn "Crucial Step: Purging custom kernel components for version: $kver"
-            
+
             # RULE 3: Strict parameter boundary checks before any deletions
-            # Validate that $kver is not empty, meets length requirements, and matches a strict version pattern
             if [ -n "$kver" ] && [ "${#kver}" -gt 6 ] && [[ "$kver" =~ ^[0-9][0-9a-zA-Z.-]+$ ]]; then
-                # Clean up compiled boot assets and modules
                 rm -f "/boot/vmlinuz-$kver"
                 rm -f "/boot/initrd.img-$kver"
                 rm -f "/boot/System.map-$kver"
                 rm -f "/boot/config-$kver"
                 rm -rf "/lib/modules/$kver"
                 rm -rf "/usr/src/linux-headers-$kver"
-                rm -rf "/usr/src/linux-headers-${kver}-generic"
+
+                # Also remove the untracked mainline base headers dir (e.g. linux-headers-7.3.7-070307)
+                # if no remaining kept/active/packaged kernel shares it and dpkg does not own it.
+                base_kver="${kver%-*}"
+                if [ -n "$base_kver" ] && [ "$base_kver" != "$kver" ] && [ "${#base_kver}" -gt 6 ] && [[ "$base_kver" =~ ^[0-9][0-9a-zA-Z.-]+$ ]]; then
+                    base_in_use=false
+                    for kept in "${CUSTOM_KERNELS_KEPT[@]}" "${PACKAGED_KERNELS_ARR[@]}" "$CURRENT_ACTIVE"; do
+                        if [[ "$kept" == "${base_kver}-"* || "$kept" == "$base_kver" ]]; then
+                            base_in_use=true
+                            break
+                        fi
+                    done
+                    if [ "$base_in_use" = false ] && [ -d "/usr/src/linux-headers-${base_kver}" ] && \
+                       ! dpkg-query -S "/usr/src/linux-headers-${base_kver}" >/dev/null 2>&1; then
+                        rm -rf "/usr/src/linux-headers-${base_kver}"
+                    fi
+                fi
             else
                 log_error "Security Warning: Aborting delete due to unsafe, truncated, or malformed version string: '$kver'."
                 exit 1
@@ -351,7 +456,7 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
     # Calculate reclaimed space for packaged kernels
     FREED_MB=0
     if [ ${#PACKAGES_TO_PURGE[@]} -gt 0 ]; then
-        total_kb=$(dpkg-query -W -f='${Installed-Size}\n' "${PACKAGES_TO_PURGE[@]}" 2>/dev/null | awk '{sum+=$1} END {print sum}')
+        total_kb=$(dpkg-query -W -f='${Installed-Size}\n' "${PACKAGES_TO_PURGE[@]}" 2>/dev/null | awk '{sum+=$1} END {print sum+0}')
         if [ -n "$total_kb" ] && [ "$total_kb" -gt 0 ]; then
             FREED_MB=$((total_kb / 1024))
         fi
@@ -359,6 +464,7 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
     
     if [ "$DETECT_MODE" = true ] && [ ${#PACKAGES_TO_PURGE[@]} -gt 0 ]; then
         log_info "[DETECT] Would purge packages: ${PACKAGES_TO_PURGE[*]}"
+        log_info "[DETECT] Would run apt-get autoremove --purge -y after purging packaged kernels."
         if [ "$FREED_MB" -gt 0 ]; then
             log_info "[DETECT] Purge would reclaim approximately ${FREED_MB} MB of disk space."
         fi
@@ -396,9 +502,9 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
             fi
  
             log_warn "Crucial Step: Purging packaged kernel packages: ${PACKAGES_TO_PURGE[*]}"
-            DEBIAN_FRONTEND=noninteractive apt-get purge -y "${PACKAGES_TO_PURGE[@]}"
+            DEBIAN_FRONTEND=noninteractive apt-get "${DEFAULT_APT_OPTS[@]}" purge "${PACKAGES_TO_PURGE[@]}"
             log_info "Running autoremove to clean up unused dependencies..."
-            DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
+            DEBIAN_FRONTEND=noninteractive apt-get "${DEFAULT_APT_OPTS[@]}" autoremove --purge
         fi
         
         harden_grub_config "$DETECT_MODE"
@@ -415,7 +521,7 @@ if [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ] || [ "$DETECT_MODE" =
         log_info "  -> Boot     : $(get_partition_summary "${boot_path}")"
     fi
     
-    if [ "$DETECT_MODE" = false ]; then
+    if [ "$DETECT_MODE" = false ] || [ "$PURGE_LIST" = true ] || [ "$PURGE_EXECUTE" = true ]; then
         exit 0
     fi
 fi
@@ -445,41 +551,151 @@ if [ "$DETECT_MODE" = false ]; then
     EXTRACT_DIR="${STAGE_DIR}/extracted"
     mkdir -p "$DOWNLOAD_DIR" "$EXTRACT_DIR"
 
-    # Cleanup trap to ensure sandboxes are deleted on exit
+    # Cleanup & rollback trap to remove staging/temp files, restore overwritten dirs,
+    # and repair boot symlinks if deployment fails before commit.
+    DEPLOY_COMMITTED=false
+    SYMLINKS_UPDATED=false
+    DEPLOYED_PATHS=()
+    BACKUP_DIRS=()
+    # shellcheck disable=SC2329 # Invoked indirectly via trap
     cleanup() {
+        local exit_code=$?
+        trap - EXIT INT TERM
+        if [[ "${DEPLOY_COMMITTED}" == "false" ]]; then
+            if [[ ${#DEPLOYED_PATHS[@]} -gt 0 || ${#BACKUP_DIRS[@]} -gt 0 ]]; then
+                log_warn "Deployment did not complete cleanly (exit ${exit_code}); rolling back changes..."
+                local p
+                for p in "${DEPLOYED_PATHS[@]}"; do
+                    rm -rf "${p}" 2>/dev/null || true
+                done
+                local entry bak orig
+                for entry in "${BACKUP_DIRS[@]}"; do
+                    bak="${entry%%:*}"
+                    orig="${entry#*:}"
+                    if [[ -e "${bak}" ]]; then
+                        rm -rf "${orig}" 2>/dev/null || true
+                        mv -T "${bak}" "${orig}" 2>/dev/null || true
+                    fi
+                done
+                if [[ "${SYMLINKS_UPDATED}" == "true" ]]; then
+                    update_boot_symlinks || true
+                fi
+            fi
+        else
+            local entry bak
+            for entry in "${BACKUP_DIRS[@]}"; do
+                bak="${entry%%:*}"
+                rm -rf "${bak}" 2>/dev/null || true
+            done
+        fi
         log_info "Cleaning up secure staging directories..."
         rm -rf "$STAGE_DIR"
+        exit "$exit_code"
     }
-    trap cleanup EXIT
+    trap cleanup EXIT INT TERM
 
     cd "$DOWNLOAD_DIR"
 fi
 
-# 3. Stable Kernel Auto-Detection
-# Queries Ubuntu mainline index and extracts the newest non-RC version string.
+# 3. Stable Kernel Auto-Detection & Asset Discovery
+# Queries Ubuntu mainline index and resolves the newest non-RC version with valid amd64 .deb builds.
 log_info "Auto-detecting latest stable upstream kernel..."
-LATEST_VERSION=$(curl "${CURL_OPTS[@]}" "$MAINLINE_INDEX_URL" | \
-    grep -oE 'v[0-9]+\.[0-9]+[^"/ ]*' | \
-    grep -vE '(-rc|-git|-wip)' | \
-    sort -V | \
-    tail -n1 || true)
-
-if [ -z "$LATEST_VERSION" ]; then
-    log_error "Failed to parse latest stable version string safely."
+MAINLINE_INDEX_PAYLOAD=$(curl "${PROBE_CURL_OPTS[@]}" "$MAINLINE_INDEX_URL" 2>/dev/null || true)
+if [ -z "$MAINLINE_INDEX_PAYLOAD" ]; then
+    log_error "Network Error: Unable to reach Ubuntu mainline index at ${MAINLINE_INDEX_URL}."
     exit 1
 fi
 
-log_info "Latest stable version detected: ${LATEST_VERSION}"
+CANDIDATE_VERSIONS=$(grep -oE 'v[0-9]+\.[0-9]+[^"/ ]*' <<< "$MAINLINE_INDEX_PAYLOAD" | \
+    grep -vE '(-rc|-git|-wip)' | \
+    sort -V | \
+    uniq | \
+    tac | \
+    head -n 10 || true)
 
-# 4. Version Check
-# Avoids unnecessary reinstalls if target matches currently running version unless forced.
+if [ -z "$CANDIDATE_VERSIONS" ]; then
+    log_error "Failed to parse latest stable version string safely from ${MAINLINE_INDEX_URL}."
+    exit 1
+fi
+
+LATEST_VERSION=""
+BASE_URL=""
+IMAGE_DEB_NAME=""
+MODULES_DEB_NAME=""
+HEADERS_GEN_DEB_NAME=""
+HEADERS_ALL_DEB_NAME=""
+DOWNLOADS_TO_BE_DONE=()
+TARGET_KVER=""
+TARGET_BASE=""
+
+while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    cand_url="https://kernel.ubuntu.com/mainline/${candidate}/amd64"
+    cand_payload=$(curl "${PROBE_CURL_OPTS[@]}" "$cand_url/" 2>/dev/null || true)
+    if [ -z "$cand_payload" ]; then
+        log_warn "Skipping ${candidate}: amd64 build directory is not available yet."
+        continue
+    fi
+
+    cand_files=$(grep -oE 'linux-[a-zA-Z0-9_.~+-]+\.deb' <<< "$cand_payload" | sort -u || true)
+    if [ -z "$cand_files" ]; then
+        log_warn "Skipping ${candidate}: amd64 directory contains no valid Debian packages."
+        continue
+    fi
+
+    c_img=""
+    c_mod=""
+    c_hgen=""
+    c_hall=""
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        [[ "$file" == *dbg* || "$file" == *64k* || "$file" == *lowlatency* || "$file" == *dkms* ]] && continue
+        if [[ -z "$c_img" && "$file" =~ ^linux-image-(unsigned-)?[0-9][0-9a-zA-Z.~+-]*-generic_[0-9a-zA-Z.~+-]+_amd64\.deb$ ]]; then
+            c_img="$file"
+        elif [[ -z "$c_mod" && "$file" =~ ^linux-modules-[0-9][0-9a-zA-Z.~+-]*-generic_[0-9a-zA-Z.~+-]+_amd64\.deb$ ]]; then
+            c_mod="$file"
+        elif [[ -z "$c_hgen" && "$file" =~ ^linux-headers-[0-9][0-9a-zA-Z.~+-]*-generic_[0-9a-zA-Z.~+-]+_amd64\.deb$ ]]; then
+            c_hgen="$file"
+        elif [[ -z "$c_hall" && "$file" =~ ^linux-headers-[0-9][0-9a-zA-Z.~+-]*_[0-9a-zA-Z.~+-]+_all\.deb$ ]]; then
+            c_hall="$file"
+        fi
+    done <<< "$cand_files"
+
+    if [[ -n "$c_img" && -n "$c_mod" && -n "$c_hgen" && -n "$c_hall" ]]; then
+        LATEST_VERSION="$candidate"
+        BASE_URL="$cand_url"
+        IMAGE_DEB_NAME="$c_img"
+        MODULES_DEB_NAME="$c_mod"
+        HEADERS_GEN_DEB_NAME="$c_hgen"
+        HEADERS_ALL_DEB_NAME="$c_hall"
+        DOWNLOADS_TO_BE_DONE=("$c_img" "$c_mod" "$c_hgen" "$c_hall")
+        # Extract exact kernel ABI string (e.g. linux-modules-7.3.10-070310-generic_... -> 7.3.10-070310-generic)
+        TARGET_KVER="${c_mod#linux-modules-}"
+        TARGET_KVER="${TARGET_KVER%%_*}"
+        TARGET_BASE="${TARGET_KVER%-*}"
+        break
+    else
+        log_warn "Skipping ${candidate}: incomplete amd64 generic Debian package set."
+    fi
+done <<< "$CANDIDATE_VERSIONS"
+
+if [ -z "$LATEST_VERSION" ] || [ -z "$TARGET_KVER" ]; then
+    log_error "Failed to find any recent stable mainline release with a complete amd64 build."
+    exit 1
+fi
+
+log_info "Latest stable version detected: ${LATEST_VERSION} (target ABI: ${TARGET_KVER})"
+
+# 4. Version Check (exact ABI match avoids substring collisions and .0 release mismatches)
 CURRENT_KERNEL=$(uname -r)
-if [[ "$CURRENT_KERNEL" == *"${LATEST_VERSION#v}"* ]]; then
+if [[ "$CURRENT_KERNEL" == "$TARGET_KVER" ]]; then
     if [ "$FORCE_INSTALL" = true ]; then
         if [ "$DETECT_MODE" = true ]; then
-            log_info "[DETECT] System matches target version, but --force was detected. Would proceed with deployment."
+            log_warn "[DETECT] System is already running ${CURRENT_KERNEL}; live /lib/modules/${TARGET_KVER} overwrite is blocked for safety."
+            exit 0
         else
-            log_warn "System matches target version, but --force was detected. Proceeding anyway..."
+            log_error "Safety Guard: Refusing to overwrite active running kernel modules at /lib/modules/${TARGET_KVER} even with --force."
+            exit 1
         fi
     else
         if [ "$DETECT_MODE" = true ]; then
@@ -502,105 +718,125 @@ mark_reboot_required() {
     fi
 }
 
-# Check if target version is already installed on disk (e.g. pending reboot)
-TARGET_VER="${LATEST_VERSION#v}"
-INSTALLED_FILE=""
-for f in /boot/vmlinuz-"$TARGET_VER"-*; do
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
-        INSTALLED_FILE="$f"
-        break
-    fi
-done
-
-if [ -n "$INSTALLED_FILE" ]; then
+# Check if exact target ABI is already installed on disk (e.g. pending reboot)
+INSTALLED_FILE="/boot/vmlinuz-${TARGET_KVER}"
+if [ -f "$INSTALLED_FILE" ] && [ ! -L "$INSTALLED_FILE" ]; then
     if [ "$FORCE_INSTALL" = true ]; then
         if [ "$DETECT_MODE" = true ]; then
-            log_info "[DETECT] Kernel version ${TARGET_VER} is already installed on disk, but --force was detected. Would proceed with reinstall..."
+            log_info "[DETECT] Kernel ${TARGET_KVER} is already installed on disk, but --force was detected. Would proceed with reinstall..."
         else
-            log_warn "Kernel version ${TARGET_VER} is already installed on disk, but --force was detected. Proceeding with reinstall..."
+            log_warn "Kernel ${TARGET_KVER} is already installed on disk, but --force was detected. Proceeding with reinstall..."
         fi
     else
         if [ "$DETECT_MODE" = true ]; then
-            log_info "[DETECT] Kernel version ${TARGET_VER} is already installed on disk (found: $(basename "$INSTALLED_FILE")) but not yet active."
+            log_info "[DETECT] Kernel ${TARGET_KVER} is already installed on disk (found: $(basename "$INSTALLED_FILE")) but not yet active."
             log_info "[DETECT] System reboot is required to activate. No deployment would be performed."
             exit 0
         else
-            mark_reboot_required "$(basename "$INSTALLED_FILE" | sed 's/^vmlinuz-//')"
-            log_warn "Kernel version ${TARGET_VER} is already installed on disk (found: $(basename "$INSTALLED_FILE")) but not yet active."
+            inst_base="$(basename "$INSTALLED_FILE")"
+            mark_reboot_required "${inst_base#vmlinuz-}"
+            log_warn "Kernel ${TARGET_KVER} is already installed on disk (found: ${inst_base}) but not yet active."
             log_warn "Please run 'sudo reboot' to activate the new kernel. Aborting safely."
             exit 0
         fi
     fi
 fi
 
-BASE_URL="https://kernel.ubuntu.com/mainline/${LATEST_VERSION}/amd64"
+# 5. Asset URL Discovery Summary
 if [ "$DETECT_MODE" = true ]; then
-    log_info "[DETECT] Would fetch remote asset registry matrix from ${BASE_URL}..."
+    log_info "[DETECT] Resolved remote asset registry matrix at ${BASE_URL}..."
 else
-    log_info "Fetching remote asset registry matrix from ${BASE_URL}..."
+    log_info "Resolved remote asset registry matrix at ${BASE_URL}..."
 fi
-
-# 5. Asset URL Discovery
-# Queries the targeted release folder structure for generic amd64 .deb packages.
-VERSION_PAYLOAD=$(curl "${CURL_OPTS[@]}" "$BASE_URL/" || true)
-if [ -z "$VERSION_PAYLOAD" ]; then
-    log_error "Target folder ${LATEST_VERSION} exists, but the amd64 directory is unreachable."
-    exit 1
-fi
-
-FILE_LIST=$(echo "$VERSION_PAYLOAD" | grep -oE 'linux-[a-zA-Z0-9_\.\+-]+\.deb' | uniq || true)
-
-if [ -z "$FILE_LIST" ]; then
-    log_error "The amd64 directory for ${LATEST_VERSION} contains no valid Debian packages."
-    exit 1
-fi
-
-# Collect assets
-DOWNLOADS_TO_BE_DONE=()
-for file in $FILE_LIST; do
-    if [[ "$file" =~ -generic_ ]] || [[ "$file" =~ _all\.deb ]] || [[ "$file" =~ linux-modules- ]]; then
-        if [[ ! "$file" =~ 64k ]] && [[ ! "$file" =~ lowlatency ]] && [[ ! "$file" =~ dkms ]]; then
-            DOWNLOADS_TO_BE_DONE+=("$file")
-        fi
-    fi
-done
 
 if [ "$DETECT_MODE" = true ]; then
     log_info "[DETECT] Would download core components:"
     for file in "${DOWNLOADS_TO_BE_DONE[@]}"; do
         log_info "[DETECT]   -> $file"
     done
+    log_info "[DETECT] Would verify SHA256 checksums from ${BASE_URL}/CHECKSUMS"
     log_info "[DETECT] Would unpack architectures into a temporary secure staging workspace."
-    log_info "[DETECT] Would deploy system modules to: /lib/modules/${TARGET_VER}-generic"
-    log_info "[DETECT] Would deploy development headers to: /usr/src/linux-headers-${TARGET_VER} and /usr/src/linux-headers-${TARGET_VER}-generic"
+    log_info "[DETECT] Would deploy system modules to: /lib/modules/${TARGET_KVER}"
+    log_info "[DETECT] Would deploy development headers to: /usr/src/linux-headers-${TARGET_BASE} and /usr/src/linux-headers-${TARGET_KVER}"
     log_info "[DETECT] Would atomically deploy kernel images to: /boot"
-    log_info "[DETECT] Would run depmod -a ${TARGET_VER}-generic to rebuild hardware module maps."
+    log_info "[DETECT] Would run depmod -a ${TARGET_KVER} to rebuild hardware module maps."
     log_info "[DETECT] Would run dkms autoinstall (if DKMS is registered)"
-    log_info "[DETECT] Would compile initial RAM disk boot environment for version: ${TARGET_VER}-generic"
+    log_info "[DETECT] Would compile initial RAM disk boot environment for version: ${TARGET_KVER}"
     harden_grub_config "$DETECT_MODE"
-    log_info "[DETECT] Would update system boot symlinks (/boot/vmlinuz -> vmlinuz-${TARGET_VER}-generic, etc.)"
+    log_info "[DETECT] Would update system boot symlinks (/boot/vmlinuz -> vmlinuz-${TARGET_KVER}, etc.)"
     log_info "[DETECT] Would update GRUB boot options (update-grub)"
     exit 0
 fi
 
-# 6. Asset Download Phase
-# Downloads core packages while ignoring 64k, lowlatency, and debug/dkms structures.
-log_info "Downloading core components..."
-for file in "${DOWNLOADS_TO_BE_DONE[@]}"; do
-    log_info "   -> Downloading: $file"
-    curl "${CURL_OPTS[@]}" -O "${BASE_URL}/${file}"
-done
-
-# Locate downloaded image, modules, and headers deb files
-IMAGE_DEB=$(find "$DOWNLOAD_DIR" -maxdepth 1 -name "linux-image-*.deb" ! -name "*dbg*" ! -name "*lowlatency*" | head -n1)
-MODULES_DEB=$(find "$DOWNLOAD_DIR" -maxdepth 1 -name "linux-modules-*.deb" ! -name "*dbg*" ! -name "*lowlatency*" | head -n1)
-HEADERS_GEN_DEB=$(find "$DOWNLOAD_DIR" -maxdepth 1 -name "linux-headers-*-generic_*.deb" | head -n1)
-HEADERS_ALL_DEB=$(find "$DOWNLOAD_DIR" -maxdepth 1 -name "linux-headers-*_all.deb" | head -n1)
-
-if [ -z "$IMAGE_DEB" ] || [ -z "$MODULES_DEB" ] || [ -z "$HEADERS_GEN_DEB" ] || [ -z "$HEADERS_ALL_DEB" ]; then
-    log_error "Integrity Error: One or more core kernel packages failed to download."
+# 6. Asset Download & Integrity Verification Phase
+log_info "Downloading checksum manifest and core components..."
+curl "${CURL_OPTS[@]}" -o "${DOWNLOAD_DIR}/CHECKSUMS" "${BASE_URL}/CHECKSUMS"
+if [ ! -s "${DOWNLOAD_DIR}/CHECKSUMS" ]; then
+    log_error "Integrity Error: CHECKSUMS manifest at ${BASE_URL}/CHECKSUMS is missing or empty."
     exit 1
 fi
+
+# GPG signature check: warn-and-continue ONLY if signing key is missing (NO_PUBKEY);
+# hard-fail on any invalid, expired, revoked, or tampered signature.
+if curl "${PROBE_CURL_OPTS[@]}" -o "${DOWNLOAD_DIR}/CHECKSUMS.gpg" "${BASE_URL}/CHECKSUMS.gpg" 2>/dev/null; then
+    if command -v gpg >/dev/null 2>&1; then
+        gpg_status=""
+        gpg_rc=0
+        gpg_status=$(gpg --status-fd 1 --batch --verify "${DOWNLOAD_DIR}/CHECKSUMS.gpg" "${DOWNLOAD_DIR}/CHECKSUMS" 2>/dev/null) || gpg_rc=$?
+        if [[ ${gpg_rc} -eq 0 ]]; then
+            log_info "GPG signature verified for CHECKSUMS manifest."
+        elif grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG|EXPSIG|EXPKEYSIG)' <<< "${gpg_status}"; then
+            log_error "Integrity Error: GPG signature verification FAILED for CHECKSUMS! Aborting deployment."
+            exit 1
+        elif grep -q '^\[GNUPG:\] NO_PUBKEY' <<< "${gpg_status}"; then
+            log_warn "Ubuntu mainline signing key not in local keyring (NO_PUBKEY); continuing with SHA256 manifest verification."
+        else
+            log_error "Integrity Error: Unexpected GPG verification failure (rc=${gpg_rc}) for CHECKSUMS! Aborting deployment."
+            exit 1
+        fi
+    else
+        log_warn "gpg not installed; skipping CHECKSUMS.gpg verification and enforcing SHA256 manifest verification."
+    fi
+else
+    log_warn "CHECKSUMS.gpg not available at ${BASE_URL}/CHECKSUMS.gpg; enforcing SHA256 manifest verification."
+fi
+
+for file in "${DOWNLOADS_TO_BE_DONE[@]}"; do
+    log_info "   -> Downloading: $file"
+    curl "${CURL_OPTS[@]}" -o "${DOWNLOAD_DIR}/${file}" "${BASE_URL}/${file}"
+done
+
+# Extract SHA256 entries for our exact 4 packages and verify with sha256sum
+SHA256_MANIFEST="${DOWNLOAD_DIR}/CHECKSUMS.sha256"
+awk '/^# Checksums-Sha256:/{flag=1; next} /^#/{flag=0} flag && NF==2' "${DOWNLOAD_DIR}/CHECKSUMS" > "${SHA256_MANIFEST}"
+
+FILTERED_SHA256="${DOWNLOAD_DIR}/CHECKSUMS.selected.sha256"
+: > "${FILTERED_SHA256}"
+for file in "${DOWNLOADS_TO_BE_DONE[@]}"; do
+    match_line=$(awk -v fname="$file" '$2 == fname {print; exit}' "${SHA256_MANIFEST}")
+    if [ -z "$match_line" ]; then
+        log_error "Integrity Error: No SHA256 checksum entry found for ${file} in CHECKSUMS."
+        exit 1
+    fi
+    match_hash="${match_line%% *}"
+    if [[ ! "${match_hash}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        log_error "Integrity Error: Malformed SHA256 digest for ${file} in CHECKSUMS."
+        exit 1
+    fi
+    printf '%s\n' "$match_line" >> "${FILTERED_SHA256}"
+done
+
+log_info "Verifying SHA256 checksums for downloaded kernel packages..."
+if ! (cd "${DOWNLOAD_DIR}" && sha256sum -c "${FILTERED_SHA256}"); then
+    log_error "Integrity Error: SHA256 checksum verification failed! Aborting deployment."
+    exit 1
+fi
+log_info "All downloaded kernel packages passed SHA256 integrity verification."
+
+IMAGE_DEB="${DOWNLOAD_DIR}/${IMAGE_DEB_NAME}"
+MODULES_DEB="${DOWNLOAD_DIR}/${MODULES_DEB_NAME}"
+HEADERS_GEN_DEB="${DOWNLOAD_DIR}/${HEADERS_GEN_DEB_NAME}"
+HEADERS_ALL_DEB="${DOWNLOAD_DIR}/${HEADERS_ALL_DEB_NAME}"
 
 # 7. Package Unpacking Phase
 # Unpacks standard Debian archives directly into extracted workspace.
@@ -637,25 +873,64 @@ MODULE_DIR_NAME=$(basename "$MODULE_DIR_PATH")
 
 log_info "Dynamic Module Target Resolved: ${MODULE_DIR_NAME}"
 
-# 9. Deployment Phase: Stage 1 (Modules & Headers)
-# Copies kernel module folders and headers into global system trees.
+# 9. Deployment Phase: Stage 1 (Staged Modules & Headers with backup-and-rollback)
 log_info "Stage 1: Deploying system modules and development headers..."
-cp -R "${PAYLOAD_MODULES_ROOT}/${MODULE_DIR_NAME}" /lib/modules/
+MOD_DEST="/lib/modules/${MODULE_DIR_NAME}"
+if [[ "${MODULE_DIR_NAME}" == "${CURRENT_KERNEL}" && -d "${MOD_DEST}" ]]; then
+    log_error "Safety Guard: Refusing to overwrite active running kernel modules at ${MOD_DEST} in place."
+    exit 1
+fi
+
+MOD_STAGE="${MOD_DEST}.staging.$$"
+rm -rf "${MOD_STAGE}"
+DEPLOYED_PATHS+=("${MOD_STAGE}")
+cp -R "${PAYLOAD_MODULES_ROOT}/${MODULE_DIR_NAME}" "${MOD_STAGE}"
+if [[ -d "${MOD_DEST}" ]]; then
+    MOD_BAK="${MOD_DEST}.bak.$$"
+    rm -rf "${MOD_BAK}"
+    mv -T "${MOD_DEST}" "${MOD_BAK}"
+    BACKUP_DIRS+=("${MOD_BAK}:${MOD_DEST}")
+fi
+mv -T "${MOD_STAGE}" "${MOD_DEST}"
+DEPLOYED_PATHS+=("${MOD_DEST}")
 
 for header_path in "$EXTRACT_DIR/usr/src/"*; do
     if [ -d "$header_path" ]; then
-        cp -R "$header_path" /usr/src/
+        hdr_name=$(basename "$header_path")
+        hdr_dest="/usr/src/${hdr_name}"
+        hdr_stage="${hdr_dest}.staging.$$"
+        rm -rf "${hdr_stage}"
+        DEPLOYED_PATHS+=("${hdr_stage}")
+        cp -R "$header_path" "${hdr_stage}"
+        if [[ -d "${hdr_dest}" ]]; then
+            hdr_bak="${hdr_dest}.bak.$$"
+            rm -rf "${hdr_bak}"
+            mv -T "${hdr_dest}" "${hdr_bak}"
+            BACKUP_DIRS+=("${hdr_bak}:${hdr_dest}")
+        fi
+        mv -T "${hdr_stage}" "${hdr_dest}"
+        DEPLOYED_PATHS+=("${hdr_dest}")
     fi
 done
 
-# 10. Deployment Phase: Stage 2 (Atomic Boot Deployment)
-# Moves kernel boot files (vmlinuz, System.map, config) atomically.
+# 10. Deployment Phase: Stage 2 (Atomic Boot Deployment; skip symlinks managed by update_boot_symlinks)
 log_info "Stage 2: Performing atomic deployment of kernel images to /boot..."
 for filepath in "$EXTRACT_DIR/boot/"*; do
-    if [ -f "$filepath" ] || [ -L "$filepath" ]; then
+    if [ -f "$filepath" ] && [ ! -L "$filepath" ]; then
         filename=$(basename "$filepath")
-        cp -P "$filepath" "/boot/${filename}.tmp"
-        mv "/boot/${filename}.tmp" "/boot/${filename}"
+        boot_dest="/boot/${filename}"
+        boot_tmp="/boot/${filename}.tmp.$$"
+        DEPLOYED_PATHS+=("${boot_tmp}")
+        cp -p "$filepath" "${boot_tmp}"
+        sync -f "${boot_tmp}" 2>/dev/null || sync
+        if [[ -f "${boot_dest}" && ! -L "${boot_dest}" ]]; then
+            boot_bak="${boot_dest}.bak.$$"
+            rm -rf "${boot_bak}"
+            mv -f "${boot_dest}" "${boot_bak}"
+            BACKUP_DIRS+=("${boot_bak}:${boot_dest}")
+        fi
+        mv -f "${boot_tmp}" "${boot_dest}"
+        DEPLOYED_PATHS+=("${boot_dest}")
     fi
 done
 
@@ -676,14 +951,34 @@ if command -v dkms >/dev/null 2>&1; then
 fi
 
 log_info "Compiling initial RAM disk boot environment..."
-update-initramfs -c -k "${MODULE_DIR_NAME}" || update-initramfs -u -k "${MODULE_DIR_NAME}"
+INITRD_DEST="/boot/initrd.img-${MODULE_DIR_NAME}"
+if [[ -f "${INITRD_DEST}" && ! -L "${INITRD_DEST}" ]]; then
+    INITRD_BAK="${INITRD_DEST}.bak.$$"
+    rm -f "${INITRD_BAK}"
+    if ! cp -p "${INITRD_DEST}" "${INITRD_BAK}"; then
+        rm -f "${INITRD_BAK}"
+        log_error "Failed to back up existing initrd image ${INITRD_DEST}."
+        exit 1
+    fi
+    BACKUP_DIRS+=("${INITRD_BAK}:${INITRD_DEST}")
+else
+    DEPLOYED_PATHS+=("${INITRD_DEST}")
+fi
+if [[ "$FORCE_INSTALL" = true && -f "${INITRD_DEST}" ]]; then
+    update-initramfs -u -k "${MODULE_DIR_NAME}"
+else
+    update-initramfs -c -k "${MODULE_DIR_NAME}"
+fi
 
 # 12. Bootloader Configuration Updates
 harden_grub_config "$DETECT_MODE"
+SYMLINKS_UPDATED=true
 update_boot_symlinks
-mark_reboot_required "${MODULE_DIR_NAME}"
 log_info "Updating GRUB boot options..."
 update-grub 9>&-
+mark_reboot_required "${MODULE_DIR_NAME}"
+
+DEPLOY_COMMITTED=true
 
 boot_path="/boot"; [[ -d "${boot_path}" ]] || boot_path="/"
 log_info "Post-deployment filesystem storage metrics:"

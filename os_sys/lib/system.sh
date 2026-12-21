@@ -13,14 +13,13 @@
 #              auditing (/ and /boot), atomic symlink mutation, and process
 #              lock PID discovery.
 # ==============================================================================
-set -euo pipefail
+# Note: Do not mutate caller shell options (set -e/-u/-o pipefail) or umask when sourced.
 
 # Idempotent include guard
 [[ -n "${_SYSTEM_SH_LOADED:-}" ]] && return 0
 _SYSTEM_SH_LOADED=1
 
-# Ensure standard system umask for administrative & system tasks (drwxr-xr-x / -rw-r--r--)
-umask 022
+# Keep system library non-invasive to caller umask.
 
 # ------------------------------------------------------------------------------
 # 1. System Host Identity & Discovery
@@ -46,8 +45,12 @@ init_system_logging() {
     if [[ ! -d "${log_dir}" ]] && [[ "${EUID}" -eq 0 ]]; then
         mkdir -p "${log_dir}" 2>/dev/null || true
     fi
-    if [[ "${EUID}" -eq 0 ]] && [[ -f "${LOG_FILE}" ]]; then
-        chmod 0640 "${LOG_FILE}" 2>/dev/null || true
+    if [[ "${EUID}" -eq 0 ]]; then
+        if [[ ! -e "${LOG_FILE}" ]]; then
+            install -m 0640 /dev/null "${LOG_FILE}" 2>/dev/null || true
+        elif [[ -f "${LOG_FILE}" ]]; then
+            chmod 0640 "${LOG_FILE}" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -103,11 +106,11 @@ verify_dependencies() {
         fi
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
-        local err="[-] Error: Missing required CLI dependencies: ${missing[*]}"
-        if declare -f log_msg >/dev/null 2>&1; then
-            log_msg "${err}" 1 >&2
+        local err="Missing required CLI dependencies: ${missing[*]}"
+        if declare -f log_error >/dev/null 2>&1; then
+            log_error "${err}"
         else
-            echo "${err}" >&2
+            echo "[-] Error: ${err}" >&2
         fi
         return 1
     fi
@@ -208,17 +211,21 @@ validate_os() {
     if [[ "${OS_FAMILY}" == "rhel" && -z "${_RHEL_SYS_LOADED:-}" ]]; then
         local rhel_lib="${lib_dir}/rhel_sys.sh"
         [[ -f "${rhel_lib}" ]] || rhel_lib="/opt/scripts/lib/rhel_sys.sh"
-        if [[ -f "${rhel_lib}" ]]; then
-            # shellcheck source=/dev/null
-            source "${rhel_lib}"
+        if [[ ! -f "${rhel_lib}" ]]; then
+            log_error "Fatal Error: Required RHEL domain library not found at ${rhel_lib}"
+            exit 1
         fi
+        # shellcheck source=/dev/null
+        source "${rhel_lib}"
     elif [[ "${OS_FAMILY}" == "debian" && -z "${_DEBIAN_SYS_LOADED:-}" ]]; then
         local deb_lib="${lib_dir}/debian_sys.sh"
         [[ -f "${deb_lib}" ]] || deb_lib="/opt/scripts/lib/debian_sys.sh"
-        if [[ -f "${deb_lib}" ]]; then
-            # shellcheck source=/dev/null
-            source "${deb_lib}"
+        if [[ ! -f "${deb_lib}" ]]; then
+            log_error "Fatal Error: Required Debian domain library not found at ${deb_lib}"
+            exit 1
         fi
+        # shellcheck source=/dev/null
+        source "${deb_lib}"
     fi
 
     return 0
@@ -238,22 +245,22 @@ validate_rhel_os() {
 get_partition_summary() {
     local target_path="$1"
     [[ -d "${target_path}" ]] || target_path="/"
-    LC_ALL=C df -h "${target_path}" 2>/dev/null | awk 'NR==2 {print $6 " (" $4 " free / " $5 " used)"}' || echo "N/A"
+    LC_ALL=C df -h -P "${target_path}" 2>/dev/null | awk 'NR==2 {print $NF " (" $(NF-2) " free / " $(NF-1) " used)"}' || echo "N/A"
 }
 
 get_free_mb() {
     local target_path="$1"
     [[ -d "${target_path}" ]] || target_path="/"
     local free_mb=""
-    # Try POSIX block-size 1M first (GNU df)
-    free_mb="$(LC_ALL=C df -P -BM "${target_path}" 2>/dev/null | awk 'NR==2 {gsub(/M/,"",$4); print $4}' || true)"
+    # Try POSIX block-size 1M first (GNU df), indexing from NF to handle empty/spaced Filesystem column
+    free_mb="$(LC_ALL=C df -P -BM "${target_path}" 2>/dev/null | awk 'NR==2 {gsub(/M/,"",$(NF-2)); print $(NF-2)}' || true)"
     if [[ "${free_mb}" =~ ^[0-9]+$ ]]; then
         echo "${free_mb}"
         return 0
     fi
     # Fallback to standard 1K blocks
     local free_kb
-    free_kb="$(LC_ALL=C df -P "${target_path}" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    free_kb="$(LC_ALL=C df -P "${target_path}" 2>/dev/null | awk 'NR==2 {print $(NF-2)}' || true)"
     if [[ "${free_kb}" =~ ^[0-9]+$ ]]; then
         echo "$((free_kb / 1024))"
         return 0
@@ -289,14 +296,28 @@ check_storage_capacity() {
     local boot_path="/boot"
     [[ -d "${boot_path}" ]] || boot_path="/"
 
-    local root_free_mb boot_free_mb
-    root_free_mb="$(get_free_mb "/")" || root_free_mb="unknown"
-    boot_free_mb="$(get_free_mb "${boot_path}")" || boot_free_mb="unknown"
+    local root_df boot_df root_free_mb boot_free_mb root_summary boot_summary root_pct root_mnt boot_pct boot_mnt
+    root_df="$(LC_ALL=C df -P -BM "/" 2>/dev/null | awk 'NR==2 {if (match($0, /[0-9]+%[[:space:]]+/)) {mnt=substr($0, RSTART+RLENGTH); pct=substr($0, RSTART, RLENGTH); sub(/[[:space:]]+$/,"",pct); pre=substr($0, 1, RSTART-1); n=split(pre, a, /[[:space:]]+/); avail=(a[n]==""?a[n-1]:a[n]); print avail, pct, mnt}}' || true)"
+    boot_df="$(LC_ALL=C df -P -BM "${boot_path}" 2>/dev/null | awk 'NR==2 {if (match($0, /[0-9]+%[[:space:]]+/)) {mnt=substr($0, RSTART+RLENGTH); pct=substr($0, RSTART, RLENGTH); sub(/[[:space:]]+$/,"",pct); pre=substr($0, 1, RSTART-1); n=split(pre, a, /[[:space:]]+/); avail=(a[n]==""?a[n-1]:a[n]); print avail, pct, mnt}}' || true)"
 
-    local root_summary
-    root_summary="$(get_partition_summary "/")"
-    local boot_summary
-    boot_summary="$(get_partition_summary "${boot_path}")"
+    if [[ -n "${root_df}" ]]; then
+        read -r root_free_mb root_pct root_mnt <<< "${root_df}"
+        root_free_mb="${root_free_mb%M}"
+        root_summary="${root_mnt} (${root_free_mb}M free / ${root_pct} used)"
+    else
+        root_free_mb="unknown"
+        root_summary="N/A"
+    fi
+    if [[ -n "${boot_df}" ]]; then
+        read -r boot_free_mb boot_pct boot_mnt <<< "${boot_df}"
+        boot_free_mb="${boot_free_mb%M}"
+        boot_summary="${boot_mnt} (${boot_free_mb}M free / ${boot_pct} used)"
+    else
+        boot_free_mb="unknown"
+        boot_summary="N/A"
+    fi
+    [[ "${root_free_mb}" =~ ^[0-9]+$ ]] || root_free_mb="$(get_free_mb "/" || echo unknown)"
+    [[ "${boot_free_mb}" =~ ^[0-9]+$ ]] || boot_free_mb="$(get_free_mb "${boot_path}" || echo unknown)"
 
     log_info "Filesystem capacity metrics:"
     log_info "  -> Root (/) : ${root_summary} (free: ${root_free_mb} MB, recommended >= ${root_min_mb} MB)"
@@ -366,10 +387,14 @@ get_active_pkg_managers() {
 update_link() {
     local link_path="$1"
     local target="$2"
-    local tmp_link
-    tmp_link="$(mktemp -u "${link_path}.tmp.XXXXXX")"
-    ln -sf "${target}" "${tmp_link}"
-    mv -Tf "${tmp_link}" "${link_path}"
+    local link_dir tmp_dir
+    link_dir="$(dirname "${link_path}")"
+    tmp_dir="$(mktemp -d "${link_dir}/.link.XXXXXX")" || return 1
+    if ! ln -s "${target}" "${tmp_dir}/link" || ! mv -Tf "${tmp_dir}/link" "${link_path}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    rmdir "${tmp_dir}"
 }
 
 # ------------------------------------------------------------------------------
@@ -389,13 +414,16 @@ harden_grub_config() {
         return 0
     fi
 
-    local temp_backup=""
+    local orig_grub=""
     if [[ "${is_detect}" == "false" ]]; then
-        temp_backup="$(mktemp "/tmp/grub.XXXXXX")"
-        cp -p "${grub_conf}" "${temp_backup}"
+        # Append and strip sentinel 'x' to preserve exact trailing newlines from original file
+        orig_grub="$(cat "${grub_conf}"; printf 'x')"
+        orig_grub="${orig_grub%x}"
     fi
 
     local modified=false
+    local force_nomodeset="${GRUB_FORCE_NOMODESET:-false}"
+    local remove_quiet="${GRUB_REMOVE_QUIET:-false}"
 
     # 1. Enforce visible recovery menu style
     if grep -q "^GRUB_TIMEOUT_STYLE=hidden" "${grub_conf}"; then
@@ -420,13 +448,24 @@ harden_grub_config() {
     fi
 
     # 3. Optimize default kernel parameters in GRUB_CMDLINE_LINUX_DEFAULT:
-    #    - Remove 'quiet' if present (to show diagnostics)
-    #    - Add 'nomodeset' if absent (to guarantee screen compatibility)
     #    - Add 'panic=30' if absent (to enable auto-reboot on crash)
-    if grep -q "^GRUB_CMDLINE_LINUX_DEFAULT=" "${grub_conf}"; then
+    #    - Optionally remove 'quiet' only if GRUB_REMOVE_QUIET=true
+    #    - Optionally add 'nomodeset' only if GRUB_FORCE_NOMODESET=true (avoids breaking KMS/GPU acceleration)
+    local cmdline_count
+    cmdline_count="$(grep -c "^GRUB_CMDLINE_LINUX_DEFAULT=" "${grub_conf}" || true)"
+    if [[ "${cmdline_count}" -gt 1 ]]; then
+        log_warn "Multiple GRUB_CMDLINE_LINUX_DEFAULT entries found in ${grub_conf}; skipping kernel parameter rewrite."
+    elif [[ "${cmdline_count}" -eq 1 ]]; then
         local current_line current_val
         current_line="$(grep "^GRUB_CMDLINE_LINUX_DEFAULT=" "${grub_conf}")"
-        current_val="$(echo "${current_line}" | sed -e 's/^GRUB_CMDLINE_LINUX_DEFAULT=//' -e 's/^"//' -e 's/"$//')"
+        current_val="${current_line#GRUB_CMDLINE_LINUX_DEFAULT=}"
+        if [[ "${current_val}" == \"*\" ]]; then
+            current_val="${current_val#\"}"
+            current_val="${current_val%\"}"
+        elif [[ "${current_val}" == \'*\' ]]; then
+            current_val="${current_val#\'}"
+            current_val="${current_val%\'}"
+        fi
 
         local -a params=()
         local -a new_params=()
@@ -437,7 +476,7 @@ harden_grub_config() {
 
         for param in "${params[@]}"; do
             [[ -z "${param}" ]] && continue
-            if [[ "${param}" == "quiet" ]]; then
+            if [[ "${param}" == "quiet" && "${remove_quiet}" == "true" ]]; then
                 continue
             fi
             if [[ "${param}" == "nomodeset" ]]; then
@@ -449,7 +488,7 @@ harden_grub_config() {
             new_params+=("${param}")
         done
 
-        if [[ "${has_nomodeset}" == "false" ]]; then
+        if [[ "${force_nomodeset}" == "true" && "${has_nomodeset}" == "false" ]]; then
             new_params+=("nomodeset")
         fi
         if [[ "${has_panic}" == "false" ]]; then
@@ -461,9 +500,9 @@ harden_grub_config() {
 
         if [[ "${current_line}" != "${new_line}" ]]; then
             if [[ "${is_detect}" == "true" ]]; then
-                log_info "[DETECT]   -> Would optimize GRUB_CMDLINE_LINUX_DEFAULT: removing 'quiet', ensuring 'nomodeset' and 'panic=30'."
+                log_info "[DETECT]   -> Would update GRUB_CMDLINE_LINUX_DEFAULT to: ${new_line}"
             else
-                log_info "  -> Optimizing GRUB_CMDLINE_LINUX_DEFAULT: removing 'quiet', ensuring 'nomodeset' and 'panic=30'."
+                log_info "  -> Updating GRUB_CMDLINE_LINUX_DEFAULT to: ${new_line}"
                 local escaped_line
                 escaped_line="${new_line//\\/\\\\}"
                 escaped_line="${escaped_line//&/\\&}"
@@ -489,10 +528,10 @@ harden_grub_config() {
         if [[ "${modified}" == "true" ]]; then
             local timestamp_backup
             timestamp_backup="${grub_conf}.$(date '+%Y%m%d-%H%M%S')"
-            mv "${temp_backup}" "${timestamp_backup}"
+            printf '%s' "${orig_grub}" > "${timestamp_backup}"
+            chmod --reference="${grub_conf}" "${timestamp_backup}" 2>/dev/null || chmod 0644 "${timestamp_backup}"
             log_info "Bootloader settings hardened successfully! Backup saved to ${timestamp_backup}."
         else
-            rm -f "${temp_backup}"
             log_info "Bootloader recovery settings are already hardened and healthy."
         fi
     fi

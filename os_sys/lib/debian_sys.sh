@@ -8,10 +8,10 @@
 # Description: Production-hardened Debian/Ubuntu domain library building upon
 #              lib/system.sh. Supplies Debian OS family validation, APT/dpkg
 #              transaction lock inspection, auto-upgrade service disabling and
-#              masking, and kernel boot symlink synchronization.
+#              masking, kernel boot symlink synchronization, APT cache/orphan
+#              cleanup, unconfigured/residual package repair, and reboot auditing.
 # ==============================================================================
-set -euo pipefail
-umask 022
+# Note: Do not mutate caller shell options (set -e/-u/-o pipefail) or umask when sourced.
 
 # ------------------------------------------------------------------------------
 # 1. Include Guard & System Foundation Assertion
@@ -29,6 +29,7 @@ fi
 # Default log file target for Debian operations
 LOG_FILE="${LOG_FILE:-/var/log/debian_sys.log}"
 
+# Backward-compatibility wrapper for callers using the legacy Debian-specific name.
 init_debian_logging() {
     init_system_logging "${1:-/var/log/debian_sys.log}"
 }
@@ -119,7 +120,7 @@ inspect_and_wait_for_package_locks() {
     local filtered_procs
     filtered_procs="$(_filter_active_pkg_procs)"
     if [[ -n "${filtered_procs}" ]]; then
-        if grep -qiE "unattended-upgr|apt\.systemd\.daily|packagekitd" <<< "${filtered_procs}"; then
+        if grep -qiE "unattended-upgr|apt\.systemd\.daily" <<< "${filtered_procs}"; then
             bg_updater=true
             [[ -z "${reason}" ]] && reason="background auto-updater service"
         else
@@ -142,8 +143,12 @@ inspect_and_wait_for_package_locks() {
     if [[ "${bg_updater}" == "true" ]]; then
         log_warn "APT lock contention detected: Held by ${reason}."
         if [[ -n "${on_bg_updater}" ]] && declare -F "${on_bg_updater}" >/dev/null 2>&1; then
-            log_warn "Executing automatic remediation hook: ${on_bg_updater}..."
-            "${on_bg_updater}"
+            if [[ "${is_detect}" == "true" ]]; then
+                log_warn "[DETECT] Would execute automatic remediation hook: ${on_bg_updater}."
+            else
+                log_warn "Executing automatic remediation hook: ${on_bg_updater}..."
+                "${on_bg_updater}"
+            fi
         fi
     fi
 
@@ -183,6 +188,23 @@ inspect_and_wait_for_package_locks() {
         done
 
         log_error "Lock acquisition timeout (${max_wait}s expired). APT/dpkg locks are still held."
+        local -a remaining_pids=()
+        for lf in "${lock_files[@]}"; do
+            local r_pids
+            r_pids="$(_filter_self_pids "$(get_lock_pids "${lf}")")"
+            if [[ -n "${r_pids}" ]]; then
+                local rp
+                for rp in ${r_pids}; do remaining_pids+=("${rp}"); done
+            fi
+        done
+        if [[ ${#remaining_pids[@]} -gt 0 ]]; then
+            log_error "Lock(s) still held by PID(s): ${remaining_pids[*]}"
+        fi
+        local remaining_procs
+        remaining_procs="$(_filter_active_pkg_procs)"
+        if [[ -n "${remaining_procs}" ]]; then
+            log_error "Active package manager process(es): ${remaining_procs}"
+        fi
         log_error "Cannot proceed safely without risking package database corruption."
         return 1
     else
@@ -219,9 +241,23 @@ disable_autoupgrades() {
 APT::Periodic::Download-Upgradeable-Packages "0";
 APT::Periodic::AutocleanInterval "0";
 APT::Periodic::Unattended-Upgrade "0";'
-        printf '%s\n' "${periodic_cfg}" > /etc/apt/apt.conf.d/20auto-upgrades
+        local ts backup_dir tmp_cfg
+        ts="$(date '+%Y%m%d-%H%M%S')-$$"
+        backup_dir="/var/backups/apt-conf"
+        mkdir -p "${backup_dir}"
+        if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]]; then
+            cp -p /etc/apt/apt.conf.d/20auto-upgrades "${backup_dir}/20auto-upgrades.bak.${ts}"
+        fi
+        tmp_cfg="$(mktemp "${backup_dir}/20auto-upgrades.XXXXXX")"
+        printf '%s\n' "${periodic_cfg}" > "${tmp_cfg}"
+        chmod 0644 "${tmp_cfg}"
+        mv -f "${tmp_cfg}" /etc/apt/apt.conf.d/20auto-upgrades
         if [[ -f /etc/apt/apt.conf.d/10periodic ]]; then
-            printf '%s\n' "${periodic_cfg}" > /etc/apt/apt.conf.d/10periodic
+            cp -p /etc/apt/apt.conf.d/10periodic "${backup_dir}/10periodic.bak.${ts}"
+            tmp_cfg="$(mktemp "${backup_dir}/10periodic.XXXXXX")"
+            printf '%s\n' "${periodic_cfg}" > "${tmp_cfg}"
+            chmod 0644 "${tmp_cfg}"
+            mv -f "${tmp_cfg}" /etc/apt/apt.conf.d/10periodic
         fi
     fi
     log_info "Automatic background upgrades have been permanently disabled and masked."
@@ -257,7 +293,7 @@ _get_sorted_boot_kernels() {
     local f kver
     for f in /boot/vmlinuz-*; do
         [[ -e "${f}" ]] || continue
-        if [[ -f "${f}" && ! -L "${f}" && "${f}" != *.tmp && "${f}" != *.bak ]]; then
+        if [[ -f "${f}" && ! -L "${f}" && "${f}" != *.tmp && "${f}" != *.tmp.* && "${f}" != *.bak && "${f}" != *.bak.* ]]; then
             kver="$(basename "${f}")"
             kver="${kver#vmlinuz-}"
             if [[ -f "/boot/initrd.img-${kver}" ]]; then
@@ -338,7 +374,7 @@ clean_apt_cache_and_orphans() {
     fi
 
     local rc=0
-    _run_apt_logged apt-get "${DEFAULT_APT_OPTS[@]}" autoremove -y --purge || rc=$?
+    _run_apt_logged apt-get "${DEFAULT_APT_OPTS[@]}" autoremove --purge || rc=$?
     _run_apt_logged apt-get "${DEFAULT_APT_OPTS[@]}" clean || rc=$?
     return "${rc}"
 }
@@ -355,44 +391,43 @@ repair_unconfigured_packages() {
     if [[ "${dry_run}" == "false" ]]; then
         local attempt=0
         local max_attempts=3
-        local tmp_out
-        tmp_out="$(mktemp)"
+        local dpkg_out=""
         while [[ ${attempt} -lt ${max_attempts} ]]; do
             attempt=$((attempt + 1))
             if declare -F inspect_and_wait_for_package_locks >/dev/null 2>&1; then
-                inspect_and_wait_for_package_locks 120 false || { rm -f "${tmp_out}"; return 1; }
+                inspect_and_wait_for_package_locks 120 false || return 1
             fi
             rc=0
-            : > "${tmp_out}"
-            if _is_log_writable; then
-                dpkg --configure -a 2>&1 | tee -a "${LOG_FILE}" "${tmp_out}" || rc=$?
-            else
-                dpkg --configure -a 2>&1 | tee "${tmp_out}" || rc=$?
+            dpkg_out="$(dpkg --configure -a 2>&1)" || rc=$?
+            if [[ -n "${dpkg_out}" ]]; then
+                printf '%s\n' "${dpkg_out}"
+                if _is_log_writable; then
+                    printf '%s\n' "${dpkg_out}" >> "${LOG_FILE}" 2>/dev/null || true
+                fi
             fi
             if [[ ${rc} -eq 0 ]]; then
                 break
             fi
-            if grep -qiE "lock was locked|unable to lock|frontend lock" "${tmp_out}" && [[ ${attempt} -lt ${max_attempts} ]]; then
+            if grep -qiE "lock was locked|unable to lock|frontend lock" <<< "${dpkg_out}" && [[ ${attempt} -lt ${max_attempts} ]]; then
                 log_warn "dpkg --configure -a encountered transient lock contention (attempt ${attempt}/${max_attempts}). Waiting and retrying..."
                 sleep 2
                 continue
             fi
             break
         done
-        rm -f "${tmp_out}"
     fi
 
     if command -v dpkg-query >/dev/null 2>&1; then
         local iu_pkgs
-        iu_pkgs="$(dpkg-query -f '${db:Status-Status} ${Package}\n' -W 2>/dev/null | awk '/^unpacked/ {print $2}' || true)"
+        iu_pkgs="$(dpkg-query -f '${db:Status-Status} ${Package}\n' -W 2>/dev/null | awk '/^(unpacked|half-configured|half-installed)/ {print $2}' || true)"
         if [[ -n "${iu_pkgs}" ]]; then
             if [[ "${dry_run}" == "true" ]]; then
-                log_info "  -> [DRY-RUN] Unpacked package(s) detected: ${iu_pkgs}"
+                log_info "  -> [DRY-RUN] Unconfigured/unpacked package(s) detected: ${iu_pkgs}"
             elif [[ "${purge_unpacked}" == "true" ]]; then
-                log_warn "Purging broken unpacked package(s) (--purge-unpacked): ${iu_pkgs}"
-                _run_apt_logged xargs -r apt-get "${DEFAULT_APT_OPTS[@]}" remove --purge -y <<< "${iu_pkgs}" || rc=$?
+                log_warn "Purging broken unconfigured/unpacked package(s) (--purge-unpacked): ${iu_pkgs}"
+                _run_apt_logged xargs -r apt-get "${DEFAULT_APT_OPTS[@]}" remove --purge <<< "${iu_pkgs}" || rc=$?
             else
-                log_warn "Unpacked package(s) remain after 'dpkg --configure -a': ${iu_pkgs}"
+                log_warn "Unconfigured/unpacked package(s) remain after 'dpkg --configure -a': ${iu_pkgs}"
                 log_warn "Skipping automatic purge to prevent config/dependency loss; pass 'true' as 2nd arg to purge."
                 rc=1
             fi
@@ -417,7 +452,7 @@ purge_residual_configs() {
             log_info "  -> [DRY-RUN] Would purge ${num_rc} residual package configuration files (status: rc)."
         else
             log_info "Purging ${num_rc} residual package configurations..."
-            _run_apt_logged xargs -r apt-get "${DEFAULT_APT_OPTS[@]}" purge -y <<< "${rc_pkgs}" || rc=$?
+            _run_apt_logged xargs -r apt-get "${DEFAULT_APT_OPTS[@]}" purge <<< "${rc_pkgs}" || rc=$?
         fi
     else
         log_info "No residual package configurations (status: rc) found."
@@ -446,9 +481,14 @@ check_system_reboot_status() {
     elif [[ -f /var/run/reboot-required ]]; then
         reboot_required=true
         reason="/var/run/reboot-required flag is present"
-    elif [[ -n "${target_kernel}" && "${running_kver}" != "${target_kernel}" ]]; then
+    fi
+    if [[ -n "${target_kernel}" && "${running_kver}" != "${target_kernel}" ]]; then
         reboot_required=true
-        reason="Active kernel (${running_kver}) does not match target kernel (${target_kernel})"
+        if [[ -n "${reason}" ]]; then
+            reason="${reason}; active kernel (${running_kver}) does not match target kernel (${target_kernel})"
+        else
+            reason="Active kernel (${running_kver}) does not match target kernel (${target_kernel})"
+        fi
     fi
 
     if [[ "${reboot_required}" == "true" ]]; then

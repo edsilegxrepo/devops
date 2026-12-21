@@ -7,46 +7,59 @@ This document provides a comprehensive overview of the design, architecture, sec
 ## 1. Application Overview and Objectives
 
 The `ubuntu_kernel_updater.sh` script is a hardened system utility designed to automate three core tasks on Debian, Ubuntu, and Linux Mint distributions:
-1. **Upstream Mainline Kernel Deployment:** Auto-detects, downloads, extracts, and atomically deploys the latest stable mainline Linux kernel from the official Ubuntu kernel archives.
-2. **Hardened Kernel Purging:** Identifies and purges obsolete mainline (custom/untracked) and official (packaged/tracked) kernel installations to prevent `/boot` and `/usr/src` exhaustion, while strictly enforcing safety checks to keep the active booted kernel and the newest packaged kernel.
-3. **Atomic Boot Symlink Management:** Automatically maps and updates `/boot/vmlinuz`, `/boot/initrd.img`, and optionally `.old` versions (as well as `/` equivalents if present) to point to the newest and second-newest kernels, ensuring no dangling links exist.
+1. **Upstream Mainline Kernel Deployment:** Auto-detects the newest stable mainline Linux kernel with a complete `amd64` build from the official Ubuntu kernel archives, verifies integrity via `amd64/CHECKSUMS` (SHA256, plus fail-closed `CHECKSUMS.gpg` verification when available), and performs staged deployment with rollback protection.
+2. **Hardened Kernel Purging:** Identifies and purges obsolete mainline (custom/untracked) and official (packaged/tracked) kernel installations (including orphaned untracked base header directories in `/usr/src`) to prevent `/boot` and `/usr/src` exhaustion, while preserving the active booted kernel, the newest packaged distribution kernel, held (`hi`) packaged kernels, and the newest custom mainline kernel.
+3. **Atomic Boot Symlink Management:** Automatically maps and updates `/boot/vmlinuz`, `/boot/initrd.img`, and optionally `.old` versions (as well as `/` equivalents if present) to point to the newest and second-newest valid kernels, ensuring no dangling links exist.
 
 ### Objectives
-- **System Stability:** Implement atomic filesystem moves and dependency validation to guarantee that a partially downloaded or corrupted kernel installation never breaks the bootloader.
-- **Space Optimization:** Maintain a healthy `/boot` partition size by cleaning obsolete modules, headers, and binary images.
-- **Zero Lock-in:** Operate outside the native APT database for mainline deployments, ensuring that the official package manager database remains completely untouched and compatible.
-- **Modular DRY Architecture:** Sources shared system services from [`lib/debian_sys.sh`](lib/debian_sys.sh) for unified logging, root validation, OS checks, storage capacity safeguards, 4-point APT/dpkg transaction lock auditing, GRUB recovery hardening, and symlink maintenance.
+- **System Stability:** Stage file deployments, back up overwritten targets, verify checksums, and roll back partial changes (including repairing boot symlinks) on any failure before commit.
+- **Space Optimization:** Maintain healthy `/boot` and `/usr/src` partitions by cleaning obsolete modules, headers (including untracked mainline base header dirs), and boot images.
+- **Zero Lock-in:** Operate outside the native APT database for mainline deployments, ensuring that the official package manager database remains untouched and compatible.
+- **Modular DRY Architecture:** Sources [`lib/system.sh`](lib/system.sh) (which auto-routes to [`lib/debian_sys.sh`](lib/debian_sys.sh) inside `validate_debian_os`) for unified logging (`init_system_logging`), root validation, OS checks, dependency validation, storage capacity safeguards, 4-point APT/dpkg transaction lock auditing, GRUB recovery hardening, and symlink maintenance.
 
 ---
 
 ## 2. Architecture and Design Choices
 
 ### Core Design Principles
-- **Decoupled Mainline Deployment:** Mainline kernels downloaded from the PPA repository are manually extracted and deployed to system directories (`/boot`, `/lib/modules`, and `/usr/src`) instead of being registered via `dpkg -i`. This protects the system package manager database from unresolved dependencies.
-- **Shared Foundation Library ([`lib/debian_sys.sh`](lib/debian_sys.sh)):** Core infrastructure is modularized in `lib/debian_sys.sh`. Functions such as `require_root`, `validate_debian_os`, `resolve_version_sort_cmd`, `check_storage_capacity`, `inspect_and_wait_for_package_locks`, `harden_grub_config`, and `update_boot_symlinks` are shared across Debian DevOps utilities.
-- **Atomic File Operations:** When files are copied to the critical `/boot` directory, they are first copied with a `.tmp` suffix (e.g. `vmlinuz-xxx.tmp`) and then atomically renamed via `mv`. This prevents a partial copy from being parsed by the bootloader in the event of power loss or disk exhaustion.
-- **Atomic Symlink Management:** Updates system symlinks by creating a temporary link (`mktemp -u`) on the same filesystem and atomically renaming it (`mv -f`). This guarantees that a system crash or power failure never leaves a symlink in a half-written or corrupted state.
-- **GRUB Recovery Hardening:** Checks and hardens `/etc/default/grub` during deployment, purge, and detect modes via `harden_grub_config`: ensures the bootloader menu style is visible (`menu`), has a valid timeout (`5` seconds), prevents indefinite menu hangs on failure recovery (`GRUB_RECORDFAIL_TIMEOUT=5`), and optimizes default kernel command-line parameters (`GRUB_CMDLINE_LINUX_DEFAULT`) by removing `quiet` (to display verbose boot diagnostics), ensuring `nomodeset` (for broad video display compatibility), and ensuring `panic=30` (to trigger auto-reboot on kernel panic). Creates timestamped backups (`/etc/default/grub.YYYYMMDD-HHMMSS`) on modification.
-- **Pre-Flight Storage Capacity Guards:** Enforces dual-volume storage validation via `check_storage_capacity`: verifies `/` has at least 2,560 MB (2.5 GB) of staging/header overhead and `/boot` has at least 150 MB free space before downloading or staging. Prevents `ENOSPC` errors during `update-initramfs`.
-- **4-Point APT Lock & Concurrency Management:** Uses `inspect_and_wait_for_package_locks` to audit `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock`, `/var/cache/apt/archives/lock`, and `/var/lib/apt/lists/lock`. Dynamically identifies locker PIDs using `fuser`/`lsof` with `ps -fp` diagnostics and waits up to 120s for concurrent processes (`apt`, `unattended-upgrades`, `packagekitd`) to release.
-- **Visible System Diagnostics:** Executes RAM disk creation (`update-initramfs`) without stderr suppression (`2>/dev/null`) so that compilation warnings, missing device driver warnings, or firmware alerts are immediately visible to administrators.
-- **Script-Wide Mutual Exclusion (Locking):** Enforces a strict script-wide locking mechanism via `flock` on file descriptor 9 (`/run/kernel_updater.lock`). This prevents concurrent updates or purging instances from executing simultaneously, eliminating file-system write-collisions or race conditions.
-- **Conditional DKMS Autoinstallation:** Checks if DKMS is installed on the host and queries `dkms status`. If registered out-of-tree modules (e.g. ZFS, Nvidia) are detected, it automatically executes `dkms autoinstall` to compile modules for the new mainline kernel before compiling the initramfs.
-- **Dry-Run System Auditing (`--detect`):** Provides a complete non-destructive audit mode that scans for redundant kernels, tests remote mainline availability, and prints all actions that would be performed without modifying disk states.
+- **Decoupled Mainline Deployment:** Mainline kernels downloaded from `kernel.ubuntu.com/mainline/` are extracted via `dpkg-deb -x` and deployed to `/boot`, `/lib/modules`, and `/usr/src` instead of being registered via `dpkg -i`, protecting the host APT database from unresolved dependencies.
+- **Two-Layer Foundation Library ([`lib/system.sh`](lib/system.sh) + [`lib/debian_sys.sh`](lib/debian_sys.sh)):**
+  - `lib/system.sh` is sourced first and supplies `init_system_logging`, `require_root`, `verify_dependencies`, `validate_debian_os`, `check_storage_capacity`, `update_link`, and `harden_grub_config`. Neither library mutates caller shell options (`set -euo pipefail`) or `umask`.
+  - `validate_debian_os` dynamically loads `lib/debian_sys.sh` (failing hard if missing), which supplies `resolve_version_sort_cmd`, `inspect_and_wait_for_package_locks`, `update_boot_symlinks`, `_get_sorted_boot_kernels`, `DEFAULT_APT_OPTS`, and `check_system_reboot_status`.
+- **Upfront Candidate Fallback & Exact ABI Resolution:** Queries `MAINLINE_INDEX_URL` with `PROBE_CURL_OPTS` (no `--retry-all-errors` on HTTP 404) and inspects up to the 10 newest non-RC candidate releases in descending version order. Skips candidates whose `amd64/` directory is missing or lacks the exact 4 generic `.deb` packages (`linux-image-(unsigned-)?*-generic_*_amd64.deb`, `linux-modules-*-generic_*_amd64.deb`, `linux-headers-*-generic_*_amd64.deb`, and `linux-headers-*_all.deb`). Extracts the exact kernel ABI string (`TARGET_KVER`, e.g., `7.4.0-070400-generic`) and base name (`TARGET_BASE`, e.g., `7.4.0-070400`) from the `linux-modules-*` filename to eliminate substring collisions and `.0` release mismatches.
+- **Integrity Verification (`CHECKSUMS` + `CHECKSUMS.gpg`):** Downloads `${BASE_URL}/CHECKSUMS` (without `-C -`), extracts the `# Checksums-Sha256:` block for the exact 4 selected filenames, validates 64-hex-digit digests, and enforces `sha256sum -c` before unpacking. When `CHECKSUMS.gpg` and `gpg` are available, inspects `gpg --status-fd 1 --batch --verify`: hard-fails immediately on `BADSIG`, `REVKEYSIG`, `EXPSIG`, `EXPKEYSIG`, or unexpected errors, and warns-and-continues only when the signing key is absent (`NO_PUBKEY`).
+- **Staged Deployment & Transactional Rollback:**
+  - Traps `EXIT`, `INT`, and `TERM` to clean up staging/temp paths, restore `.bak.$$` backups, and re-run `update_boot_symlinks` if deployment fails before `DEPLOY_COMMITTED=true`.
+  - Refuses overwriting the active running kernel's live `/lib/modules/${TARGET_KVER}` tree even when `--force` is passed (failing fast before downloading).
+  - Stages `/lib/modules` and `/usr/src` copies into `.staging.$$` before `mv -T`, keeping prior non-active copies in `.bak.$$` until commit.
+  - Copies regular non-symlink `/boot/*` payloads to `.tmp.$$`, calls `sync`, backs up existing files to `.bak.$$`, and moves atomically into place. Backs up existing `initrd.img-${MODULE_DIR_NAME}` before `update-initramfs -u` (deleting partial backups immediately on copy failure).
+  - Marks `/run/reboot-required` and `/run/reboot-required.pkgs` via `mark_reboot_required()` only **after** `update-grub` succeeds (and when detecting an already-installed pending-reboot kernel on disk in non-detect mode).
+- **Atomic Symlink Management:** `update_link()` creates a temporary directory (`mktemp -d`) in the target directory, creates the symlink inside it, and atomically replaces the destination via `mv -Tf`, removing the temp directory on both success and failure.
+- **GRUB Recovery Hardening:** `harden_grub_config()` ensures `GRUB_TIMEOUT_STYLE=menu`, `GRUB_TIMEOUT=5`, `GRUB_RECORDFAIL_TIMEOUT=5`, and `panic=30` in `GRUB_CMDLINE_LINUX_DEFAULT`. Preserves `quiet` and omits `nomodeset` unless explicitly opted in (`GRUB_REMOVE_QUIET=true` / `GRUB_FORCE_NOMODESET=true`). Guards against multiple `GRUB_CMDLINE_LINUX_DEFAULT=` entries, strips single or double quotes, and writes timestamped backups (`/etc/default/grub.YYYYMMDD-HHMMSS`) preserving exact trailing newlines.
+- **Pre-Flight Storage Capacity Guards:** `check_storage_capacity()` performs a single `df -P -BM` query per mount point (parsing relative to `[0-9]+%` to tolerate empty/spaced filesystem names and mount points with spaces), verifying `/` has at least 2,560 MB and `/boot` has at least 150 MB free before downloading or staging.
+- **4-Point APT Lock & Concurrency Management:** `inspect_and_wait_for_package_locks()` audits `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock`, `/var/cache/apt/archives/lock`, and `/var/lib/apt/lists/lock` via `fuser`/`lsof` with `ps -fp` diagnostics, waits up to 120s on contention, skips remediation hooks when `is_detect=true`, and logs remaining locker PIDs/processes on timeout. Persistent D-Bus daemons like `packagekitd` are excluded from the process-table `pgrep` check so idle daemons do not block execution; real lock contention from them is still caught by `fuser`/`lsof`.
+- **usrmerge-Safe Purge Ownership Checking:** `is_packaged_module_dir()` checks `dpkg-query -S` against **both** `/usr/lib/modules/<ver>` and `/lib/modules/<ver>`, plus exact membership in `PACKAGED_KERNELS_ARR`, preventing packaged distro fallback kernels from being misclassified as custom untracked kernels on usrmerge systems (Ubuntu 24.04 / Linux Mint 22.3).
+- **Script-Wide Mutual Exclusion:** Enforces single-instance execution via `flock` on file descriptor 9 (`/run/kernel_updater.lock`), closed (`9>&-`) when invoking `update-grub`.
+- **Conditional DKMS Autoinstallation:** Detects registered DKMS modules via `dkms status` and runs `dkms autoinstall -k "${MODULE_DIR_NAME}"` prior to initramfs generation.
+- **Dry-Run System Auditing (`--detect`):** Non-destructive audit mode that scans purge candidates, probes upstream releases and exact ABIs, checks locks/storage/GRUB without executing writes, hook callbacks, or deletions. When combined with `--purge-list` or `--purge`, exits after reporting purge results without falling through to network deployment checks.
 
 ### Assumptions
-- **Architecture:** The target system must be running on `amd64` (x86_64) CPU architectures.
-- **OS Compatibility:** The system must be a Debian-like distribution (`ubuntu`, `debian`, or `linuxmint` defined in `/etc/os-release`).
-- **Network Access:** Sourcing remote mainline payloads requires outbound HTTPS connections to `kernel.ubuntu.com`.
+- **Architecture:** Target system is `amd64` (`x86_64`).
+- **OS Compatibility:** Debian-family distribution (`ubuntu`, `debian`, `linuxmint`, or derivative with `ID_LIKE` matching `debian`/`ubuntu` in `/etc/os-release`).
+- **Network Access:** Outbound HTTPS access to `kernel.ubuntu.com`.
 
 ### Edge Cases Handled
-- **Missing Sourcing Utility:** If the standard `linux-version` tool is absent, `resolve_version_sort_cmd` automatically falls back to GNU standard `sort -V` for version resolution.
-- **Lock Contention:** Prevents installation failures due to background `apt` or `unattended-upgrades` processes by auditing all 4 lockfiles and process tables, waiting up to 120s.
-- **Shared Base Headers:** Shared base headers (e.g. `linux-headers-6.8.0-120`) are only deleted if no other flavored kernel (like `lowlatency`) is still installed on the system.
-- **Disk Exhaustion on / and /boot:** Verifies `/` contains at least 2,560 MB and `/boot` contains at least 150 MB before downloading or extracting files; reports partition status summaries at start and completion.
-- **Single Kernel Environments:** When only one kernel remains on the system, the script automatically removes the `.old` symlinks from both `/boot` and `/` to prevent dangling references.
-- **Pre-Reboot Re-installation Prevention:** Checks if the target kernel version is already present on the filesystem in `/boot`. If it exists but is not yet the active booted kernel (pending reboot), the script aborts safely rather than repeating download and compilation phases.
-- **Pre-Reboot Custom Kernel Protection:** During purging, the script automatically identifies the newest custom mainline kernel installed on disk (even if not booted yet) and protects it from being swept away as redundant.
+- **In-Progress Upstream Builds (HTTP 404):** Automatically skips candidate releases missing `amd64/` or any of the 4 core `.deb` packages and selects the newest complete stable build.
+- **`.0` Release Naming:** Maps `v7.4` to exact package ABI `7.4.0-070400-generic` and base `7.4.0-070400`.
+- **usrmerge Package Ownership:** Protects packaged kernels tracked under `/usr/lib/modules/<ver>` as well as `/lib/modules/<ver>`.
+- **Held Packaged Kernels (`hi`):** Preserves `dpkg`-held kernel packages during `--purge`.
+- **Untracked Base Header Cleanup:** Removes `/usr/src/linux-headers-${base_kver}` during custom purges only when not owned by `dpkg` and not shared by any active, kept custom, or packaged kernel.
+- **Orphaned `/boot` Images & Symlinked Module Dirs:** Warns on `/boot/vmlinuz-*` lacking a `/lib/modules/<ver>` directory and ignores symlinks in `/lib/modules/*`.
+- **Leftover Temp/Backup Boot Files:** `_get_sorted_boot_kernels()` skips `*.tmp`, `*.tmp.*`, `*.bak`, and `*.bak.*` files.
+- **Shared Base Headers (Packaged):** Only purges base non-flavored packages (`linux-*-<base_ver>`) when no sibling flavor matching `${base_ver}-*` or `${base_ver}` remains installed.
+- **Single Kernel Environments:** Removes `.old` symlinks from `/boot` and `/` when only one valid kernel exists.
+- **Pre-Reboot Re-installation Prevention & Custom Kernel Protection:** Detects already-installed `TARGET_KVER` pending reboot (writes `/run/reboot-required` and exits cleanly) and protects the newest custom mainline kernel on disk from purging.
+- **Missing `linux-version`:** Falls back automatically to `sort -V`.
 
 ---
 
@@ -56,229 +69,197 @@ The `ubuntu_kernel_updater.sh` script is a hardened system utility designed to a
 
 ```mermaid
 graph TD
-    A[Start] --> B[Source lib/debian_sys.sh & init_debian_logging]
-    B --> C{require_root EUID == 0}
-    C -->|No| C1[Abort: Security Error]
-    C -->|Yes| D{validate_debian_os}
-    D -->|Unsupported| E[Abort: Unsupported OS]
-    D -->|Supported| F[Acquire flock /run/kernel_updater.lock]
-    F --> F1[resolve_version_sort_cmd]
-    F1 --> G{Parse CLI Arguments}
-    
-    G -->|"--help / -h"| H[Show Help & Exit]
-    
-    G -->|"--purge / --purge-list / --detect"| I[Execute Purge Logic]
-    I --> I0[Report partition status summary]
-    I0 --> I1[Query installed packaged kernels via dpkg-query]
-    I1 --> I2[Sort versions and identify LATEST_PACKAGED_KERNEL]
-    I2 --> I3[Filter out LATEST_PACKAGED_KERNEL & CURRENT_ACTIVE]
-    I3 --> I3a[Identify and protect newest custom mainline kernel on disk]
-    I3a --> I4[Scan /lib/modules/ for untracked custom mainline modules]
-    I4 --> I5{Execution Mode?}
-    I5 -->|"--purge-list"| I6[Print eligible kernels & Exit]
-    I5 -->|"--detect"| I6a[Log purge candidates & proceed to dry deployment check]
-    I5 -->|"--purge"| I7[inspect_and_wait_for_package_locks 120]
-    I7 --> I8[Calculate and log reclaimed disk space]
-    I8 --> I9[Directly rm custom files from boot/lib/usr]
-    I9 --> I10[Execute apt-get purge on old packages & autoremove]
-    I10 --> I12[harden_grub_config & update_boot_symlinks]
-    I12 --> I13[update-grub & report post-purge metrics & Exit]
-    
+    A[Start] --> B[Source lib/system.sh & init_system_logging]
+    B --> C[Parse CLI Flags: while loop & conflict checks]
+    C -->|"--help / -h"| H[Show Help & Exit]
+    C --> D{require_root EUID == 0}
+    D -->|No| D1[Abort: Security Error]
+    D -->|Yes| E{validate_debian_os auto-routes lib/debian_sys.sh}
+    E -->|Unsupported / Missing lib| E1[Abort]
+    E -->|Supported| F[verify_dependencies & 0640 log file]
+    F --> G[Acquire flock /run/kernel_updater.lock & resolve_version_sort_cmd]
+
+    G -->|"--purge / --purge-list / --detect"| I[Execute Purge Scan]
+    I --> I1[Query dpkg-query for installed & held packaged kernels]
+    I1 --> I2[Identify LATEST_PACKAGED_KERNEL, CURRENT_ACTIVE & held kernels]
+    I2 --> I3[Identify newest custom mainline kernel via usrmerge-safe check]
+    I3 --> I4[Warn on orphaned /boot/vmlinuz-* & list custom/packaged candidates]
+    I4 --> I5{Mode?}
+    I5 -->|"--purge-list or --detect+--purge*"| I6[Print summary & Exit]
+    I5 -->|"--detect (standalone)"| J[Proceed to Dry Deployment Pipeline]
+    I5 -->|"--purge"| I7[Remove custom assets & unshared base headers]
+    I7 --> I8[Lock wait & apt-get DEFAULT_APT_OPTS purge + autoremove --purge]
+    I8 --> I9[harden_grub_config, update_boot_symlinks & update-grub]
+    I9 --> I10[Report post-purge metrics & Exit]
+
     G -->|"-f / --force / Default"| J[Execute Mainline Deployment Pipeline]
-    J --> J0[inspect_and_wait_for_package_locks 120]
-    J0 --> J1[check_storage_capacity: / >= 2560MB & /boot >= 150MB]
-    J1 --> J2{Is --detect?}
-    J2 -->|Yes| J2a[Simulate deployment version check & Exit]
-    J2 -->|No| J3[Create staging sandbox & trap EXIT cleanup]
-    J3 --> J4[Detect latest stable mainline version via curl]
-    J4 --> J5{Already running target version?}
-    J5 -->|"Yes and not --force"| J6[Log & Exit]
-    J5 -->|"No or --force"| J7{Already installed on disk?}
-    J7 -->|"Yes and not --force"| J8[Log & Exit]
-    J7 -->|"No or --force"| J9[Download generic amd64 deb files]
-    J9 --> J10[Unpack deb archives into staging area]
-    J10 --> J11[Integrity checks of boot/usr directories]
-    J11 --> J12[Deploy modules to /lib and headers to /usr/src]
-    J12 --> J13[Deploy boot files atomically to /boot with .tmp]
-    J13 --> J14[depmod & dkms autoinstall if registered]
-    J14 --> J15[update-initramfs -c/-u]
-    J15 --> J16[harden_grub_config & update_boot_symlinks]
-    J16 --> J17[update-grub & report post-deployment metrics]
-    J17 --> K[End / Success Exit]
+    J --> J0[inspect_and_wait_for_package_locks 120 & check_storage_capacity]
+    J0 --> J1{Is --detect?}
+    J1 -->|No| J2[Create mktemp staging dir & trap EXIT INT TERM rollback]
+    J1 -->|Yes| J3[Probe top 10 stable candidates with PROBE_CURL_OPTS]
+    J2 --> J3
+    J3 --> J4[Select newest complete 4-deb generic set & extract exact TARGET_KVER]
+    J4 --> J5{CURRENT_KERNEL == TARGET_KVER?}
+    J5 -->|"Yes (--force)"| J5a[Refuse live overwrite & Exit]
+    J5 -->|"Yes (no --force)"| J5b[Log & Exit 0]
+    J5 -->|No| J6{Installed on disk?}
+    J6 -->|"Yes and not --force"| J6a[mark_reboot_required & Exit 0]
+    J6 -->|"No or --force"| J7{Is --detect?}
+    J7 -->|Yes| J7a[Print resolved plan, harden_grub_config detect & Exit 0]
+    J7 -->|No| J8[Download CHECKSUMS + optional CHECKSUMS.gpg]
+    J8 --> J9[Verify GPG fail-closed on BADSIG/REVKEYSIG/EXPSIG/EXPKEYSIG]
+    J9 --> J10[Download 4 exact .debs & verify SHA256 via sha256sum -c]
+    J10 --> J11[Unpack via dpkg-deb -x & validate layout]
+    J11 --> J12[Stage /lib/modules & /usr/src via .staging.$$/.bak.$$ + mv -T]
+    J12 --> J13[Atomic /boot deploy via .tmp.$$ + sync + .bak.$$ + mv -f]
+    J13 --> J14[depmod, conditional dkms autoinstall & backed-up update-initramfs]
+    J14 --> J15[harden_grub_config, update_boot_symlinks, update-grub & mark_reboot_required]
+    J15 --> J16[DEPLOY_COMMITTED=true, discard backups & report metrics]
 ```
 
 ### Data Sequencing (Mainline Pipeline)
-1. **Scraping Phase:** Slices the HTML payload of `kernel.ubuntu.com/mainline/` -> Parses tags into version strings (`vX.Y.Z`) -> Sorts to locate the highest stable tag.
-2. **Download Phase:** Queries the specific architecture folder -> Selects 4 essential files (`linux-image-*`, `linux-modules-*`, `linux-headers-*_all`, `linux-headers-*-generic`) -> Saves to staging sandbox.
-3. **Extraction & Move Phase:** Unpacks archives in temporary sandbox -> Validates the directory structures -> Syncs files into system production pathways -> Runs `depmod` and `update-initramfs` -> Updates GRUB configuration.
+1. **Candidate Resolution Phase:** Fetches `https://kernel.ubuntu.com/mainline/` -> Sorts up to 10 newest non-RC tags descending -> Probes `${candidate}/amd64/` -> Selects the newest release containing the exact 4 generic `.deb` files -> Extracts `TARGET_KVER` and `TARGET_BASE`.
+2. **Download & Verification Phase:** Downloads `CHECKSUMS` (and `CHECKSUMS.gpg` if available), verifies GPG fail-closed on bad/expired/revoked signatures, downloads the 4 exact `.deb` files (no `-C -`), validates 64-hex-digit digests, and runs `sha256sum -c`.
+3. **Staged Deploy & Commit Phase:** Unpacks in staging -> Deploys modules, headers, and `/boot` images with `.staging.$$`/`.tmp.$$` and `.bak.$$` backups -> Runs `depmod`, optional `dkms autoinstall`, `update-initramfs`, `harden_grub_config`, `update_boot_symlinks`, `update-grub`, and `mark_reboot_required` -> Commits and cleans backups.
 
 ---
 
 ## 4. Dependencies
 
-The script relies on standard utilities found on modern Ubuntu/Debian server environments along with the shared foundation library.
+### Shared Foundation Libraries
+- **[`lib/system.sh`](lib/system.sh):** Universal Linux foundation layer (`init_system_logging`, `require_root`, `verify_dependencies`, `validate_debian_os`, `check_storage_capacity`, `get_lock_pids`, `get_active_pkg_managers`, `update_link`, `harden_grub_config`).
+- **[`lib/debian_sys.sh`](lib/debian_sys.sh):** Debian/Ubuntu domain layer auto-loaded by `validate_debian_os` (`resolve_version_sort_cmd`, `inspect_and_wait_for_package_locks`, `_get_sorted_boot_kernels`, `update_boot_symlinks`, `DEFAULT_APT_OPTS`, `check_system_reboot_status`).
 
-### Shared Foundation Library
-- **[`lib/debian_sys.sh`](lib/debian_sys.sh):** Enterprise Debian/Ubuntu common library providing unified logging, root privilege enforcement, OS validation, version sort detection, storage capacity auditing, 4-point APT/dpkg transaction lock inspection, GRUB recovery hardening, and boot symlink updates. (Searches local `./lib/debian_sys.sh` with fallback to `/opt/scripts/lib/debian_sys.sh`).
+### System Utilities (verified upfront via `verify_dependencies`)
+- **`curl`**, **`dpkg-deb`**, **`dpkg-query`**, **`sha256sum`**, **`awk`**, **`depmod`**, **`update-initramfs`**, **`update-grub`**.
 
-### System Utilities
-- **`bash` (>= 4.0):** Execution shell.
-- **`curl`:** HTTPS requests for version querying and binary downloads.
-- **`dpkg-deb`:** Tool used to unpack package archives without installing them via `dpkg`.
-- **`dpkg-query`:** Used to verify package ownership and sizes.
-- **`awk` / `sed` / `grep`:** Text processing and metadata matching.
-- **`df`:** Filesystem capacity verification for `/` and `/boot`.
-- **`uname`:** Booted kernel version query (`uname -r`).
-- **`fuser` / `lsof` (Optional, from `psmisc` / `lsof`):** Package manager lock holder PID auditing.
-- **`linux-version` (Optional, from `linux-base`):** Standard kernel version sorting (falls back to `sort -V`).
-- **`dkms` (Optional):** Dynamic Kernel Module Support auto-installer.
-- **`depmod` / `update-initramfs` / `update-grub`:** Bootloader and kernel mapping integration.
+### Additional / Optional Utilities
+- **`bash` (>= 4.0)**, **`sed`**, **`grep`**, **`df`**, **`uname`**, **`sync`**, **`install`**, **`flock`**.
+- **`gpg` (Optional):** Verifies `CHECKSUMS.gpg` when installed (fails closed on invalid signatures; warns on `NO_PUBKEY`).
+- **`fuser` / `lsof` (Optional):** Package manager lock holder PID auditing.
+- **`linux-version` (Optional):** Debian kernel version sorting (falls back to `sort -V`).
+- **`dkms` (Optional):** Out-of-tree module auto-installer.
 
 ---
 
 ## 5. Security Assessment
 
-### Encryption in Transit
-All outgoing HTTP connections made by the script to scrape metadata or retrieve Debian archives (`.deb` files) are strictly routed over **HTTPS** (TLS 1.2/1.3) using `curl -sSf`. This prevents man-in-the-middle (MITM) attacks and payload tampering during download.
+### Encryption & Integrity Verification
+- All outgoing requests use **HTTPS** via `curl -sSf`.
+- Every downloaded `.deb` is verified against the `# Checksums-Sha256:` block in `${BASE_URL}/CHECKSUMS` using `sha256sum -c` (requiring exact filename match and 64-hex-digit digest) before `dpkg-deb -x` runs.
+- `CHECKSUMS.gpg` verification is fail-closed on `BADSIG`, `REVKEYSIG`, `EXPSIG`, `EXPKEYSIG`, or unexpected errors (even when `NO_PUBKEY` also appears); warns-and-continues only on `NO_PUBKEY` alone.
 
-### Secret Management
-The script does not store, request, or handle any secrets, api keys, or system credentials.
+### Log & File Permissions
+- Runs with `umask 022` and creates/enforces `0640` permissions on `/var/log/kernel_updater.log`.
+- No secrets, API keys, or credentials are stored or handled.
 
 ### Authentication & Privilege Model
-- **Root Context requirement:** Since it manages kernel deployments and configures system boot sequences (GRUB), the script runs strictly under a root context (`EUID == 0`). 
-- **Non-Privileged Restriction:** If executed by a standard unprivileged user, the script immediately prints a Security Error and exits with status code `1`, preventing unauthorized system configuration tampering.
+- Requires `EUID == 0` via `require_root`; non-root callers exit immediately with status `1`.
+- Recommended ownership/permissions:
+  ```bash
+  sudo chown root:root /opt/scripts/ubuntu_kernel_updater.sh
+  sudo chmod 700 /opt/scripts/ubuntu_kernel_updater.sh
+  ```
 
-### RBAC (Role-Based Access Control)
-System administrators should manage execution privileges of this script using standard Linux permissions and file ownership:
-```bash
-sudo chown root:root /opt/scripts/ubuntu_kernel_updater.sh
-sudo chmod 700 /opt/scripts/ubuntu_kernel_updater.sh
-```
-This ensures that only the root user can read or execute the tool.
-
-### Kernel Preservation and Anti-Accidental Deletion Guarantees
-To ensure that the script never leaves a system in an unbootable state, multiple defensive preservation policies are mathematically and logically enforced during purge sweeps:
-1. **Active Kernel Safeguard**: The script queries `uname -r` at startup and strictly validates that it resolves to a non-empty string. If this verification fails, execution is aborted immediately. The active booted kernel (`CURRENT_ACTIVE`) is explicitly skipped and protected during both custom file removals and package purging.
-2. **Packaged Fallback Safeguard**: The package purge routine dynamically identifies the latest official packaged distribution kernel (`LATEST_PACKAGED_KERNEL`) and protects it from purging. This guarantees that at least one official distribution kernel remains on disk as a failsafe boot option.
-3. **Mainline Preservation Safeguard**: During custom kernel sweeps, the script identifies the newest custom mainline kernel version (`latest_custom_kernel`) and protects it from purging, preserving newly installed kernels that are pending reboot.
-4. **Single-Kernel Fail-Safe**: If there is only one kernel installed on the system, the logic will match it against the active kernel and latest package/mainline rules, setting `FOUND_ANY=false`. The script will output a safe status log and exit cleanly without executing any file removals or package purges. It is logically impossible to leave the system with zero kernels.
+### Kernel Preservation Guarantees
+1. **Active Kernel Safeguard:** Refuses purging `CURRENT_ACTIVE` (`uname -r`) and refuses overwriting its live `/lib/modules/${CURRENT_ACTIVE}` tree even with `--force`.
+2. **Packaged Fallback Safeguard:** Protects `LATEST_PACKAGED_KERNEL` and detects packaged module dirs under both `/usr/lib/modules/<ver>` and `/lib/modules/<ver>`.
+3. **Held Package Safeguard:** Preserves `dpkg`-held (`hi`) packaged kernels.
+4. **Newest Custom Kernel Safeguard:** Preserves `latest_custom_kernel` pending reboot.
+5. **Single-Kernel Fail-Safe:** Exits safely with `FOUND_ANY=false` if no redundant kernels exist.
 
 ---
 
-## 6. Code Quality Assessment and Review
+## 6. Code Quality Assessment and Linting
 
 ### Linting
-The script is fully compliant with POSIX/Bash coding standards and passes **ShellCheck** with zero errors or warnings:
+Passes **ShellCheck** cleanly across the script and both sourced libraries:
 ```bash
-shellcheck /opt/scripts/ubuntu_kernel_updater.sh
+/var/opt/tools/shellcheck -s bash -x /opt/scripts/ubuntu_kernel_updater.sh /opt/scripts/ubuntu_upgrade.sh /opt/scripts/lib/system.sh /opt/scripts/lib/debian_sys.sh
 ```
 
-### Key Coding Safeguards Implemented
-- **`set -euo pipefail`:**
-  - `-e` (Exit immediately if a command exits with a non-zero status).
-  - `-u` (Treat unset variables as an error when expanding).
-  - `-o pipefail` (Pipeline returns the exit status of the last command to exit with a non-zero status).
-- **Directory Traps:** Staging sandboxes are allocated using `mktemp -d`. An `EXIT` signal trap is registered early to guarantee that directory cleanups (`rm -rf`) are always executed upon script termination, regardless of whether it exits normally, crashes, or is terminated by the user (`Ctrl+C`).
-- **Strict Version Pattern Validation (Regex)**: During purging operations, the script validates custom version strings using a strict regular expression pattern (`[[ "$kver" =~ ^[0-9][0-9a-zA-Z.-]+$ ]]`). This enforces that only well-formed kernel version names (starting with a digit and containing only alphanumeric characters, dots, and hyphens) can be processed, completely preventing directory traversal (`..`), spaces, or wildcard (`*`) expansions from triggering accidental deletions in `/boot`, `/lib/modules`, and `/usr/src`.
+### Key Coding Safeguards
+- **`set -euo pipefail` + `umask 022`:** Enforced in the entry script (libraries do not mutate caller options).
+- **Signal Traps & Rollback:** `EXIT`, `INT`, and `TERM` trap rolls back incomplete deployments, restores `.bak.$$` backups, cleans staging/temp files, and repairs boot symlinks.
+- **Strict Version Regex:** Custom purges enforce `[ "${#kver}" -gt 6 ] && [[ "$kver" =~ ^[0-9][0-9a-zA-Z.-]+$ ]]` (and the same check on `base_kver`) prior to deletion.
+- **Strict CLI Parsing:** `while` loop supports compatible combinations (e.g., `--detect --force`), rejects unknown/extra arguments, and rejects conflicting `--purge` + `--purge-list`.
 
 ---
 
 ## 7. Command Line Arguments
 
-| Option | Long Option | Description | Type | Default |
-| :--- | :--- | :--- | :--- | :--- |
-| `-h` | `--help` | Renders the usage matrix and exits. | Boolean | `false` |
-| `-f` | `--force` | Force re-download and re-verification of the latest upstream kernel even if it matches the active runtime version, and bypass pre-flight storage capacity warnings on `/` and `/boot`. | Boolean | `false` |
-| N/A | `--purge-list` | Scans the system and securely displays older custom mainline kernels and older packaged distribution kernels eligible for removal. | Boolean | `false` |
-| N/A | `--purge` | Safely purges redundant older custom mainline kernels and older packaged distribution kernels while preserving the currently active kernel and the newest packaged distribution fallback. | Boolean | `false` |
-| N/A | `--detect` | Dry-run audit mode: Scans system and prints all actions (purges, lock inspections, storage audits, and deployment steps) that would be performed without executing writes or deletions. | Boolean | `false` |
+| Option | Long Option | Description | Default |
+| :--- | :--- | :--- | :--- |
+| `-h` | `--help` | Renders the usage matrix and exits. | `false` |
+| `-f` | `--force` | Force re-download, unpack, and reinstall of a non-active kernel already on disk, or bypass pre-flight storage capacity warnings. Refuses overwriting the currently running kernel's live `/lib/modules` tree. | `false` |
+| N/A | `--purge-list` | Scans and displays older custom mainline and packaged distribution kernels eligible for removal. | `false` |
+| N/A | `--purge` | Safely purges redundant older custom mainline kernels (plus unshared untracked base header dirs) and older non-held packaged distribution kernels, preserving active, newest packaged fallback, and newest custom kernels. | `false` |
+| N/A | `--detect` | Dry-run audit mode: scans purge candidates, checks locks/storage/GRUB, probes upstream availability, and prints exact actions without writes or deletions. | `false` |
+
+Compatible flags may be combined (e.g., `--detect --force`, `--detect --purge-list`). `--purge-list` and `--purge` are mutually exclusive.
+
+### Optional Environment Variables (GRUB Hardening)
+- `GRUB_REMOVE_QUIET=true` — Remove `quiet` from `GRUB_CMDLINE_LINUX_DEFAULT` (default: `false`).
+- `GRUB_FORCE_NOMODESET=true` — Add `nomodeset` to `GRUB_CMDLINE_LINUX_DEFAULT` (default: `false`).
 
 ---
 
 ## 8. Detailed Operational Examples
 
-### Example 1: Querying Eligible Kernels for Purging (`--purge-list`)
-Use this command to safely check what kernels will be removed before executing the actual purge.
-
-#### Command
+### Example 1: Querying Eligible Kernels (`--purge-list`)
 ```bash
 sudo /opt/scripts/ubuntu_kernel_updater.sh --purge-list
 ```
 
-#### Sample Output
-```
-[+] 2026-06-17 21:52:36 : Scanning system for custom mainline and packaged distribution kernel instances...
-[!] 2026-06-17 21:52:36 : ELIGIBLE FOR PURGE: Custom Kernel [ 6.5.0-27-generic ]
-[!] 2026-06-17 21:52:36 : ELIGIBLE FOR PURGE: Packaged Kernel [ 6.8.0-120-generic ]
-```
-
----
-
-### Example 2: Performing Kernel Purge Execution (`--purge`)
-Executes the deletion of custom files and package purges non-interactively.
-
-#### Command
+### Example 2: Purging Obsolete Kernels (`--purge`)
 ```bash
 sudo /opt/scripts/ubuntu_kernel_updater.sh --purge
 ```
 
-#### Sample Output
-```
-[+] 2026-06-17 21:53:10 : Scanning system for custom mainline and packaged distribution kernel instances...
-[+] 2026-06-17 21:53:10 : This purge will reclaim approximately 412 MB of disk space.
-[!] 2026-06-17 21:53:10 : Crucial Step: Purging packaged kernel packages: linux-headers-6.8.0-120-generic linux-image-6.8.0-120-generic linux-modules-6.8.0-120-generic linux-modules-extra-6.8.0-120-generic linux-headers-6.8.0-120
-(Reading database ... 281940 files and directories currently installed.)
-Removing linux-headers-6.8.0-120-generic (6.8.0-120.120) ...
-Removing linux-image-6.8.0-120-generic (6.8.0-120.120) ...
-Purging configuration files for linux-image-6.8.0-120-generic (6.8.0-120.120) ...
-...
-[+] 2026-06-17 21:53:45 : Running autoremove to clean up unused dependencies...
-[+] 2026-06-17 21:53:50 : Rebuilding system bootloader layout configuration maps...
-Generating grub configuration file ...
-Found linux image: /boot/vmlinuz-7.1.0-070100-generic
-Found initrd image: /boot/initrd.img-7.1.0-070100-generic
-Found linux image: /boot/vmlinuz-6.8.0-124-generic
-Found initrd image: /boot/initrd.img-6.8.0-124-generic
-done
-==========================================================================
-[+] 2026-06-17 21:54:02 : Selected custom and packaged kernel configurations successfully purged!
-==========================================================================
-```
-
----
-
 ### Example 3: Upstream Stable Kernel Check and Deployment (Default)
-Queries the remote repository and installs the newest stable kernel if it is newer than the booted kernel.
-
-#### Command
 ```bash
 sudo /opt/scripts/ubuntu_kernel_updater.sh
 ```
 
-#### Sample Output (Up-to-Date System)
-```
-[+] 2026-06-17 21:55:01 : Initializing hardened kernel deployment pipeline...
-[+] 2026-06-17 21:55:01 : Auto-detecting latest stable upstream kernel...
-[+] 2026-06-17 21:55:02 : Latest stable version detected: v7.1.0
-[!] 2026-06-17 21:55:02 : System is already running 7.1.0-070100-generic. Aborting safely.
-```
-
----
-
-### Example 4: Dry-Run Mode Option (`--detect`)
-Scans the system and lists all actions (purges and/or deployments) that would be performed, without executing any writes or deletions.
-
-#### Command
+### Example 4: Dry-Run Mode (`--detect`)
 ```bash
 sudo /opt/scripts/ubuntu_kernel_updater.sh --detect
 ```
 
-#### Sample Output
-```
-[+] 2026-06-22 14:37:40 : [DETECT] Scanning system for custom mainline and packaged distribution kernel instances...
-[+] 2026-06-22 14:37:40 : [DETECT] No redundant custom or packaged kernels detected for purging.
-[+] 2026-06-22 14:37:40 : [DETECT] Initializing dry mainline kernel deployment pipeline...
-[+] 2026-06-22 14:37:40 : Auto-detecting latest stable upstream kernel...
-[+] 2026-06-22 14:37:42 : Latest stable version detected: v7.1.1
-[+] 2026-06-22 14:37:42 : [DETECT] System is already running 7.1.1-070101-generic. No deployment would be performed.
+Sample output:
+```text
+[+] [2026-12-20 16:20:01] Current filesystem metrics:
+[+] [2026-12-20 16:20:01]   -> Root (/) : / (104G free / 26% used)
+[+] [2026-12-20 16:20:01]   -> Boot     : / (104G free / 26% used)
+[+] [2026-12-20 16:20:01] [DETECT] Scanning system for custom mainline and packaged distribution kernel instances...
+[+] [2026-12-20 16:20:02] [DETECT] Would purge custom kernel components for version: 6.8.0-155-generic
+[+] [2026-12-20 16:20:02] [DETECT] Verifying bootloader configurations for recovery safety...
+[+] [2026-12-20 16:20:02] [DETECT] Would update system boot symlinks
+[+] [2026-12-20 16:20:02] [DETECT] Would rebuild system bootloader layout configuration maps (update-grub)
+[+] [2026-12-20 16:20:02] [DETECT] Initializing dry mainline kernel deployment pipeline...
+[+] [2026-12-20 16:20:02] Inspecting APT/dpkg transaction locks and active package managers...
+[+] [2026-12-20 16:20:02] No active transaction locks detected. Package manager locks are clear.
+[+] [2026-12-20 16:20:02] Filesystem capacity metrics:
+[+] [2026-12-20 16:20:02]   -> Root (/) : / (106234M free / 26% used) (free: 106234 MB, recommended >= 2560 MB)
+[+] [2026-12-20 16:20:02]   -> Boot     : / (106234M free / 26% used) (free: 106234 MB, recommended >= 150 MB)
+[+] [2026-12-20 16:20:02] Storage capacity check passed. Filesystems have sufficient headroom.
+[+] [2026-12-20 16:20:02] Auto-detecting latest stable upstream kernel...
+[+] [2026-12-20 16:20:04] Latest stable version detected: v7.4 (target ABI: 7.4.0-070400-generic)
+[+] [2026-12-20 16:20:04] [DETECT] Resolved remote asset registry matrix at https://kernel.ubuntu.com/mainline/v7.4/amd64...
+[+] [2026-12-20 16:20:04] [DETECT] Would download core components:
+[+] [2026-12-20 16:20:04] [DETECT]   -> linux-image-unsigned-7.4.0-070400-generic_7.4.0-070400.202612202132_amd64.deb
+[+] [2026-12-20 16:20:04] [DETECT]   -> linux-modules-7.4.0-070400-generic_7.4.0-070400.202612202132_amd64.deb
+[+] [2026-12-20 16:20:04] [DETECT]   -> linux-headers-7.4.0-070400-generic_7.4.0-070400.202612202132_amd64.deb
+[+] [2026-12-20 16:20:04] [DETECT]   -> linux-headers-7.4.0-070400_7.4.0-070400.202612202132_all.deb
+[+] [2026-12-20 16:20:04] [DETECT] Would verify SHA256 checksums from https://kernel.ubuntu.com/mainline/v7.4/amd64/CHECKSUMS
+[+] [2026-12-20 16:20:04] [DETECT] Would unpack architectures into a temporary secure staging workspace.
+[+] [2026-12-20 16:20:04] [DETECT] Would deploy system modules to: /lib/modules/7.4.0-070400-generic
+[+] [2026-12-20 16:20:04] [DETECT] Would deploy development headers to: /usr/src/linux-headers-7.4.0-070400 and /usr/src/linux-headers-7.4.0-070400-generic
+[+] [2026-12-20 16:20:04] [DETECT] Would atomically deploy kernel images to: /boot
+[+] [2026-12-20 16:20:04] [DETECT] Would run depmod -a 7.4.0-070400-generic to rebuild hardware module maps.
+[+] [2026-12-20 16:20:04] [DETECT] Would run dkms autoinstall (if DKMS is registered)
+[+] [2026-12-20 16:20:04] [DETECT] Would compile initial RAM disk boot environment for version: 7.4.0-070400-generic
+[+] [2026-12-20 16:20:04] [DETECT] Verifying bootloader configurations for recovery safety...
+[+] [2026-12-20 16:20:04] [DETECT] Would update system boot symlinks (/boot/vmlinuz -> vmlinuz-7.4.0-070400-generic, etc.)
+[+] [2026-12-20 16:20:04] [DETECT] Would update GRUB boot options (update-grub)
 ```
