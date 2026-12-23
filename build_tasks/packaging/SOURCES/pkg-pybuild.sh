@@ -191,24 +191,19 @@ case "$SUBCMD" in
       fi
     else
       echo "==> Installing wheel '${WHEEL_FILE}' into '${BUILDROOT}' (prefix: '${PREFIX}')..."
-      _pip_compile_arg=""
-      if [ "$PY_ISOLATED" = "1" ] || [ "$PREFIX" != "/usr" ]; then
-        _pip_compile_arg="--no-compile"
-      fi
       "$PYTHON_BIN" -m pip install "$WHEEL_FILE" \
         --root "$BUILDROOT" \
         --prefix "$PREFIX" \
         --no-deps --no-index --no-build-isolation \
-        --ignore-installed --no-warn-script-location ${_pip_compile_arg}
+        --ignore-installed --no-warn-script-location --no-compile
     fi
 
-    # 1b. Byte-compile non-/usr trees (brp-python-bytecompile only compiles /usr/lib*/python*)
-    if [ "$IS_BUNDLED" = "1" ] || [ "$PY_ISOLATED" = "1" ] || [ "$PREFIX" != "/usr" ]; then
-      echo "==> Compiling bytecode under '${PREFIX}' with stripped buildroot prefix..."
-      while IFS= read -r -d '' _sp; do
-        "$PYTHON_BIN" -m compileall -q -f -s "$BUILDROOT" -o 0 -o 1 "$_sp"
-      done < <(find "${BUILDROOT}${PREFIX}" -type d -name site-packages -print0)
-    fi
+    # 1b. Byte-compile installed site-packages with stripped buildroot prefix
+    # (prevents buildroot leaks in %check and covers trees skipped by brp-python-bytecompile)
+    echo "==> Compiling bytecode under '${PREFIX}' with stripped buildroot prefix..."
+    while IFS= read -r -d '' _sp; do
+      "$PYTHON_BIN" -m compileall -q -f -s "$BUILDROOT" -o 0 -o 1 "$_sp"
+    done < <(find "${BUILDROOT}${PREFIX}" -type d -name site-packages -print0)
 
     # 1. Strip build-host metadata artifacts & stamp INSTALLER=rpm cleanly
     find "$BUILDROOT" -name INSTALLER -exec sh -c 'printf "rpm\n" > "$1"' _ {} \;

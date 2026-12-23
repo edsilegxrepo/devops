@@ -228,6 +228,7 @@ flowchart TD
 | [`SOURCES/pkg-pyverify.sh`](./SOURCES/pkg-pyverify.sh) | Verification Script | Buildroot hygiene & import verifier | Validates absent `direct_url.json`/`REQUESTED`/buildroot leaks in `.dist-info` & `.pyc` `co_filename`, rejects `.so` in pure packages, and smoke-imports modules cleanly from `/`. |
 | [`SOURCES/pkg-pymatrix.sh`](./SOURCES/pkg-pymatrix.sh) | Runner Script | Multi-version Python build orchestrator | Iterates `rpmbuild -ba` sequentially over Python versions (e.g., `3.13 3.14 3.15`) with optional `--isolated`, `--py-prefix`, and `--rpmbuild-flags`. |
 | [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | CLI Helper Script | Python spec & daemon scaffold generator | Inspects source archives with `pkg-pydeps.py --mode spec-preview`, auto-populates toggles & native deps, renders `pkg-python-template-xg.spec`, syncs helpers, and runs `rpmlint`. |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector (`Source93`) | Active when `use_crypto 1` and `is_pure_python 0`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
 | [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Cleanup Script | Isolated ELF strip helper (`Source98`) | Strips ELF shared objects (`*.so*`) cleanly inside `%{python3_sitearch}` or bundled `/opt/<app>` when `use_iso_deps 1` and `is_pure_python 0`. |
 | [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF RPATH/ldd verifier (`Source99`) | Audits `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, forbidden SONAMEs, and hermetic `ldd` resolution when `use_iso_deps 1` and `is_pure_python 0`. |
 | [`SOURCES/template.*`](./SOURCES/template.service) | Daemon Templates | Systemd service, sysusers, tmpfiles & `.env` | Reused verbatim via `Source20`–`Source23` (`%py_install_daemon`, `%py_files_daemon`, `%py_systemd_scriptlets`). |
@@ -566,6 +567,7 @@ Set above `%py_init` (most can also be overridden on CLI via `--define "<key> <v
 %global use_rust             0         # 1 = require cargo/rustc & wire RUSTFLAGS
 %global allow_isolated_build 0         # 0 = strict offline --no-build-isolation; 1 = wheelhouse or /tmp venv
 %global use_iso_deps         0         # 1 = link against /opt/lib/<dep> C libraries (+ pkg-isostrip/checkiso)
+%global use_crypto           0         # 1 = include crypto-common.inc (archful only; aws-lc, openssl, openssl-cs soname 41)
 %global use_ldflags_strip    0         # 1 = prepend -Wl,-s when use_iso_deps = 1
 %global use_bsymbolic        0         # 1 = prepend -Wl,-Bsymbolic when use_iso_deps = 1
 %global clean_c_sources      1         # 1 = delete *.c/*.pyx from site-packages and prune RECORD
@@ -588,6 +590,7 @@ Optional overrides read by `python-common.inc`:
 | `libdep{1,2}` / `libpkg{1,2}` / `iso_extra_*` | `%{nil}` | Isolated `/opt/lib/<dep>` library dirs and `pkg-config` names when `use_iso_deps 1`. |
 | `iso_forbidden_needed` / `iso_check_stems` | `%{nil}` | Passed to `pkg-checkiso.sh --forbidden` and `--stems`. |
 | `libsoname_regex` | `%{nil}` | Appended to `__requires_exclude` to mask isolated SONAMEs from RPM auto-requires. |
+| `crypto_lib` / `crypto_soname` / `crypto_pc` | `aws-lc` / `41` (`openssl-cs`) / `openssl41` | Active when `use_crypto 1` and `is_pure_python 0` (setting `use_crypto 1` with `is_pure_python 1` errors). Appends `crypto_soname_regex` to `__requires_exclude` **after** `%py_init`. |
 
 ### [`pkg-pydeps.py`](./SOURCES/pkg-pydeps.py) CLI Options
 

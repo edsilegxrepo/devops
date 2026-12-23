@@ -14,6 +14,8 @@
 #        use_iso_deps:  1 = link against dependent isolated libraries under %%{srcbase}
 #                           (configure libdep1/libpkg1, optional libdep2/libpkg2,
 #                            iso_extra_deps, iso_forbidden_needed, iso_check_stems)
+#        use_crypto:    1 = enable multi-backend crypto_lib selector via crypto-common.inc
+#                           (aws-lc default, openssl OS 3.5.x, openssl-cs /opt/lib/openssl soname 41)
 #        use_bsymbolic:   1 = pass -Wl,-Bsymbolic (opt-in; keep 0 for C++ RTTI/interposition)
 #        with_static:     1 = package static archives (*.a) in -devel
 #        with_docs:       1 = build and package -doc subpackage (set doc_pkg_files)
@@ -23,6 +25,12 @@
 #   3. Set libsoname_regex to exclude this package's own isolated SONAMEs (when
 #      shipping binaries) AND any use_iso_deps dependent SONAMEs from RPM auto-requires.
 #   4. Replace all <placeholder> tags and place upstream archive in SOURCES/.
+#
+# CRYPTO BUILD EXAMPLES (when use_crypto = 1):
+#   rpmbuild -ba SPECS/<name>-xg.spec                                           # aws-lc (default)
+#   rpmbuild -ba --define 'crypto_lib openssl' SPECS/<name>-xg.spec             # OS OpenSSL 3.5.x
+#   rpmbuild -ba --define 'crypto_lib openssl-cs' SPECS/<name>-xg.spec          # /opt/lib/openssl (soname 41)
+#   rpmbuild -ba --define 'crypto_lib openssl-cs' --define 'crypto_pc openssl' SPECS/<name>-xg.spec
 #
 # ISOLATION ARCHITECTURE:
 #   - Includes %%{_sourcedir}/iso-common.inc (which loads %%{_sysconfdir}/rpm/includes/macros-cs.inc):
@@ -48,6 +56,7 @@
 %global has_bins        1
 %global has_mans        1
 %global use_iso_deps    0
+%global use_crypto      0
 %global use_bsymbolic   0
 %global with_static     0
 %global with_docs       0
@@ -97,6 +106,29 @@
 # Optional space-separated SONAME stems checked against OS leaks (e.g. "libssl libcrypto" for aws-lc)
 %global iso_check_stems %{nil}
 
+# Opt-in multi-backend crypto selector (aws-lc default, openssl OS 3.5.x, openssl-cs soname 41)
+%if %{use_crypto}
+%include %{_sourcedir}/crypto-common.inc
+%if %{crypto_is_iso}
+%global use_iso_deps         1
+%global iso_extra_deps       %{?iso_extra_deps} %{crypto_dep}
+%global iso_extra_pkgs       %{?iso_extra_pkgs} %{crypto_pc}
+%endif
+%if "%{?crypto_forbidden_needed}" != ""
+%if "%{?iso_forbidden_needed}" != ""
+%global iso_forbidden_needed %{iso_forbidden_needed}|%{crypto_forbidden_needed}
+%else
+%global iso_forbidden_needed %{crypto_forbidden_needed}
+%endif
+%endif
+%if "%{?crypto_check_stems}" != ""
+%global iso_check_stems      %{?iso_check_stems} %{crypto_check_stems}
+%endif
+%if "%{?crypto_soname_regex}" != ""
+%global __requires_exclude   %{?__requires_exclude:%{__requires_exclude}|}^%{crypto_soname_regex}
+%endif
+%endif
+
 # Package Metadata
 Name:           %{srcname}%{_suffix}
 Version:        <version>
@@ -106,6 +138,9 @@ Group:          System Environment/Libraries
 License:        <license>
 URL:            <url>
 Source0:        %{srcname}-%{version}.tar.gz
+%if %{use_crypto}
+Source96:       crypto-common.inc
+%endif
 Source97:       iso-common.inc
 Source98:       pkg-isostrip.sh
 Source99:       pkg-checkiso.sh
@@ -126,6 +161,9 @@ BuildRequires:  %{libdep1}%{_suffix}-devel
 BuildRequires:  %{libdep2}%{_suffix}-devel
 %endif
 %endif
+%if %{use_crypto}
+%crypto_buildrequires
+%endif
 
 %if %{is_library}
 Requires:       %{name}-libs%{?_isa} = %{version}-%{release}
@@ -137,6 +175,9 @@ Requires:       %{libdep1}%{_suffix}-libs%{?_isa}
 %if "%{?libdep2}" != ""
 Requires:       %{libdep2}%{_suffix}-libs%{?_isa}
 %endif
+%endif
+%if %{use_crypto} && ! %{is_library}
+%crypto_requires
 %endif
 
 %description
@@ -153,6 +194,9 @@ Requires:       %{libdep1}%{_suffix}-libs%{?_isa}
 %if "%{?libdep2}" != ""
 Requires:       %{libdep2}%{_suffix}-libs%{?_isa}
 %endif
+%endif
+%if %{use_crypto}
+%crypto_requires
 %endif
 
 %description libs

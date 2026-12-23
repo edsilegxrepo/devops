@@ -707,7 +707,7 @@ Key isolation macros and variables in [`pkg-c-isolation-template-xg.spec`](./SPE
 | :--- | :--- |
 | `srcname` / `srcprefix` / `_prefix` | Sets `Name: %{srcname}%{_suffix}` (`<name>-cs`) and redirects `%{_prefix}`, `%{_bindir}`, `%{_libdir}`, `%{_includedir}`, and `%{_mandir}` into `/opt/lib/<name>`. Host tool paths defined below `%define _prefix %{srcprefix}` (such as `%{__python3}`) must use `%{_prefix_sys}/bin/...`. |
 | `__provides_exclude_from` | Set to `^%{srcprefix}/.*$` so isolated `.so` and `.pc` files never advertise system `Provides:` or collide with OS packages. |
-| `libsoname_regex` / `__requires_exclude` | Excludes own isolated SONAMEs (when shipping binaries) and dependent isolated SONAMEs (e.g. `libevent.*\.so.*\|libssl36\.so.*\|libcrypto36\.so.*`) from RPM auto-requires; automatically excludes `pkgconfig(%{srcname}.*)` when `is_library = 1`. |
+| `libsoname_regex` / `__requires_exclude` | Excludes own isolated SONAMEs (when shipping binaries) and dependent isolated SONAMEs (e.g. `libevent.*\.so.*\|libssl41\.so.*\|libcrypto41\.so.*`) from RPM auto-requires; automatically excludes `pkgconfig(%{srcname}.*)` when `is_library = 1`. |
 | `libdep{1..3}`/`libpkg{1..3}`, `iso_extra_deps`, `iso_extra_pkgs` | Used by `%iso_setup_env`, `BuildRequires`/`Requires`, and `%iso_check_elf` to configure `PKG_CONFIG_PATH`, `ISO_CFLAGS`, `ISO_INCS`, `ISO_LIBS`, `ISO_LDPATH`, and `-Wl,-rpath` / `-Wl,-rpath-link` into `%{srcbase}/<dep>/%{_lib}`. |
 | `iso_forbidden_needed` / `iso_check_stems` | `iso_forbidden_needed` sets an optional `grep -Eq` regex checked against direct `DT_NEEDED` entries during `%check` (e.g. `libssl\.so\.[0-9]+\|libcrypto\.so\.[0-9]+`). `iso_check_stems` adds explicit library stems (e.g. `libssl libcrypto`) passed via `--stems` to `pkg-checkiso.sh` when an isolated dependency uses a distinct SONAME stem like `aws-lc` (`libssl-awslc.so.1`). |
 | `__brp_check_rpaths` (`QA_RPATHS=0x0002`) | Configured in `iso-common.inc`; allows non-standard `/opt/lib/*` RPATHs (`0x0002`) in `/usr/lib/rpm/check-rpaths` while keeping relative (`0x0004`), `$ORIGIN`-order (`0x0008`), empty (`0x0010`), and `..` (`0x0020`) RPATHs fatal, backed by `pkg-checkiso.sh`'s `${srcbase}/` + `$ORIGIN` allowlist check. |
@@ -1144,7 +1144,7 @@ When packaging a dynamic C/C++ library or binary that must coexist alongside sys
 
    %global libdep1         aws-lc
    %global libpkg1         aws-lc
-   %global iso_forbidden_needed libssl\.so\.[0-9]+|libcrypto\.so\.[0-9]+|libssl36\.so.*|libcrypto36\.so.*
+   %global iso_forbidden_needed libssl\.so\.[0-9]+|libcrypto\.so\.[0-9]+|libssl41\.so.*|libcrypto41\.so.*
    %global iso_check_stems libssl libcrypto
    ```
    > **Versioned `.pc` Tip**: If upstream `configure` hardcodes `pkg-config --libs openssl` while the isolated package ships `aws-lc.pc`, symlink `.iso_pkgconfig/openssl.pc -> %{srcbase}/%{libdep1}/%{_lib}/pkgconfig/%{libpkg1}.pc` and prepend `$(pwd)/.iso_pkgconfig:` to `PKG_CONFIG_PATH` before `%configure`.

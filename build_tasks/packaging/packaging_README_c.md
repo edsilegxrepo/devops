@@ -187,6 +187,7 @@ flowchart TD
 | [`packaging_README_c.md`](./packaging_README_c.md) | Documentation | Master C/C++ packaging guide | Documents `/opt/lib/<name>` isolation, `iso-common.inc`, `pkg-isostrip.sh`, `pkg-checkiso.sh`, `pkg-apxs.sh`, toggles, security audits, and end-to-end scenarios. |
 | [`SPECS/pkg-c-isolation-template-xg.spec`](./SPECS/pkg-c-isolation-template-xg.spec) | Spec Template | Master isolated C/C++ RPM spec | Autotools-based isolated template supporting library (`-libs`/`-devel`) and consumer binary modes, dependent `/opt/lib` chaining, docs/static/tests/symlink toggles, and ELF audits. |
 | [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | RPM Macro Include | Core C/C++ isolation directives & macros | Loads `macros-cs.inc`, disables `brp-strip`, configures `QA_RPATHS=0x0002` + `__libsymlink_exclude_path`, defines default toggles, and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, and `%iso_test_ldpath`. |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector (`Source96`) | Active when `use_crypto 1`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
 | [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Helper | Libtool cleanup & ELF stripper (`Source98`) | Removes `.la`/`.a`, preserves text wrapper scripts (`*-config`), sets `0755` on `.so*`, and runs `strip --strip-unneeded` across `--libdir`, `--bindir`, `--sbindir`, and `--extra-dir`. |
 | [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF structure & `ldd` auditor (`Source99`) | Verifies `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, self-RPATH, SONAME matching, forbidden `DT_NEEDED`, and OS library leaks via `ldd`. |
 | [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | Build Wrapper | Scoped Apache `apxs` wrapper (`Source96`) | Isolates `PKG_CONFIG_PATH` to system paths while querying `apxs` and forwards `/opt/lib` RPATH linker flags during `-c` module compiles. |
@@ -446,6 +447,7 @@ All defaults below use `%{!?var:...}` in `iso-common.inc` so specs override them
 | `has_bins` | `1` | `1` = package `%{_bindir}/*` (and create `/usr/local/bin/*` symlinks if `with_symlink 1`). |
 | `has_mans` | `1` | `1` = package `%{_mandir}/man?/*`. |
 | `use_iso_deps` | `0` | `1` = aggregate `libdep{1..3}`/`iso_extra_deps` `PKG_CONFIG_PATH`, `CPPFLAGS`/`LIBS`, `-Wl,-rpath`, and enforce dep audits in `%check`. |
+| `use_crypto` | `0` | `1` = include `crypto-common.inc` (`Source96`) to select `crypto_lib` (`aws-lc` default, `openssl` OS 3.5.x, or `openssl-cs` `/opt/lib/openssl` with `crypto_soname=41`, `crypto_pc=openssl41`). Automatically merges `iso_extra_deps`, `iso_forbidden_needed`, `iso_check_stems`, and `__requires_exclude`, and emits `%crypto_buildrequires` / `%crypto_requires` (`-libs` only when `is_library 1`). |
 | `use_bsymbolic` | `0` | `1` = prepend `-Wl,-Bsymbolic` to `LDFLAGS_OPTS` (opt-in; keep `0` for C++ RTTI/interposition). |
 | `use_ldflags_strip` | `0` | `1` = prepend `-Wl,-s` to `LDFLAGS_OPTS` during linking. |
 | `with_static` | `0` | `1` = retain and package `%{_libdir}/*.a` archives in `-devel`; `0` = `--disable-static` + `--remove-a`. |
@@ -468,6 +470,7 @@ All defaults below use `%{!?var:...}` in `iso-common.inc` so specs override them
 | `%iso_setup_env` | `%build` | Computes `PKG_CONFIG_PATH`, verifies `pkg-config --exists`, exports `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LIBS`, `LDFLAGS` (with `DT_RPATH`, `RELRO`, `NOW`, `--disable-new-dtags`), `CC`, and `CXX`. |
 | `%iso_strip_elf` | `%install` | Invokes `Source98` (`pkg-isostrip.sh`) on `%{_libdir}`, `%{_bindir}`, `%{_sbindir}`, and `iso_strip_extra_dirs`. |
 | `%iso_check_elf` | `%check` | Invokes `Source99` (`pkg-checkiso.sh`) verifying `DT_NEEDED`, `RPATH`, `SONAME`s, and `ldd`. |
+| `%crypto_buildrequires` / `%crypto_requires` | Preamble | Active when `use_crypto 1` (`crypto-common.inc`); emits `openssl-devel >= 3.5` for OS `openssl` or `%{crypto_pkg}-devel`, and `%{crypto_pkg}-libs%{?_isa}` (overridable via `--define 'crypto_lib <aws-lc|openssl|openssl-cs>'`, `--define 'crypto_soname <N>'`, `--define 'crypto_pc <pc>'`). |
 | `%iso_test_ldpath` | `%check` | Exports `LD_LIBRARY_PATH="$(pwd)/.libs:/opt/lib/..."` and `PKG_CONFIG_PATH` before upstream `make check`. |
 
 ### [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) Options (`Source98`)

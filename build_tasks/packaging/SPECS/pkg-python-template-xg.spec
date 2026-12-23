@@ -21,6 +21,8 @@
 #        allow_isolated_build: 0 = strict offline --no-build-isolation;
 #                              1 = ephemeral /tmp PEP 517 venv for unpackaged build backends (e.g. maturin)
 #        use_iso_deps:         1 = link against /opt/lib/<dep> C libraries
+#        use_crypto:           1 = enable multi-backend crypto_lib selector via crypto-common.inc
+#                              (archful only; aws-lc default, openssl OS 3.5.x, openssl-cs soname 41)
 #        is_daemon:            1 = enable systemd service/sysusers/tmpfiles/.env
 #   3. Replace all <placeholder> tags and place source archive in SOURCES/.
 #
@@ -33,6 +35,10 @@
 #        (Legacy single-prefix override if needed: --with isolated --define "pyver 3.15" --define "py_prefix /opt/lib/python3" --define "py_devel_pkg python-cs-devel")
 #   3. Multi-version sequential build:
 #        SOURCES/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.14
+#   4. Crypto backend (when use_crypto = 1 and is_pure_python = 0):
+#        rpmbuild -ba SPECS/python-<name>-xg.spec                                           # aws-lc (default)
+#        rpmbuild -ba --define 'crypto_lib openssl' SPECS/python-<name>-xg.spec             # OS OpenSSL 3.5.x
+#        rpmbuild -ba --define 'crypto_lib openssl-cs' SPECS/python-<name>-xg.spec          # /opt/lib/openssl (soname 41)
 # ==============================================================================
 
 %global _build_id_links none
@@ -56,6 +62,7 @@
 %global use_rust             <use_rust>
 %global allow_isolated_build <allow_isolated_build>
 %global use_iso_deps         0
+%global use_crypto           0
 %global clean_c_sources      1
 %global is_global_default    0
 %global is_daemon            0
@@ -70,8 +77,40 @@
 %global libdep1              %{nil}
 %global libpkg1              %{nil}
 
+# Opt-in multi-backend crypto selector (active when use_crypto = 1 and is_pure_python = 0)
+%if %{use_crypto} && %{is_pure_python}
+%{error:use_crypto=1 is only valid for archful packages (set is_pure_python 0)}
+%endif
+%if %{use_crypto} && ! %{is_pure_python}
+%include %{_sourcedir}/crypto-common.inc
+%if %{crypto_is_iso}
+%global use_iso_deps         1
+%global iso_extra_deps       %{?iso_extra_deps} %{crypto_dep}
+%global iso_extra_pkgs       %{?iso_extra_pkgs} %{crypto_pc}
+%endif
+%if "%{?crypto_forbidden_needed}" != ""
+%if "%{?iso_forbidden_needed}" != ""
+%global iso_forbidden_needed %{iso_forbidden_needed}|%{crypto_forbidden_needed}
+%else
+%global iso_forbidden_needed %{crypto_forbidden_needed}
+%endif
+%endif
+%if "%{?crypto_check_stems}" != ""
+%global iso_check_stems      %{?iso_check_stems} %{crypto_check_stems}
+%endif
+%endif
+
 # Compute interpreter paths, %%__pythondist_path, %%__provides_exclude_from, and RPATH rules
 %py_init
+
+# Append crypto SONAME exclusion after %%py_init (which sets __requires_exclude)
+%if %{use_crypto} && ! %{is_pure_python} && "%{?crypto_soname_regex}" != ""
+%if "%{?__requires_exclude}" != ""
+%global __requires_exclude %{__requires_exclude}|^%{crypto_soname_regex}
+%else
+%global __requires_exclude ^%{crypto_soname_regex}
+%endif
+%endif
 
 %global pkg_summary          <summary>
 %global pkg_desc             <description>
@@ -95,6 +134,9 @@ Source23:       %{srcname}.env
 Source90:       pkg-pydeps.py
 Source91:       pkg-pybuild.sh
 Source92:       pkg-pyverify.sh
+%if %{use_crypto} && ! %{is_pure_python}
+Source93:       crypto-common.inc
+%endif
 %if %{use_iso_deps} && ! %{is_pure_python}
 Source98:       pkg-isostrip.sh
 Source99:       pkg-checkiso.sh
@@ -105,6 +147,9 @@ BuildArch:      noarch
 %endif
 
 %py_common_buildrequires
+%if %{use_crypto} && ! %{is_pure_python}
+%crypto_buildrequires
+%endif
 
 %description
 %{pkg_desc}
@@ -117,6 +162,9 @@ BuildArch:      noarch
 %endif
 %if %{is_bundled_app} || %{with isolated}
 Requires:       %{__python3}
+%endif
+%if %{use_crypto} && ! %{is_pure_python}
+%crypto_requires
 %endif
 
 %description -n %{py_subpkg_name}
