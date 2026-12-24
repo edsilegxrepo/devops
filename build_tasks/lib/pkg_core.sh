@@ -221,27 +221,32 @@ safe_rm_rf() {
     fi
 }
 
-# safe_rm_f <target_file>
-# Defensive single-file deletion with bounds checking.
+# safe_rm_f <target_file> [target_file...]
+# Defensive single- or multi-file deletion with bounds checking.
 safe_rm_f() {
-    local target="$1"
-    [[ -z "${target// /}" ]] && return 0
+    local target rc=0
+    for target in "$@"; do
+        [[ -z "${target// /}" ]] && continue
 
-    if [[ "$target" =~ (^|[\\/])\.\.($|[\\/]) ]]; then
-        return 1
-    fi
+        if [[ "$target" =~ (^|[\\/])\.\.($|[\\/]) ]]; then
+            rc=1
+            continue
+        fi
 
-    local norm
-    norm=$(to_posix_path "$target")
-    norm=$(strip_trailing_slashes "$norm")
+        local norm
+        norm=$(to_posix_path "$target")
+        norm=$(strip_trailing_slashes "$norm")
 
-    if _is_unsafe_system_path "$norm"; then
-        return 1
-    fi
+        if _is_unsafe_system_path "$norm"; then
+            rc=1
+            continue
+        fi
 
-    if [[ -f "$norm" || -L "$norm" ]]; then
-        rm -f -- "$norm" 2> /dev/null || true
-    fi
+        if [[ -f "$norm" || -L "$norm" ]]; then
+            rm -f -- "$norm" 2> /dev/null || true
+        fi
+    done
+    return "$rc"
 }
 
 # ------------------------------------------------------------------------------

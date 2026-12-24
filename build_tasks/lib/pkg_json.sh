@@ -22,6 +22,30 @@ json_escape() {
     printf '%s' "${s}"
 }
 
+# json_escape_strict <raw_string>
+# Pure-bash RFC 8259 JSON string escaper (zero subshells). Escapes backslashes,
+# double quotes, \b, \f, \n, \r, \t, and strips remaining C0 control chars.
+json_escape_strict() {
+    local LC_COLLATE=C
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    local out="" i ch
+    for ((i = 0; i < ${#s}; i++)); do
+        ch="${s:i:1}"
+        if [[ "${ch}" < $' ' ]]; then
+            continue
+        fi
+        out+="${ch}"
+    done
+    printf '%s' "${out}"
+}
+
 # log_ndjson <level> <event> <message> [extra_json_object]
 # Appends structured NDJSON audit entries to $NDJSON_LOG_FILE (no-op when unset).
 log_ndjson() {

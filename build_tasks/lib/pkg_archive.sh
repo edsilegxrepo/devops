@@ -80,6 +80,119 @@ verify_archive_integrity() {
     esac
 }
 
+# validate_tar_entries <archive_path> [compress_prog]
+# Lists archive entries in a single pass (including symlink/hardlink targets)
+# and rejects absolute paths, Windows drive prefixes, and '..' traversal segments.
+validate_tar_entries() {
+    local archive="$1"
+    local compress_prog="${2:-}"
+    [[ -f "$archive" ]] || {
+        log_error "Archive not found: $archive"
+        return 1
+    }
+
+    local -a list_args=("${_PKG_TAR_EXTRACT_OPTS[@]}")
+    if [[ -n "$compress_prog" ]]; then
+        list_args+=(-I "$compress_prog")
+    elif [[ "${archive,,}" == *.tar.xz ]]; then
+        list_args+=(-J)
+    elif [[ "${archive,,}" == *.tar.gz || "${archive,,}" == *.tgz ]]; then
+        list_args+=(-z)
+    fi
+
+    local bad_entry rc=0
+    bad_entry=$(
+        set -o pipefail
+        tar "${list_args[@]}" -tvf "$archive" 2> /dev/null | awk '
+            function is_unsafe(p) {
+                return (p ~ /^\// || p ~ /^[A-Za-z]:/ || p ~ /(^|[\/\\])\.\.([\/\\]|$)/)
+            }
+            {
+                if ($0 == "") next
+                t = substr($0, 1, 1)
+                pos = 0
+                for (i = 1; i <= 5; i++) {
+                    s = substr($0, pos + 1)
+                    if (!match(s, /[^[:space:]]+[[:space:]]+/)) { pos = -1; break }
+                    pos += RSTART + RLENGTH - 1
+                }
+                if (pos < 0) next
+                rem = substr($0, pos + 1)
+                name = rem
+                target = ""
+                if (t == "l" && (idx = index(rem, " -> ")) > 0) {
+                    name = substr(rem, 1, idx - 1)
+                    target = substr(rem, idx + 4)
+                } else if (t == "h" && (idx = index(rem, " link to ")) > 0) {
+                    name = substr(rem, 1, idx - 1)
+                    target = substr(rem, idx + 9)
+                }
+                if (is_unsafe(name)) {
+                    print "PATH:" name
+                    exit 10
+                }
+                if (target != "" && is_unsafe(target)) {
+                    print "LINK:" name " -> " target
+                    exit 11
+                }
+            }
+        '
+    ) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        if [[ $rc -eq 10 || $rc -eq 11 ]]; then
+            log_error "Refusing archive with unsafe entry [${bad_entry#*:}] in $(basename "$archive")"
+        else
+            log_error "Invalid or unreadable tar archive: $(basename "$archive")"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# extract_verified_tar_xz <archive_path> <dest_dir> [xz_opts]
+# Validates tar.xz entries against traversal/absolute paths, then extracts into
+# dest_dir using parallel xz decompression by default.
+extract_verified_tar_xz() {
+    local archive="$1"
+    local dest_dir="$2"
+    local xz_opts="${3:-xz -T0}"
+
+    validate_tar_entries "$archive" "$xz_opts" || return 1
+    mkdir -p "$dest_dir" || return 1
+    tar "${_PKG_TAR_EXTRACT_OPTS[@]}" -C "$dest_dir" -I "$xz_opts" -xf "$archive"
+}
+
+# create_tar_xz_from_paths <source_root> <dest_tar_xz> <xz_opts> <rel_path...>
+# Atomically creates a tar.xz archive containing only the specified relative
+# paths under source_root and verifies archive integrity before promotion.
+create_tar_xz_from_paths() {
+    local source_root="$1"
+    local dest_tar_xz="$2"
+    local xz_opts="$3"
+    shift 3
+
+    [[ -d "$source_root" ]] || {
+        log_error "Source root directory not found: $source_root"
+        return 1
+    }
+    [[ $# -ge 1 ]] || {
+        log_error "create_tar_xz_from_paths requires at least one entry."
+        return 1
+    }
+
+    mkdir -p "$(dirname "$dest_tar_xz")" || return 1
+    local tmp_xz="${dest_tar_xz}.tmp.${BASHPID:-$$}"
+    _CURRENT_TMP_FILE="$tmp_xz"
+
+    if ! tar "${_PKG_TAR_OPTS[@]}" -C "$source_root" -I "$xz_opts" -cf "$tmp_xz" "$@"; then
+        log_error "Failed creating tar.xz archive: $(basename "$dest_tar_xz")"
+        safe_rm_f "$tmp_xz"
+        _CURRENT_TMP_FILE=""
+        return 1
+    fi
+    _finalize_tmp_tar_xz "$tmp_xz" "$dest_tar_xz"
+}
+
 extract_archive() {
     local archive="$1"
     local dest_dir="$2"

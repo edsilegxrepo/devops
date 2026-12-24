@@ -18,65 +18,65 @@ The primary objective of `rust_upgrade_win.sh` is to manage the lifecycle of a c
 
 ## 2. Architecture and Design Choices
 
-The utility coordinates system-level processes, compilers, and archive utilities while sourcing shared platform, path, workspace, safe-deletion, and HTTP helpers from [`client_package_common.sh`](client_package_common.sh) (`lib/pkg_{core,transfer,...}.sh`). It divides its behavior into isolated, modular phases (Detect, Build, Package, Deploy) governed by defensive shell execution settings (`set -euo pipefail`).
+The utility coordinates system-level processes, compilers, and archive utilities while sourcing shared modules directly from `lib/`: [`lib/pkg_core.sh`](lib/pkg_core.sh), [`lib/pkg_transfer.sh`](lib/pkg_transfer.sh), [`lib/pkg_archive.sh`](lib/pkg_archive.sh), [`lib/pkg_json.sh`](lib/pkg_json.sh), and [`lib/pkg_rust.sh`](lib/pkg_rust.sh) (avoiding unused `pkg_wsl.sh`/`pkg_pipeline.sh`). It divides its behavior into isolated, modular phases (Detect, Build, Package, Deploy) governed by defensive shell execution settings (`set -euo pipefail`).
 
 ```mermaid
 graph TD
     A[CLI Invocation] --> B{Parse Mode}
-    B -->|--detect| C[Detection Engine]
+    B -->|--detect| C[Shared Detection Engine: pkg_rust.sh]
     B -->|--build| D[Build Sandbox Engine]
     B -->|--deploy| E[Deployment Engine]
     
-    C --> C1[Query PATH & Registry]
+    C --> C1[Query PATH & target-dir + resolve_cc]
     C --> C2[Query Parallel Linter Versions]
-    C --> C3[Generate Report / JSON]
+    C --> C3[Generate Report / Strict JSON]
     
-    D --> D1[Download Cache: curl]
-    D1 --> D2[Staging Directory: mktemp]
-    D2 --> D3[Persistent Cargo Cache]
-    D3 --> D4[Compile Linters: LLVM LLD Linker]
-    D4 --> D5[Archive Generation: tar xz]
+    D --> D1[Parallel Download + SHA-256 Cache Reuse]
+    D1 --> D2[Parallel Extract to Staging: mktemp]
+    D2 --> D3[Persistent Cargo & .rustc_version Tool Cache]
+    D3 --> D4[Parallel Compile: cargo-c + LLD Linker]
+    D4 --> D5[Atomic Archive Generation: tar + xz -T0]
     
-    E --> E1[Extract Target Directory]
-    E --> E2[Merge Linter Binaries]
-    E --> E3[Write Cargo Target Config]
-    E --> E4[Update Registry PATH / Write env shims]
+    E --> E1[Validate Entries & Extract to Staging]
+    E --> E2[Optional --core-components Filter]
+    E --> E3[Backup & Rollback Swap to Target Dir]
+    E --> E4[Write Cargo Config, env shims & REG_EXPAND_SZ PATH]
 ```
 
 ### 2.1. Performance and Efficiency Optimizations
 To achieve optimal execution speeds under Windows file systems (NTFS) and shell emulation layers (Cygwin/MSYS2), several architectural performance patterns are utilized:
 
-1.  **LLVM Linker (LLD) Optimization & Auto-Copying:**
+1.  **LLVM Linker (LLD) Optimization & Sandbox-Only Auto-Copying:**
     *   Linking is historically the slowest step of Cargo compilation on Windows.
-    *   During linter compilation, the script dynamically scans the resolved GCC installation and the host `PATH` for the LLVM linker (`ld.lld.exe`).
-    *   If missing or broken (fails `--version` validation), it automatically copies the actual `rust-lld.exe` binary from the active Rust toolchain's private `bin` folder and saves it as `ld.lld.exe` in the C compiler directory.
-    *   Additionally, the script automatically replaces the linter wrapper inside the sandboxed staging directory with the real `rust-lld.exe` binary to prevent relative path lookup errors during bootstrapped Cargo builds.
-    *   If found or successfully copied, it appends `-C link-arg=-fuse-ld=lld` to `RUSTFLAGS` (preserving any existing flags), replacing the default GNU linker (`ld.exe`) with the high-performance LLD linker.
-2.  **Persistent Compiler Download Cache:**
-    *   The script routes all package downloads (such as standard library archives) to a persistent cache directory (`${SYS_TMP_DIR}/devops/downloads`).
-    *   By passing the `-C -` (continue) flags to `curl`, it natively supports resuming partially downloaded archives and avoids re-downloading packages across runs.
-    *   This path can be customized by setting the `RUST_DOWNLOAD_CACHE_DIR` environment variable.
+    *   During linter compilation, the script dynamically scans the resolved GCC installation and the host `PATH` for the LLVM linker (`ld.lld.exe` / `lld.exe`) and validates it with `--version`.
+    *   If missing or broken inside our own `BOOTSTRAP_BIN_DIR` sandbox, it copies `rust-lld.exe` to `ld.lld.exe` inside the sandbox. It **never** mutates external/system MinGW directories (emitting a warning instead).
+    *   Additionally, the script replaces the forwarding LLD wrapper inside the sandboxed staging directory with the real `rust-lld.exe` binary to prevent relative path lookup errors during bootstrapped Cargo builds.
+    *   If a working LLD is detected, `configure_compiler_env` appends `-C link-arg=-fuse-ld=lld` to `RUSTFLAGS` (preserving any existing flags), replacing the default GNU linker (`ld.exe`). It also normalizes `CC` and `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` to forward-slash mixed paths (`to_mixed_path`).
+2.  **Persistent Compiler Download Cache (SHA-256 Verified):**
+    *   The script routes official dist downloads to a persistent cache directory (`${SYS_TMP_DIR}/devops/downloads`, overridable via `RUST_DOWNLOAD_CACHE_DIR`).
+    *   Both host toolchain and Linux `rust-std` archives download concurrently in two background calls to `rust_download_dist_archive` ([`lib/pkg_rust.sh`](lib/pkg_rust.sh)), which fetches `.sha256` sidecars, reuses cached archives when their SHA-256 matches, and downloads atomically via `download_asset` (`--max-time 600`, `.part` temp file, re-download on corrupt cache).
 3.  **Persistent Cargo Build Cache:**
     *   Normally, sandboxed Cargo builds download registry indexes and package dependencies from scratch.
     *   This script redirects `CARGO_HOME` to a persistent directory (`${SYS_TMP_DIR}/devops/cargo_cache`), allowing Cargo to reuse package indexes and downloads, cutting build initialization times.
     *   This path can be customized by setting the `RUST_CARGO_CACHE_DIR` environment variable.
-4.  **Persistent Compiled Tools Cache (cargo_compiled_tools):**
-    *   Compiling all linters from source can take over an hour. The script implements a persistent build cache at `${SYS_TMP_DIR}/devops/cargo_compiled_tools`.
-    *   Cargo compiles and installs binaries directly to this cache. On subsequent runs, Cargo natively detects that the tool is up-to-date (taking less than a second) and copies/hard-links the cached binary to the active staging area, avoiding redundant compilations.
-    *   This path can be customized by setting the `RUST_PERSISTENT_TOOLS_DIR` environment variable.
-5.  **Process-Optimized Detection Engine:**
-    *   Process spawning (forking) is extremely slow in Windows shell emulation environments.
-    *   During `--detect`, core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, C compiler resolution/version) and all linter version queries run concurrently in parallel background subshells.
-    *   Instead of calling heavy POSIX external commands like `head`, `tr`, `grep`, `cut`, `cat`, and `sed`, the script parses version outputs, component manifests, and JSON escapes using 100% native Bash builtins (`read -r`, parameter expansion, and `BASH_REMATCH`), significantly reducing process spawns.
+4.  **Persistent Compiled Tools Cache (`cargo_compiled_tools` + `.rustc_version` Stamp):**
+    *   Compiling all linters from source can take over an hour. The script implements a persistent build cache at `${SYS_TMP_DIR}/devops/cargo_compiled_tools` (overridable via `RUST_PERSISTENT_TOOLS_DIR`).
+    *   Each cached tool is checked by all executable names returned by `rust_tool_bins` (so multi-binary crates like `cargo-c` require all 4 binaries: `cargo-capi.exe`, `cargo-cbuild.exe`, `cargo-cinstall.exe`, `cargo-ctest.exe`).
+    *   A `.rustc_version` stamp file records the compiler version used to build the cached tools. Upgrading Rust invalidates the stamp and triggers a clean rebuild; if the active `rustc` version is `"unknown"`, the cache is bypassed and the stamp is not updated.
+5.  **Process-Optimized Detection Engine (`lib/pkg_rust.sh`):**
+    *   Process spawning (forking) is expensive in Windows shell emulation environments.
+    *   During `--detect`, both scripts delegate to `rust_run_detect` in [`lib/pkg_rust.sh`](lib/pkg_rust.sh). Core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, `resolve_cc`/CC version) and all 16 linter probes run concurrently in background subshells, preserving Windows-specific JSON fields (`c_compiler` and legacy `components` alias).
+    *   Version parsing, component manifests, and JSON escaping (`json_escape_strict` with `LC_COLLATE=C` in [`lib/pkg_json.sh`](lib/pkg_json.sh)) use pure Bash builtins with zero `sed`/`cut`/`tr` forks. Non-zero `--version` probes are reported as `Broken` (`"broken"`).
+    *   Passing `--log` together with `--detect json` redirects only `stderr` to the log file so `stdout` remains pure JSON.
 6.  **LTO and Parallel Codegen Acceleration (`--no-lto`):**
     *   Compiling large Rust tools in release mode defaults to single-threaded code generation and expensive Link-Time Optimization (LTO) to produce highly optimized binaries.
     *   Passing the `--no-lto` flag overrides these defaults by exporting `CARGO_PROFILE_RELEASE_LTO="false"` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` in the environment.
     *   This forces the compiler to parallelize code generation across all CPU cores and skip the slow LTO phase, reducing `rustc` compilation times by up to 50% with minimal runtime speed impact.
 7.  **Parallel Linter Workpool (`--jobs` / `-j`) & Parallel Staging:**
-    *   Instead of running `cargo install` sequentially across all 9 third-party tools, uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
-    *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker so concurrent builds do not oversubscribe CPU or memory.
-    *   During `--build`, package extraction, `citools` archive creation, and disjoint staging directory copies (`bin`, `lib`, `share`, `etc`, `libexec`) execute in parallel.
-    *   During `--deploy`, the archive is staged on the same filesystem as `--target-dir` when possible so directory swaps are O(1) NTFS renames executed in parallel rather than cross-drive copies.
+    *   Instead of running `cargo install` sequentially across all **10** third-party crates (**13** executables, including `cargo-c`'s 4 binaries), uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
+    *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), delegates invocation to `rust_cargo_install_tool` (defaults to **unlocked** dependency resolution — equivalent to `cargo update` before compiling — with guarded `--locked` fallback and a security summary listing any fallback crates; override via `RUST_CARGO_LOCKED=true` or `RUST_STRICT_UNLOCKED=true`; optional `--force`, `RUSTC_BOOTSTRAP=1` for `cargo-udeps`, and per-tool extra args such as `--features=vendored-openssl` for `cargo-c`), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker.
+    *   During `--build`, package downloads, archive extraction, `citools` archive creation, and disjoint staging directory copies (`bin`, `lib`, `share`, `etc`, `libexec`) execute in parallel. All active background PIDs (`ACTIVE_BG_PIDS` and `ACTIVE_LINTER_PIDS`) are terminated cleanly in `cleanup()` on interruption.
+    *   During `--deploy`, the archive is staged on the same filesystem as `--target-dir` when possible so directory swaps are O(1) NTFS renames.
 
 ### 2.2. Architectural Assumptions
 *   **MinGW-w64 GCC Runtime:** The host compiler must target `x86_64-pc-windows-gnu` and requires a working MinGW-w64 C compiler (`gcc.exe`) to link native libraries. MSVC toolchains are not supported.
@@ -86,8 +86,18 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
 *   **GNU Tar Colon Bug (`--force-local`):**
     *   GNU `tar` interprets colons in paths (e.g. `f:/stage`) as remote tape drives/hosts.
     *   To prevent extraction failures when handling Windows-style paths, the script appends `--force-local` to all `tar` compress/decompress calls.
-*   **Staged Deployment Extraction (Atomic-style deploys):**
-    *   To prevent leaving the toolchain in a corrupt, non-functional state on extraction failures, the script extracts the archive into a temporary staging folder first. Old folders are only removed, and new folders moved into place, if the extraction successfully completes.
+*   **Archive Validation & Traversal Protection (`lib/pkg_archive.sh`):**
+    *   All toolchain and linter archive extractions go through `extract_verified_tar_xz` → `validate_tar_entries`, which performs a single-pass `awk` scan of `tar -tvf` checking both entry names **and** symlink/hardlink targets for leading `/`, Windows drive prefixes (`^[A-Za-z]:`), and `..` traversal segments.
+    *   Standalone linter archives created by `rust_package_citools` use `create_tar_xz_from_paths`, writing atomically via a sibling `.tmp` file and running `verify_tar_xz_integrity` before promotion.
+*   **Backup-and-Rollback Deployment:**
+    *   The deploy archive is extracted into a staging folder first (`exit 16` on failure).
+    *   Existing directories (`bin`, `lib`, `share`, `etc`, `libexec`) are moved aside to `DEPLOY_BACKUP` rather than deleted upfront. If any move or fallback `cp -Rf` fails (including partial copies) or the script is interrupted while `DEPLOY_IN_PROGRESS=true`, all moved/partial directories are cleaned and the original backup is restored (`exit 17`).
+*   **Input Validation & Path Normalization:**
+    *   Explicit `--version` values are validated via `rust_validate_semver` (`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`).
+    *   `--target-dir`, `--build-dir`, `--archive-path`, `--linters`, and `--package-citools` paths are normalized via `to_unix_path`.
+    *   Linter archive auto-discovery uses `rust_find_latest_linter_archive` (`nullglob` + `is_version_newer` semver ordering with date tie-break); in `--build` mode, it only reuses an archive matching the target `${RUST_VERSION}`.
+*   **Core-Components Filtering (`--core-components`):**
+    *   During `--deploy --core-components`, the script removes optional linter/cargo executables (all `RUST_BUILTIN_TOOLS` and `RUST_CARGO_BINS`, including all 4 `cargo-c*.exe`s), `analysis/`, `share/doc`, `llvm-bitcode-linker.exe`, and excluded manifest entries. It also suppresses auto-resolved `--linters` archive extraction so stripped tools are not re-added.
 *   **Smart Cargo Config Merging:**
     *   If a `.cargo/config.toml` already exists in your target directory, the script parses it and appends the Linux target cross-compilation config instead of skipping the file entirely or overwriting it, preserving existing custom configurations.
 *   **Force Compilation Override (`--force`):**
@@ -95,8 +105,11 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
 *   **Cygwin cygpath Empty-Input Safeguard:**
     *   By default, calling `cygpath` with an empty string returns `.` (current directory), which could cause accidental folder operations.
     *   The path helper wrappers (`to_win_path`, `to_unix_path`, `to_mixed_path`) delegate to [`lib/pkg_paths.sh`](lib/pkg_paths.sh) (`to_syspath` / `to_posix_path` / `to_mixed_path`) and immediately return `""` on empty inputs.
-*   **Registry PATH Duplicate Prevention:**
-    *   Persistent registry updates are guarded to normalize path separators, strip trailing slashes, and compare folder paths case-insensitively, avoiding duplicate entries in Windows Registry variables.
+*   **Safe Registry `PATH` Updates (`REG_EXPAND_SZ` + Broadcast):**
+    *   `update_windows_path` passes scope and path values via environment variables (`_RUST_PATH_SCOPE`, `_RUST_PATH_ADD`) into a single-quoted PowerShell script (zero string interpolation / command injection risk).
+    *   It uses `Microsoft.Win32.Registry` with `DoNotExpandEnvironmentNames` to preserve `REG_EXPAND_SZ` and unexpanded `%VAR%` entries, deduplicates case-insensitively with trailing backslashes stripped, handles empty `Path` cleanly, and sends a best-effort `WM_SETTINGCHANGE` (`Environment`) broadcast via `SendMessageTimeout`.
+*   **Safe Setup Shims (`--path-update script`):**
+    *   `env.sh` single-quote-escapes paths safely; `env.bat` doubles literal `%` characters in paths to prevent premature variable expansion.
 *   **Destructive Deletion Safeguard & Fast Deletion (`safe_delete`):**
     *   Delegates directory/file removal to [`safe_rm_rf --fast-win`](lib/pkg_core.sh) / `safe_rm_f` (halting with exit code `99` on unsafe/root paths) instead of raw `rm -rf`.
     *   Uses native Windows `cmd.exe //c rmdir //s //q` in the background for directory removal, preceded by an instantaneous filesystem rename (`mv -f --`) to free the build path instantly.
@@ -139,11 +152,12 @@ sequenceDiagram
     Script->>Disk: Package unified toolchain and linters into release directory
 
     note right of Script: Deploy Phase (--deploy)
-    Script->>Target: Purge existing toolchain directories (bin, lib, share, etc.)
-    Script->>Target: Extract main compiler toolchain (or selectively copy core components)
-    Script->>Target: Extract and merge linter binaries into target bin/
+    Script->>Target: Extract archive to staging (validated against traversal)
+    Script->>Target: (Optional) Strip optional components & share/doc
+    Script->>Target: Backup existing dirs & swap staged dirs (rollback on error)
+    Script->>Target: (Optional) Extract and merge linter binaries into target bin/
     Script->>Target: Write custom Cargo config.toml and env scripts
-    Script->>Script: (Optional) Register target bin/ to Windows Registry PATH
+    Script->>Script: (Optional) Update Registry PATH (REG_EXPAND_SZ + WM_SETTINGCHANGE)
 
     Script-->>CLI: Print completion report / return status code
 ```
@@ -152,23 +166,23 @@ sequenceDiagram
 1.  **Initialization:** Define path helpers, trap registration (`cleanup` for temporary directories), and global constants.
 2.  **Argument Parsing:** Match options via a loop. Windows paths (such as `d:/dev/rust`) are captured in their native forward-slash format.
 3.  **Permissions Check:** If system PATH updates are requested, query `net session` to confirm Administrator privileges.
-4.  **Stable Version Resolution:** If `--auto` is active, fetch the official Rust release channel file via `curl` and parse out the stable version (e.g., `1.97.0`).
-5.  **Up-to-Date Verification:** Query the local target compiler (`rustc --version`). If versions match, and no linter installations or force flags are specified, exit early with status `0`.
+4.  **Stable Version Resolution:** If `--auto` is active, call `rust_resolve_latest_stable` ([`lib/pkg_rust.sh`](lib/pkg_rust.sh)) to fetch `channel-rust-stable.toml` and parse/validate the stable version.
+5.  **Up-to-Date Verification:** Query the local target compiler via `rust_get_local_version`. If versions match, and no linter installations or force flags are specified, exit early with status `0`.
 6.  **Build Mode Execution:**
-    *   Verify the C compiler path using `resolve_cc`.
-    *   Download toolchain components via `curl` to the persistent downloads folder.
-    *   Assemble compiler components in a sandboxed staging directory.
-    *   Overwrite the sandboxed LLD forwarding wrapper inside the sandbox with the real `rust-lld.exe` binary to ensure linker compatibility during build.
-    *   Prepend the compiler binaries to the environment `PATH` to bootstrap Cargo.
-    *   Execute Cargo builds for each linter, pulling binaries from the persistent tools cache if already compiled. Any compiler tool installation failure is treated as a hard error (`exit 15`).
-    *   Compress the compiled linters to a standalone archive, or merge them directly with the compiler components into a single unified deployment bundle.
+    *   Download host toolchain and Linux `rust-std` archives in parallel via `rust_download_dist_archive` (SHA-256 verified, cache-hit reuse, `max_time=600`).
+    *   Extract both archives in parallel (tracking PIDs in `ACTIVE_BG_PIDS`) and assemble compiler components in a sandboxed staging directory.
+    *   Verify the C compiler path using `resolve_cc` (warnings go to `stderr`), falling back to the sandbox-bundled MinGW GCC (`TOOLCHAIN_ROOT/lib/rustlib/.../self-contained/`).
+    *   Overwrite the sandboxed LLD forwarding wrapper with the real `rust-lld.exe` binary.
+    *   For `cargo-c`, check `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`, and MinGW OpenSSL headers; if absent, automatically add `--features=vendored-openssl` when `perl` + `make` are available (warning if `perl` resolves to POSIX Cygwin/MSYS `/usr/bin/perl`).
+    *   Execute Cargo builds via the parallel workpool and `rust_cargo_install_tool` (by default querying the sparse index CDN `index.crates.io` with MSRV filtering, downloading SHA-256-verified `.crate` archives from `static.crates.io`, running `cargo update`, and installing from `--path --locked --force`, with guarded fallback to the bundled `Cargo.lock` / registry `--locked`), honoring the `.rustc_version` cache stamp. On a `--locked` fallback, the full log is saved to `${SYS_TMP_DIR}/devops/<crate>.fallback.log` (mode `600`, auto-removed on a subsequent clean build) and key error/warning lines are printed to `stderr`. Any tool build failure exits `15`.
+    *   Package compiled linters atomically via `rust_package_citools` (`create_tar_xz_from_paths` with `xz -T0` and integrity check), and assemble the unified deployment bundle.
 7.  **Deployment Mode Execution:**
-    *   Extract the toolchain archive into a temporary staging folder first (`exit 16` if extraction fails).
-    *   (Optional) If `--core-components` is enabled, filter and strip optional components inside the staging folder.
-    *   Purge existing folders (`bin`, `lib`, `share`, `etc`, `libexec`) under the target directory, and move the staged folders into place.
-    *   (Optional) If `--linters` is specified, locate the matching linter archive in the pending folder, decompress it, and merge its binaries into the target `bin/` folder.
-    *   Generate or update your Cargo `config.toml` to force `rust-lld` as the linker for Linux targets (appending if the file already exists).
-    *   Configure path variables: Update the Windows Registry scope (`User` or `Machine`), or generate local sourceable scripts (`env.sh` and `env.bat`).
+    *   Validate and extract the toolchain archive into a temporary staging folder via `extract_verified_tar_xz` (`exit 16` on failure).
+    *   (Optional) If `--core-components` is enabled, strip `analysis/`, `share/doc`, `llvm-bitcode-linker.exe`, and excluded optional manifest entries inside staging (linters and their manifest entries are stripped only when `--linters` is not specified).
+    *   Move existing target directories (`bin`, `lib`, `share`, `etc`, `libexec`) into `DEPLOY_BACKUP`, move staged directories into place, and roll back automatically on any failure (`exit 17`) or interruption.
+    *   (Optional) If `--linters` is specified, validate and extract the matching linter archive into `${TARGET_DIR}` (can be combined with `--core-components` to deploy core compiler + linters without docs/analysis).
+    *   Generate or merge `.cargo/config.toml` to use `rust-lld` for `x86_64-unknown-linux-gnu`.
+    *   Configure environment variables: update the Windows Registry scope (`User` or `Machine`, preserving `REG_EXPAND_SZ` and broadcasting `WM_SETTINGCHANGE`) or generate `env.sh` and `env.bat`.
 
 ---
 
@@ -194,6 +208,12 @@ The script relies on standard tools and system shells. It is designed to run in 
 > 2. `CC` environment variable.
 > 3. System `PATH` (`command -v`).
 > 4. Hardcoded fallback directory locations (such as `d:/dev/mingw64/bin/gcc.exe`).
+>
+> **`cargo-c` Build Requirements (Windows GNU):** When compiling `cargo-c` from source without `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`, or MinGW OpenSSL headers, `perl` and `make` are required for `--features=vendored-openssl`. `resolve_perl` prefers native Windows Strawberry Perl in this order (avoiding POSIX Cygwin/MSYS `/usr/bin/perl` and exporting `PERL`—plus `MAKE` from `<perl_root>/c/bin/gmake.exe` if `make` is absent from `PATH`—strictly scoped to `cargo-c` while keeping MinGW GCC ahead of Strawberry's bundled `c/bin`):
+> 1. CLI specified path (`--perl <path>` — accepts root dir like `d:/dev/perl`, `bin/`, or `perl.exe`).
+> 2. Standard `PERL` environment variable.
+> 3. Common Strawberry Perl locations (`d:/dev/perl/perl/bin/perl.exe`, `d:/dev/strawberry/perl/bin/perl.exe`, `c:/strawberry/perl/bin/perl.exe`, `c:/dev/perl/perl/bin/perl.exe`).
+> 4. Non-POSIX `perl.exe` on `PATH`, falling back to POSIX `perl` (with a warning).
 
 ---
 
@@ -207,7 +227,8 @@ This section details the security controls, boundary assumptions, and access con
 
 ### 5.2. Secrets Management
 *   **Control:** The application is entirely self-contained. It contains no hardcoded API keys, passwords, private keys, or credentials.
-*   **Integrity:** All packages are obtained from public, verified upstream mirrors (`static.rust-lang.org`).
+*   **Integrity:** All Rust distribution archives are verified against upstream `.sha256` sidecars (`https://static.rust-lang.org/dist/*.sha256`) before extraction, and all linter/toolchain archive extractions validate entry names and symlink/hardlink targets against path traversal (`validate_tar_entries`).
+*   **Input & Command Safety:** Explicit `--version` inputs are validated as semver; Windows Registry updates pass arguments via environment variables into a single-quoted PowerShell block (no string interpolation).
 
 ### 5.3. Authentication and Privilege Escalation
 *   **Boundary:** By default, the script executes in an unprivileged user context.
@@ -233,6 +254,7 @@ The script parsing logic processes the following CLI parameters:
 | `--version` | String | `""` | Manually specifies the target Rust version (e.g., `1.97.0`). |
 | `--auto` | Flag | `false` | Auto-detects the latest stable Rust version from the official manifest. |
 | `--cc` | String | `""` | Overrides the C compiler path (e.g., `d:/dev/mingw64/bin/gcc.exe`). |
+| `--perl` | String | `""` | Overrides native Windows Perl for `cargo-c` vendored OpenSSL (accepts root dir e.g. `d:/dev/perl`, `bin/`, or `perl.exe`). Overrides `PERL`. |
 | `--path-update` | String | `none` | Updates PATH variable. Options: `none`, `user`, `system`, `script`. |
 | `--target-dir` | String | `d:/dev/rust` | Target directory for installation and deployment. |
 | `--build-dir` | String | `f:/stage/upload/pending` | Output directory for built package archives. |
@@ -243,6 +265,19 @@ The script parsing logic processes the following CLI parameters:
 | `--jobs`, `-j` | Integer | Auto | Number of parallel linter build workers (auto-scaled from CPU cores, or set via `RUST_BUILD_JOBS`). |
 | `--log` | String | `""` | Redirects script output to the specified log file path. |
 
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PERL` | Auto-detect | Native Windows Perl for `cargo-c` vendored OpenSSL (e.g., `d:/dev/perl/perl/bin/perl.exe`). Overridden by `--perl`; POSIX `/usr/bin/perl` from env is skipped in favor of Strawberry Perl. |
+| `RUST_CARGO_LOCKED` | `false` | Set `true` to skip sparse-index fetch + `cargo update` and run `cargo install --locked` directly against the bundled `Cargo.lock`. |
+| `RUST_STRICT_UNLOCKED` | `false` | Set `true` to fail instead of falling back to the bundled `Cargo.lock` / registry `--locked` if fetching, `cargo update`, or building updated dependencies fails (contradicts `RUST_CARGO_LOCKED=true`). |
+| `RUST_BUILD_JOBS` | Auto | Default worker count for `--jobs` / `-j`. |
+| `RUST_DOWNLOAD_CACHE_DIR` | `${SYS_TMP_DIR}/devops/downloads` | Persistent official dist archive cache. |
+| `RUST_CARGO_CACHE_DIR` | `${SYS_TMP_DIR}/devops/cargo_cache` | Persistent `CARGO_HOME` registry/crate cache. |
+| `RUST_PERSISTENT_TOOLS_DIR` | `${SYS_TMP_DIR}/devops/cargo_compiled_tools` | Persistent compiled tools cache (`.rustc_version` stamped). |
+| `RUST_CRATE_WORK_ROOT` | `${TEMP_WORKSPACE}` temp dir | Optional parent directory for temporary `.crate` extraction and `cargo update` builds. |
+
 ---
 
 ## 7. Operational Walkthroughs and Execution Logs
@@ -250,7 +285,7 @@ The script parsing logic processes the following CLI parameters:
 This section provides representative command executions and output logs for standard deployment and detection tasks.
 
 ### 7.1. Unified Deployment Command
-This command auto-detects the stable Rust version, pulls the corresponding compiler and linter archives from the pending folder, cleans out the target directory, extracts the toolchain, merges the linters, and generates local environment setup shims.
+This command auto-detects the stable Rust version, pulls the corresponding compiler and linter archives from the pending folder, extracts and validates the toolchain in staging, swaps it into the target directory with backup/rollback, merges the linters, and generates local environment setup shims.
 
 ```bash
 ./rust_upgrade_win.sh --deploy --auto --linters --path-update script
@@ -269,9 +304,9 @@ Latest Stable Rust Version: 1.97.0
 =========================================================================
 >> 1. Verifying target directory: D:/dev/rust
 
->> 2. Purging old installation files...
+>> 2. Extracting toolchain files to staging area...
 
->> 3. Extracting toolchain files...
+>> 3. Deploying toolchain files to target...
    Default Cargo config created to enable rust-lld linker for Linux cross-compilation.
 
 >> 4. Configuring environment options...
@@ -318,8 +353,10 @@ This command runs the optimized parallel detection routine and outputs a summary
   cargo version: cargo 1.97.0 (c980f4866 2026-06-30)
   Sysroot path:  D:/dev/rust
   Host target:   x86_64-pc-windows-gnu
-  C compiler:    /cygdrive/d/dev/mingw64/bin/gcc.exe
+  C compiler:    D:/dev/mingw64/bin/gcc.exe
   CC version:    gcc.exe (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.1.0
+  Perl path:     D:/dev/perl/perl/bin/perl.exe
+  Perl version:  This is perl 5, version 42, subversion 3 (v5.42.3) built for MSWin32-x64-multi-thread
 
 [2] Target Standard Libraries
   - x86_64-pc-windows-gnu
@@ -353,6 +390,10 @@ This command runs the optimized parallel detection routine and outputs a summary
   ----                   ------          -------
   cargo-audit            Installed       0.22.2
   cargo-bloat            Installed       0.12.1
+  cargo-capi             Installed       0.10.12
+  cargo-cbuild           Installed       0.10.12
+  cargo-cinstall         Installed       0.10.12
+  cargo-ctest            Installed       0.10.12
   cargo-deny             Installed       0.20.2
   cargo-geiger           Installed       0.13.0
   cargo-machete          Installed       0.9.2
@@ -381,8 +422,10 @@ The script exits with a non-zero code on errors to ensure reliability in automat
 | `8` | `Disk Space Depleted` | Less than 1GB of free disk space found on target directory. |
 | `9` | `Unsupported Environment` | Running outside of a supported Cygwin or MSYS2 Bash shell. |
 | `10` | `Archive Missing` | Explicitly specified linter archive path does not exist. |
+| `11` | `Invalid / Unsafe Archive` | Linter archive failed `tar.xz` integrity or traversal/symlink validation. |
 | `12` | `Linter Resolution Failure` | No matching linter package archive found in build directory (deploy mode). |
-| `14` | `C Compiler Missing` | No valid GCC/MinGW compiler resolved on the host. |
+| `14` | `C Compiler / OpenSSL Deps Missing` | No valid GCC/MinGW compiler resolved, or `cargo-c` lacks OpenSSL headers and `perl`+`make`. |
 | `15` | `Tool Compilation Error` | Failed to build or install one or more code quality/linter tools from source. |
-| `16` | `Deploy Extraction Error` | Extraction of the toolchain archive to the staging directory failed. |
+| `16` | `Deploy Extraction Error` | Validation or extraction of the toolchain archive to staging failed. |
+| `17` | `Deploy Swap / Rollback Error` | Moving existing or staged toolchain directories failed (automatic rollback attempted). |
 | `99` | `Dangerous Deletion Blocked` | An unsafe file path deletion (e.g. root or drive root) was prevented. |

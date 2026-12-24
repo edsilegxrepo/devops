@@ -185,7 +185,7 @@ write_sha256_manifest() {
     return 0
 }
 
-# download_asset <url> <dest_file> [expected_hash] [hash_algo] [allow_file_scheme]
+# download_asset <url> <dest_file> [expected_hash] [hash_algo] [allow_file_scheme] [max_time] [user_agent]
 # Validates scheme, streams via curl with timeouts/retries into a temp .part file,
 # validates optional checksum, and atomically promotes to dest_file.
 download_asset() {
@@ -194,6 +194,8 @@ download_asset() {
     local expected_hash="${3:-}"
     local hash_algo="${4:-sha512}"
     local allow_file="${5:-false}"
+    local max_time="${6:-300}"
+    local user_agent="${7:-}"
 
     validate_download_url "$url" "$allow_file" || return 1
     mkdir -p "$(dirname "$dest_file")" || return 1
@@ -201,7 +203,10 @@ download_asset() {
     local part_file="${dest_file}.part.${BASHPID:-$$}"
     _CURRENT_TMP_FILE="$part_file"
 
-    if ! curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$part_file" "$url"; then
+    local -a curl_opts=(-fsSL --connect-timeout 15 --max-time "$max_time" --retry 3 --retry-delay 2)
+    [[ -n "$user_agent" ]] && curl_opts+=(-H "User-Agent: ${user_agent}")
+
+    if ! curl "${curl_opts[@]}" -o "$part_file" "$url"; then
         log_error "Failed to download asset from $url"
         safe_rm_f "$part_file"
         _CURRENT_TMP_FILE=""

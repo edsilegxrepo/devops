@@ -17,7 +17,7 @@ The `rust_upgrade.sh` utility automates the acquisition, extraction, installatio
 
 ## 2. Architecture and Design Choices
 
-The script is built as a single, self-contained Bash automation file utilizing standard Unix/Linux system utilities.
+The script runs in strict mode (`set -euo pipefail`) and sources shared modules from `lib/`: [`lib/pkg_core.sh`](lib/pkg_core.sh), [`lib/pkg_transfer.sh`](lib/pkg_transfer.sh), [`lib/pkg_archive.sh`](lib/pkg_archive.sh), [`lib/pkg_json.sh`](lib/pkg_json.sh), and [`lib/pkg_rust.sh`](lib/pkg_rust.sh). It uses standard Unix/Linux system utilities alongside those shared helpers.
 
 ### Toolchain and Target Packaging Separation
 Rust separates host-specific toolchain binaries (`rustc`, `cargo`) from target-specific standard libraries (`rust-std`). The architecture of the script reflects this:
@@ -41,9 +41,11 @@ The tool supports two installation modes with distinct system isolation profiles
 
 ### Failure Defensiveness
 The script uses defensive programming techniques:
+* **Strict Mode & Trap Handling**: Runs with `set -euo pipefail`, activating `pkg_core.sh`'s `ERR` trap and routing `INT`/`TERM`/`HUP` cleanly through `cleanup()`.
 * **Null-Safety / Quoting**: All variable references are double-quoted to prevent execution failures on paths containing space characters or unexpected wildcard expansions.
+* **Input & Archive Safety**: Validates explicit `--version` values via `rust_validate_semver`, rejects `..` in `--package-citools`, verifies upstream `.sha256` checksums before extracting or installing as `root`, and validates archive entry names plus symlink/hardlink targets via `validate_tar_entries` before extracting `--linters` archives.
 * **Checked Operations**: Directory traversal operations (`cd`, `pushd`, and `popd`) are validated. Failure to enter a directory immediately aborts execution (`|| exit 1`) instead of executing subsequent operations in the wrong folder.
-* **Secure Downloads**: Uses `curl -sSfL` to prevent silent HTTP failures (such as `404 Not Found` pages being written as successful output files).
+* **Secure Downloads**: Uses `rust_download_dist_archive` (`lib/pkg_rust.sh` → `download_asset`, `--max-time 600`, atomic `.part` promotion, SHA-256 verification, and verified cache-hit reuse).
 
 ---
 
@@ -77,24 +79,25 @@ graph TD
     Q -- "Yes" --> S
     Q -- "No" --> R["Print up-to-date message & Exit 0"]
     S -- "No" --> T["Exit with Error 03"]
-    S -- "Yes" --> U{"Check: Disk space >= 1GB?"}
+    S -- "Yes" --> U{"Check: Disk space >= 1GB (6GB w/ source linters)?"}
     U -- "No" --> V["Exit with Error 08"]
-    U -- "Yes" --> W["Clean old downloads"]
-    W --> X["Download Linux GNU, Windows GNU & Linux Musl archives via curl -sSfL"]
-    X --> Y{"Check: Downloads exist and non-empty?"}
+    U -- "Yes" --> W["Clean old extracted dirs"]
+    W --> X["Download archives via rust_download_dist_archive (SHA-256 verified, cache reuse)"]
+    X --> Y{"Check: Downloads & SHA-256 OK?"}
     Y -- "No" --> Z["Exit with Error 04"]
-    Y -- "Yes" --> AA["Extract tar archives"]
+    Y -- "Yes" --> AA["Extract tar.xz archives (xz -T0)"]
     AA --> AB{"Check: Extraction directories exist?"}
     AB -- "No" --> AC["Exit with Error 06"]
-    AB -- "Yes" --> UN{"Check: Existing uninstaller?"}
-    UN -- "Yes" --> RUN["Execute uninstall.sh"]
-    UN -- "No" --> AD["Execute execInstall for Linux Toolchain"]
+    AB -- "Yes" --> UN{"Check: Install Mode?"}
+    UN -- "SYSTEM" --> RUN["Run uninstall.sh if present"]
+    UN -- "LOCAL" --> BK["Move RUST_HOME to LOCAL_BACKUP_DIR"]
     RUN --> AD["Execute execInstall for Linux Toolchain"]
+    BK --> AD["Execute execInstall for Linux Toolchain"]
     AD --> AE["Execute execInstall for Windows target std lib"]
     AE --> AEM["Execute execInstall for Linux Musl target std lib"]
     AEM --> AF{"Check: Install Mode?"}
     AF -- "SYSTEM" --> AG["Purge downloaded files & folders"]
-    AF -- "LOCAL" --> AH["Generate symlinks in /usr/local/bin"]
+    AF -- "LOCAL" --> AH["Drop backup, prune dangling & link /usr/local/bin"]
     AH --> AG
     AG --> AI["Verify rustc version & target-list"]
     AI --> AJ{"Check: Linters requested?"}
@@ -102,15 +105,15 @@ graph TD
     AJ -- "Yes" --> LA
     
     LA --> LA_CHECK{"Check: Archive provided?"}
-    LA_CHECK -- "Yes" --> LA_VAL{"Check: Archive valid?"}
+    LA_CHECK -- "Yes" --> LA_VAL{"Check: Archive exists & passes traversal check?"}
     LA_VAL -- "No (missing)" --> LA_ERR10["Exit with Error 10"]
-    LA_VAL -- "No (corrupted)" --> LA_ERR11["Exit with Error 11"]
-    LA_VAL -- "Yes" --> LA_EXT["Extract precompiled archive"]
+    LA_VAL -- "No (corrupted/unsafe)" --> LA_ERR12["Exit with Error 12"]
+    LA_VAL -- "Yes" --> LA_EXT["Extract precompiled archive (xz -T0)"]
     LA_EXT --> LA_EXT_VAL{"Check: Extraction OK?"}
-    LA_EXT_VAL -- "No" --> LA_ERR12["Exit with Error 12"]
+    LA_EXT_VAL -- "No" --> LA_ERR12
     LA_EXT_VAL -- "Yes" --> LA_POST{"Check: Install Mode?"}
     
-    LA_CHECK -- "No" --> LA_COMP["Check existing and compile linters"]
+    LA_CHECK -- "No" --> LA_COMP["Check deps & compile linters (fatal exit 16 on failure)"]
     LA_COMP --> LA_POST
     
     LA_POST -- "LOCAL" --> LA_SYM["Generate symlinks in /usr/local/bin"]
@@ -124,19 +127,19 @@ graph TD
 3. **Argument Parsing and Validation**: Evaluates command-line flags, checks for mutually exclusive options (`--version`, `--auto`, and `--detect`), validates that `--version` has an argument, and handles `--force` and `--help`.
 4. **Rust Detection (if `--detect` is used)**: Scans for an active compiler and packages, parsing sysroot targets and components into a formatted report and terminates immediately.
 5. **Version Check and Resolution**: Compares the local version with the target version (either explicitly specified via `--version` or auto-detected via the official stable channel manifest). Exits `0` if they match, unless `--force` is specified.
-6. **Download & Space Verification**: Validates that at least 1GB of free space is available on the target partition of the installation path, changes directory to `/opt/install`, deletes stale directories, and downloads the packages via `curl`.
-7. **Decompression**: Extracts `.tar.xz` archives using `tar -Jxf` and validates the extracted directory structures.
-8. **Clean Uninstallation (Cleansing)**: Checks if an uninstaller script (`uninstall.sh`) exists from a previous installation in `/usr/local/lib/rustlib/` (SYSTEM mode) or `${RUST_HOME}/lib/rustlib/` (LOCAL mode). If found, executes it to completely purge the old Rust installation, preventing orphaned files or components from lingering.
-9. **Toolchain & Component Installation**: Invokes `execInstall` sequentially for the main toolchain and target standard libraries (Windows GNU and Linux Musl). It passes `--destdir=/var/opt/rust` if `--local` is active.
-10. **Linking (Optional)**: If in `LOCAL` mode, traverses `/usr/local/bin` and links all executable targets from `/var/opt/rust/bin/`.
-11. **Purge**: Deletes downloaded archives and temporary directories to reclaim disk space.
+6. **Download & Space Verification**: Validates free space on `/opt/install` (`1GB` for toolchain-only installs, `6GB` when compiling linters from source including `cargo-c`), removes stale extracted directories, and downloads all 3 archives via `rust_download_dist_archive` (SHA-256 verified against upstream `.sha256` sidecars, atomic `.part` promotion, and verified cache-hit reuse).
+7. **Decompression**: Extracts `.tar.xz` archives using parallel `xz -T0` (`tar -I "xz -T0"`) and validates the extracted directory structures.
+8. **Backup / Clean Uninstallation**: In `SYSTEM` mode, executes `/usr/local/lib/rustlib/uninstall.sh` if present. In `LOCAL` mode, moves the existing `${RUST_HOME}` to `${RUST_HOME}.bak.$$` (`LOCAL_BACKUP_ACTIVE=true`) so `cleanup()` removes any partial `${RUST_HOME}` and restores the working backup on failure.
+9. **Toolchain & Component Installation**: Invokes `execInstall` sequentially for the main toolchain and target standard libraries (Windows GNU and Linux Musl), verifying `$1/install.sh` exists first and passing `--destdir=/var/opt/rust` if `--local` is active.
+10. **Linking (Optional)**: If in `LOCAL` mode, removes the backup once all installs succeed, prunes any dangling symlinks in `/usr/local/bin` pointing into `/var/opt/rust/bin/`, and links all executables from `/var/opt/rust/bin/`.
+11. **Purge**: Deletes downloaded archives and temporary directories via `safe_rm_f` / `safe_rm_rf` to reclaim disk space.
 12. **Verification**: Queries the active `rustc` version and checks target list availability.
 
 ---
 
 ## 4. Dependencies
 
-The script sources [`lib/pkg_core.sh`](lib/pkg_core.sh) (workspace/trap/safe-rm helpers) and [`lib/pkg_transfer.sh`](lib/pkg_transfer.sh) (`fetch_text`) alongside standard Linux utilities. The following tools must be present on the host environment:
+The script sources [`lib/pkg_core.sh`](lib/pkg_core.sh) (workspace/trap/safe-rm/`require_opt_value`), [`lib/pkg_transfer.sh`](lib/pkg_transfer.sh) (`fetch_text`/`download_asset`/`verify_file_checksum`), [`lib/pkg_archive.sh`](lib/pkg_archive.sh) (`extract_verified_tar_xz`/`validate_tar_entries`/`create_tar_xz_from_paths`), [`lib/pkg_json.sh`](lib/pkg_json.sh) (`json_escape_strict`), and [`lib/pkg_rust.sh`](lib/pkg_rust.sh) (tool metadata, semver/manifest helpers, verified downloads, `cargo install`, packaging, and unified `--detect`), alongside standard Linux utilities. The following tools must be present on the host environment:
 
 | Dependency | Purpose | Required Minimum Version |
 | :--- | :--- | :--- |
@@ -156,8 +159,10 @@ When installing linters by compiling them from source (the default behavior of `
 | **C compiler** | Compiling intermediate C-bindings (gcc or clang) | `gcc` / `gcc-c++` | `build-essential` |
 | **pkg-config** | Locating system library paths for Cargo build scripts | `pkgconf` | `pkg-config` |
 | **OpenSSL headers** | Development libraries for TLS/HTTPS networking support | `openssl-devel` | `libssl-dev` |
+| **zlib headers** *(warn)* | Optional check for `cargo-c` / `libgit2` crates | `zlib-devel` | `zlib1g-dev` |
+| **libcurl headers** *(warn)* | Optional check for `cargo-c` / `curl-sys` crates | `libcurl-devel` | `libcurl4-openssl-dev` |
 
-The script executes early-stage validation checks for these compilation tools before starting source builds, aborting with exit codes `13` (OpenSSL), `14` (C Compiler), or `15` (pkg-config) if any is missing.
+The script executes early-stage validation checks for `gcc`/`clang` (honoring `CC` plus lowercase/uppercase `CC_<target>`), `pkg-config`, and OpenSSL before starting source builds, aborting with exit codes `13` (OpenSSL), `14` (C Compiler), or `15` (pkg-config) if any is missing. Missing `zlib` or `libcurl` headers emit warnings. Setting `RUST_CARGO_CACHE_DIR` reuses a persistent `CARGO_HOME` (with a note that files created as `root` may be root-owned).
 
 > [!IMPORTANT]
 > **No Compilation Dependencies for Precompiled Binary Deployments**
@@ -179,16 +184,25 @@ The script processes parameters non-positionally:
 | **`--local`** | Flag | Forces compiler binaries to be installed in `/var/opt/rust` with symbolic link entrypoints, rather than installing to `/usr/local`. | *Inactive* (System Mode) | **No** |
 | **`--force`** | Flag | Forces download and installation even if the detected local Rust version matches the target version. Also triggers systematic re-installation of all linters. | *Inactive* | **No** |
 | **`--core-components`** | Flag | Excludes optional toolchain components (`rust-docs`, `rust-docs-json-preview`, `rust-analysis-<arch>-unknown-linux-gnu`, `rust-analysis-<arch>-unknown-linux-musl`, `rust-analysis-<arch>-pc-windows-gnu`, and `llvm-bitcode-linker-preview`) during toolchain installation. | *Inactive* | **No** |
-| **`--linters [<fqdn>]`** | String (optional) | Installs Rust code quality tools. If `<fqdn>` is specified, checks and extracts precompiled linter binaries directly from the archive instead of compilation. Otherwise compiles them. Uses native Cargo update checks or forced rebuilds depending on toolchain changes. Requires root. Cannot be combined with `--detect`. | *Inactive* | **No** |
-| **`--package-citools [fqdn]`** | String (optional) | Packages all installed linter binaries into a `tar.xz` archive for distribution. Automatically enables `--linters`. If `[fqdn]` is omitted, defaults to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`. | *Inactive* | **No** |
-| **`--log [<fqdn>]`** | String (optional) | Redirects all script stdout and stderr output to the specified log file in append mode. If `[fqdn]` is omitted, defaults to `/var/log/rust_upgrade.log`. | `/var/log/rust_upgrade.log` | **No** |
+| **`--linters [<path>]`** | String (optional) | Installs Rust code quality tools. If `<path>` is specified, validates (including symlink/hardlink targets) and extracts precompiled linter binaries directly from the archive instead of compilation. Otherwise compiles them (including `cargo-c`, which installs `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest`). Requires root. Cannot be combined with `--detect`. | *Inactive* | **No** |
+| **`--package-citools [<path>]`** | String (optional) | Packages all installed linter binaries atomically into a `tar.xz` archive (`xz -T0` + integrity check) for distribution. Rejects `..` in `<path>`. Automatically enables `--linters`. If `[<path>]` is omitted, defaults to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`. | *Inactive* | **No** |
+| **`--log [<path>]`** | String (optional) | Redirects script output to the specified log file in append mode (when combined with `--detect json`, redirects `stderr` only so `stdout` stays pure JSON). If `[<path>]` is omitted, defaults to `/var/log/rust_upgrade.log`. | `/var/log/rust_upgrade.log` | **No** |
 | **`--help, -h`** | Flag | Displays the usage help menu and exits. | *Inactive* | **No** |
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `RUST_CARGO_LOCKED` | `false` | Set `true` to skip sparse-index fetch + `cargo update` and run `cargo install --locked` directly against the bundled `Cargo.lock`. |
+| `RUST_STRICT_UNLOCKED` | `false` | Set `true` to fail instead of falling back to the bundled `Cargo.lock` / registry `--locked` if fetching, `cargo update`, or building updated dependencies fails (contradicts `RUST_CARGO_LOCKED=true`). |
+| `RUST_CARGO_CACHE_DIR` | Ephemeral temp dir | Persistent `CARGO_HOME` override (files created as `root` may be root-owned). |
+| `RUST_CRATE_WORK_ROOT` | `/opt/install` (or temp dir) | Optional parent directory for temporary `.crate` extraction and `cargo update` builds. |
 
 > [!NOTE]
 > **Linter Update and Rebuilding Strategy**
 > 
-> * **Systematic Rebuild/Reinstallation**: Bypasses any version checking and forces clean compilation of all linters. This is automatically triggered either by a compiler toolchain version change (such as a fresh install or compiler upgrade) OR by explicitly passing the `--force` flag.
-> * **Conditional Auto-Updates**: Under standard execution (when the compiler version matches the target and `--force` is omitted), the script delegates update checks directly to Cargo. Cargo queries crates.io and automatically compiles only those tools that have a newer version available, skipping those that are already up-to-date.
+> * **Transitive Dependency Refresh (Security Default)**: Modern `cargo install <crate>` honors the bundled `Cargo.lock` inside published `.crate` tarballs even without `--locked`, so stale or yanked transitive dependencies would otherwise persist. By default, `rust_cargo_install_tool` queries the sparse index CDN (`index.crates.io`) for the highest MSRV-compatible non-yanked stable release, downloads the SHA-256-verified `.crate` from `static.crates.io`, runs `cargo update --manifest-path ...`, and installs from `--path ... --locked --force`. If fetching, updating, or building with the refreshed lockfile fails (and `RUST_STRICT_UNLOCKED` is not `true`), it falls back to the bundled `Cargo.lock` (and then registry `--locked`), emits a security summary warning, saves the full log to `/var/log/rust_upgrade/<crate>.fallback.log` (mode `600`, auto-removed on a subsequent clean build), and prints key error/warning lines to `stderr`.
+> * **Strict Locked Mode (`RUST_CARGO_LOCKED=true`)**: Uses `cargo install <crate> --locked` directly against the registry, preserving the bundled `Cargo.lock` and Cargo's default skip behavior when the same top-level crate version is already installed.
 
 ---
 
@@ -315,6 +329,10 @@ Runs in informational mode as any user (no root permissions required) to report 
   ----                   ------          -------
   cargo-audit            Not Installed   -
   cargo-bloat            Not Installed   -
+  cargo-capi             Not Installed   -
+  cargo-cbuild           Not Installed   -
+  cargo-cinstall         Not Installed   -
+  cargo-ctest            Not Installed   -
   cargo-deny             Not Installed   -
   cargo-geiger           Not Installed   -
   cargo-machete          Not Installed   -
@@ -371,6 +389,10 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
   "linters": {
     "cargo-audit": "not_installed",
     "cargo-bloat": "not_installed",
+    "cargo-capi": "not_installed",
+    "cargo-cbuild": "not_installed",
+    "cargo-cinstall": "not_installed",
+    "cargo-ctest": "not_installed",
     "cargo-deny": "not_installed",
     "cargo-geiger": "not_installed",
     "cargo-machete": "not_installed",
@@ -389,6 +411,22 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
       "version": "-"
     },
     "cargo-bloat": {
+      "status": "not_installed",
+      "version": "-"
+    },
+    "cargo-capi": {
+      "status": "not_installed",
+      "version": "-"
+    },
+    "cargo-cbuild": {
+      "status": "not_installed",
+      "version": "-"
+    },
+    "cargo-cinstall": {
+      "status": "not_installed",
+      "version": "-"
+    },
+    "cargo-ctest": {
       "status": "not_installed",
       "version": "-"
     },
@@ -504,7 +542,7 @@ To achieve fast, reproducible linter deployments across multiple build agents of
    ```bash
    sudo /opt/scripts/rust_upgrade.sh --auto --package-citools
    ```
-   This auto-detects the stable compiler, builds the 12 code quality linters, and packages them to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
+   This auto-detects the stable compiler, builds the 11 third-party cargo crates (producing 14 cargo-tool executables including `cargo-c`'s 4 binaries, plus the builtin components), and packages them atomically to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
 
 2. **Deploy Subordinate Build Agents**:
    Distribute the generated archive to target servers and extract it directly into their Rust paths, avoiding compilation time or external dependency fetches:
@@ -535,10 +573,11 @@ This section is the authoritative reference for every tool installed by `--linte
 | **cargo-tarpaulin** | Coverage | Cargo tool | Generates LCOV/HTML code coverage reports (Linux only) |
 | **cargo-nextest** | Testing | Cargo tool | Parallel test runner with JUnit XML output for CI pipelines |
 | **cargo-bloat** | Performance | Cargo tool | Analyzes what is consuming space in compiled binaries |
+| **cargo-c** | C-ABI Build | Cargo tool | Installs `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest` to build/install C-ABI libs, headers, and `.pc` files |
 | **cargo-outdated** | Performance | Cargo tool | Reports crate dependencies that have newer versions available |
-| **cargo-udeps** | Analysis | Cargo tool | Unused dependency detection (run with `RUSTC_BOOTSTRAP=1`) |
+| **cargo-udeps** | Analysis | Cargo tool | Unused dependency detection (built and run with `RUSTC_BOOTSTRAP=1`) |
 
-> **Note:** Individual tool failures during `--linters` are non-fatal. The script reports a warning for any tool that cannot be installed and continues to the next one.
+> **Note:** `rust_cargo_install_tool` defaults to **unlocked** dependency resolution (equivalent to `cargo update` before compiling) to pull patched transitive dependencies, with a guarded `--locked` fallback and end-of-run security summary warning for any crate that falls back. Set `RUST_CARGO_LOCKED=true` for strict `--locked` builds, or `RUST_STRICT_UNLOCKED=true` to disable the fallback and fail instead. Compilation failures during `--linters` are **fatal** (`exit 16`), and packaging failures exit `18`, ensuring CI/CD pipelines never silently publish incomplete linter archives. Missing `cargo` emits an error and returns `1`. Non-zero `--version` probes in `--detect` are reported as `Broken` (`"broken"`).
 
 ---
 
@@ -648,4 +687,38 @@ These tools perform deep structural analysis of your code and dependency graph t
 - **Install:** `cargo install cargo-outdated`
 - **Objective:** Report which crate dependencies have newer versions available on crates.io.
 - **Description:** `cargo outdated` queries the crates.io registry and compares current `Cargo.toml` version constraints against the latest compatible and absolute latest releases. It highlights dependencies that are behind the latest SemVer-compatible release (`--depth 1`) as well as transitive dependencies (`--root-deps-only` to scope to direct deps). Useful for scheduled dependency refresh cycles and for ensuring the project is not accumulating security debt through outdated transitive dependencies.
+
+---
+
+### 7.7 C-ABI Library Building (`cargo-c`)
+
+- **Type:** Cargo tool (multi-binary crate)
+- **Install:** `cargo install --locked cargo-c`
+- **Installed binaries:** `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest` (no `cargo-c` executable exists)
+- **Objective:** Build, test, and install C-ABI-compatible libraries (`.so`/`.a`/`.dll`), generated C headers (`.h`), and `pkg-config` (`.pc`) files from Rust crates.
+- **Notes:** On Linux, `cargo-c` requires OpenSSL development headers and may also need `zlib` and `libcurl` headers (warnings are emitted when absent). All 4 installed binaries are tracked individually in `--detect` and bundled by `--package-citools`.
+
+---
+
+## 8. Exit Codes Reference
+
+| Exit Code | Error Name / Condition | Description |
+| :--- | :--- | :--- |
+| `1` | `Argument / Manifest / Cargo Error` | Invalid CLI usage/semver, failed stable manifest fetch, or missing `cargo` binary. |
+| `2` | `Root Required` | Non-root user invoked an install/build/package mode. |
+| `3` | `Invalid Base Folder` | `/opt/install` does not exist. |
+| `4` | `Download / SHA-256 Failure` | Failed to download archive or verify upstream `.sha256` checksum. |
+| `5` | `Extraction Error` | Failed to extract one of the downloaded Rust `.tar.xz` archives. |
+| `6` | `Extracted Layout Invalid` | Expected extracted directory missing after decompression. |
+| `7` | `Vendor Install Failed` | Missing `$dir/install.sh` or non-zero exit from vendor installer (`LOCAL` backup is rolled back). |
+| `8` | `Insufficient Disk Space` | Less than `1GB` free (toolchain-only) or `6GB` free (source compilation with `--linters`). |
+| `9` | `Missing OS Metadata / Lib` | `OS_DISTRIB`/`OS_ID` could not be determined. |
+| `10` | `Linter Archive Missing` | Explicitly specified `--linters <path>` file does not exist. |
+| `12` | `Linter Extraction / Validation Failed` | Archive failed integrity, traversal/symlink check, or extraction into `INSTALL_ROOT`. |
+| `13` | `OpenSSL Headers Missing` | `openssl-devel` / `libssl-dev` not detected. |
+| `14` | `C Compiler Missing` | No valid `gcc`/`clang` resolved (including `CC` / `CC_<target>`). |
+| `15` | `pkg-config Missing` | `pkg-config` is not installed. |
+| `16` | `Tool Compilation Error` | One or more cargo tools failed to build/install from source. |
+| `17` | `Unsafe Package Path` | `--package-citools` path contained `..` traversal. |
+| `18` | `Packaging Error` | No linter binaries found or `tar.xz` creation/verification failed. |
 

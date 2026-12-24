@@ -1,12 +1,13 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-#  /usr/src/redhat/SPECS/rust_upgrade_win.sh
-#  v1.0.1xg  2026/07/11  XDG / MIS Center
+#  rust_upgrade_win.sh
+#  v1.1.0xg  2026/12/24  XDG / MIS Center
 # -----------------------------------------------------------------------------
 #  Purpose:
 #    Automates Rust toolchain downloading, building, and deploying on Windows
 #    under Cygwin/MSYS2. Supports building custom unified packages with compiled
-#    linters/cargo tools in user-space (no admin rights) and deploying them.
+#    linters/cargo tools in user-space by default (system PATH updates require
+#    Administrator privileges) and deploying them.
 #
 #  Syntax:
 #    rust_upgrade_win.sh [--build] [--deploy] [--version <version> | --auto]
@@ -17,18 +18,28 @@
 # -----------------------------------------------------------------------------
 
 # ----- ENVIRONMENT AND INITIALIZATION -----
-set -e # Exit immediately if a command exits with a non-zero status
-set -u # Treat unset variables as an error
+set -euo pipefail # Exit on error, unset variable, or failed pipeline stage
 
 LOG_INFO_TO_STDERR=1
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMMON_LIB="${SCRIPT_DIR}/client_package_common.sh"
-if [ ! -f "${COMMON_LIB}" ]; then
-  echo -e "\n*** ERROR09: Shared library not found: ${COMMON_LIB}" >&2
-  exit 9
-fi
-# shellcheck source=client_package_common.sh
-source "${COMMON_LIB}"
+LIB_DIR="${SCRIPT_DIR}/lib"
+for _lib in pkg_core.sh pkg_transfer.sh pkg_archive.sh pkg_json.sh pkg_rust.sh; do
+  if [ ! -f "${LIB_DIR}/${_lib}" ]; then
+    echo -e "\n*** ERROR09: Shared library not found: ${LIB_DIR}/${_lib}" >&2
+    exit 9
+  fi
+done
+# shellcheck source=lib/pkg_core.sh
+source "${LIB_DIR}/pkg_core.sh"
+# shellcheck source=lib/pkg_transfer.sh
+source "${LIB_DIR}/pkg_transfer.sh"
+# shellcheck source=lib/pkg_archive.sh
+source "${LIB_DIR}/pkg_archive.sh"
+# shellcheck source=lib/pkg_json.sh
+source "${LIB_DIR}/pkg_json.sh"
+# shellcheck source=lib/pkg_rust.sh
+source "${LIB_DIR}/pkg_rust.sh"
+unset _lib
 # rust_upgrade_win.sh uses custom granular error codes and explicit messages
 trap - ERR
 
@@ -53,24 +64,15 @@ function to_unix_path() { to_posix_path "$@"; }
 # These are automatically resolved to POSIX paths (MSYS2 or Cygwin format) at startup.
 DEFAULT_TARGET_DIR="d:/dev/rust"
 DEFAULT_BUILD_DIR="f:/stage/upload/pending"
-RUST_URL_BASE="https://static.rust-lang.org/dist"
-XZ_OPTS="xz -T0"
+XZ_OPTS="${RUST_XZ_OPTS}"
 
-# Global configuration arrays for tools and components (DRY principle)
-GLOBAL_CARGO_TOOLS=(
-  "cargo-audit" "cargo-bloat" "cargo-deny" "cargo-geiger" "cargo-machete"
-  "cargo-nextest" "cargo-outdated" "cargo-semver-checks" "cargo-udeps"
-)
-GLOBAL_BUILTIN_TOOLS=(
-  "cargo-clippy" "clippy-driver" "cargo-fmt" "rustfmt" "rust-analyzer"
-)
-GLOBAL_OPTIONAL_COMPONENTS=(
-  "rust-docs"
-  "rust-docs-json-preview"
-  "rust-analysis-x86_64-pc-windows-gnu"
-  "rust-analysis-x86_64-unknown-linux-gnu"
-  "llvm-bitcode-linker-preview"
-)
+# Populate shared tool, binary, and component arrays from lib/pkg_rust.sh
+rust_populate_tool_arrays "windows"
+rust_populate_optional_components "windows" "x86_64"
+GLOBAL_CARGO_TOOLS=("${RUST_CARGO_TOOLS[@]}")
+GLOBAL_CARGO_BINS=("${RUST_CARGO_BINS[@]}")
+GLOBAL_BUILTIN_TOOLS=("${RUST_BUILTIN_TOOLS[@]}")
+GLOBAL_OPTIONAL_COMPONENTS=("${RUST_OPTIONAL_COMPONENTS[@]}")
 GLOBAL_EXCLUDE_COMPONENTS=(
   "clippy-preview" "rustfmt-preview" "rust-analyzer-preview" "rust-linters-custom"
   "${GLOBAL_OPTIONAL_COMPONENTS[@]}"
@@ -85,8 +87,14 @@ HOST_CPUS=$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")
 
 # Staged variables for traps
 TEMP_WORKSPACE=""
-DETECT_TMP_DIR=""
+RUST_DETECT_TMP_DIR=""
 DEPLOY_STAGING=""
+DEPLOY_BACKUP=""
+DEPLOY_IN_PROGRESS="false"
+DEPLOY_BACKED_UP_DIRS=()
+DEPLOY_MOVED_DIRS=()
+ACTIVE_LINTER_PIDS=()
+ACTIVE_BG_PIDS=()
 
 # Persistent directory to cache compiled tools across runs (DRY & speed optimization)
 # Can be overridden via RUST_PERSISTENT_TOOLS_DIR environment variable
@@ -112,9 +120,52 @@ function safe_delete() {
   done
 }
 
+# Synchronous safe deletion (NO --fast-win .trash.* rename/background rmdir).
+# MUST be used whenever the parent directory will subsequently be moved or copied.
+function safe_delete_sync() {
+  local path
+  for path in "$@"; do
+    [ -z "${path}" ] && continue
+    if [ -d "${path}" ] && [ ! -L "${path}" ]; then
+      safe_rm_rf "${path}" || exit 99
+    else
+      safe_rm_f "${path}" || exit 99
+    fi
+  done
+}
+
 # shellcheck disable=SC2329 # Chained onto EXIT trap
 cleanup() {
-  safe_delete "${TEMP_WORKSPACE:-}" "${DETECT_TMP_DIR:-}" "${DEPLOY_STAGING:-}"
+  local pid
+  if [ "${#ACTIVE_LINTER_PIDS[@]}" -gt 0 ] || [ "${#ACTIVE_BG_PIDS[@]}" -gt 0 ]; then
+    for pid in "${ACTIVE_LINTER_PIDS[@]}" "${ACTIVE_BG_PIDS[@]}"; do
+      [ -n "${pid}" ] && kill -TERM "${pid}" 2>/dev/null || true
+    done
+    for pid in "${ACTIVE_LINTER_PIDS[@]}" "${ACTIVE_BG_PIDS[@]}"; do
+      [ -n "${pid}" ] && wait "${pid}" 2>/dev/null || true
+    done
+    ACTIVE_LINTER_PIDS=()
+    ACTIVE_BG_PIDS=()
+  fi
+  if [ "${DEPLOY_IN_PROGRESS}" == "true" ] && [ -n "${DEPLOY_BACKUP:-}" ] && [ -d "${DEPLOY_BACKUP}" ]; then
+    local restore_dir
+    for restore_dir in "${DEPLOY_MOVED_DIRS[@]}"; do
+      safe_delete_sync "${TARGET_DIR}/${restore_dir}"
+    done
+    for restore_dir in "${DEPLOY_BACKED_UP_DIRS[@]}"; do
+      if [ -d "${DEPLOY_BACKUP}/${restore_dir}" ]; then
+        safe_delete_sync "${TARGET_DIR}/${restore_dir}"
+        mv "${DEPLOY_BACKUP}/${restore_dir}" "${TARGET_DIR}/${restore_dir}" 2>/dev/null || true
+      fi
+    done
+    safe_delete "${DEPLOY_BACKUP}"
+    DEPLOY_BACKUP=""
+    DEPLOY_IN_PROGRESS="false"
+  elif [ -n "${DEPLOY_BACKUP:-}" ] && [ -d "${DEPLOY_BACKUP}" ]; then
+    safe_delete "${DEPLOY_BACKUP}"
+    DEPLOY_BACKUP=""
+  fi
+  safe_delete "${TEMP_WORKSPACE:-}" "${RUST_DETECT_TMP_DIR:-}" "${DEPLOY_STAGING:-}"
   cleanup_workspace
 }
 trap cleanup EXIT
@@ -122,7 +173,7 @@ trap cleanup EXIT
 # -----------------------------------------------------------------------------
 # Function:    configure_compiler_env
 # Description: Normalizes compiler paths, exports CC and compiler target variables,
-#              and enables LLD linker optimizations if LLD is detected.
+#              and enables LLD linker optimizations if LLD is detected and usable.
 # Arguments:   $1 - Path to C compiler
 # Returns:     None
 # -----------------------------------------------------------------------------
@@ -130,15 +181,24 @@ function configure_compiler_env() {
   local cc_path="$1"
   [ -z "${cc_path}" ] && return 0
 
-  local cc_win
-  cc_win=$(to_win_path "${cc_path}")
-  CC="${cc_win}"
+  local cc_mixed
+  cc_mixed=$(to_mixed_path "${cc_path}")
+  CC="${cc_mixed}"
   export CC
-  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${cc_win}"
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${cc_mixed}"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
 
-  local cc_dir="${cc_path%/*}"
-  if [ -f "${cc_dir}/ld.lld.exe" ] || [ -f "${cc_dir}/lld.exe" ] || command -v lld.exe &>/dev/null; then
+  local cc_dir
+  cc_dir=$(dirname "${cc_path}")
+  local use_lld="false"
+  if [ -x "${cc_dir}/ld.lld.exe" ] && "${cc_dir}/ld.lld.exe" --version &>/dev/null; then
+    use_lld="true"
+  elif [ -x "${cc_dir}/lld.exe" ] && "${cc_dir}/lld.exe" --version &>/dev/null; then
+    use_lld="true"
+  elif command -v lld.exe &>/dev/null && lld.exe --version &>/dev/null; then
+    use_lld="true"
+  fi
+  if [ "${use_lld}" == "true" ]; then
     if [[ -z "${RUSTFLAGS:-}" ]]; then
       export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
     elif [[ "${RUSTFLAGS}" != *"-fuse-ld=lld"* ]]; then
@@ -172,56 +232,80 @@ function register_manifest_components() {
       comp_name="${comp_name##*/}"
       printf '%s\n' "${comp_name}"
     fi
-  done >> "${manifest_file}"
+  done >>"${manifest_file}"
 }
 
 # -----------------------------------------------------------------------------
 # Function:    update_windows_path
 # Description: Persistently appends a folder to the Windows PATH environment
-#              variable using PowerShell environment classes. Normalizes slashes
-#              and handles case-insensitive checks to prevent duplicate paths.
+#              variable via Microsoft.Win32.Registry, passing values through
+#              environment variables (no command interpolation) and preserving
+#              REG_EXPAND_SZ value kind and unexpanded %VAR% entries.
 # Arguments:   $1 - Target registry scope ('User' or 'Machine').
 #              $2 - Windows path to append.
-# Returns:     0 if successfully added, 1 if path was already present.
+# Returns:     0 if successfully added, 1 if path was already present,
+#              2 if registry access/update failed.
 # -----------------------------------------------------------------------------
 function update_windows_path() {
   local target_scope="$1"
   local path_to_add="$2"
-  
+
   # Normalize target path to add (use backslashes, strip trailing slashes)
   local norm_add
   norm_add=$(to_win_path "${path_to_add}")
   while [[ "${norm_add}" == *\\ ]]; do
     norm_add="${norm_add%\\}"
   done
-  
-  local current_val
-  current_val=$(powershell.exe -Command "[Environment]::GetEnvironmentVariable('Path', '${target_scope}')")
-  current_val="${current_val//$'\r'/}"
-  current_val="${current_val%$'\n'}"
-  
-  # Compare case-insensitively and normalize existing paths in split registry value
-  local path_exists="false"
-  local ORIG_IFS="${IFS}"
-  IFS=';'
-  for p in ${current_val}; do
-    local norm_p="${p}"
-    while [[ "${norm_p}" == *\\ ]]; do
-      norm_p="${norm_p%\\}"
-    done
-    if [ "${norm_p,,}" == "${norm_add,,}" ]; then
-      path_exists="true"
-      break
-    fi
-  done
-  IFS="${ORIG_IFS}"
-  
-  if [ "${path_exists}" == "false" ]; then
-    powershell.exe -Command "[Environment]::SetEnvironmentVariable('Path', \"${current_val};${norm_add}\", '${target_scope}')"
-    return 0
-  else
-    return 1
-  fi
+
+  local ps_rc=0
+  # shellcheck disable=SC2016 # Intentional single-quoted PowerShell script; values passed via env vars
+  _RUST_PATH_SCOPE="${target_scope}" _RUST_PATH_ADD="${norm_add}" \
+    powershell.exe -NoProfile -NonInteractive -Command '
+      $scope = $env:_RUST_PATH_SCOPE
+      $add = $env:_RUST_PATH_ADD
+      if ($scope -eq "User") {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+      } elseif ($scope -eq "Machine") {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Session Manager\Environment", $true)
+      } else {
+        exit 2
+      }
+      if (-not $key) { exit 2 }
+      try {
+        $kind = try { $key.GetValueKind("Path") } catch { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $current = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $current) { $current = "" }
+        $normAdd = $add.TrimEnd([char]92)
+        $parts = @($current -split ";" | Where-Object { $_ -ne "" })
+        foreach ($p in $parts) {
+          if ($p.TrimEnd([char]92).ToLowerInvariant() -eq $normAdd.ToLowerInvariant()) {
+            exit 10
+          }
+        }
+        $newVal = if ($parts.Count -eq 0) { $normAdd } else { ($current.TrimEnd(";") + ";" + $normAdd) }
+        $key.SetValue("Path", $newVal, $kind)
+        try {
+          $sig = "[System.Runtime.InteropServices.DllImport(`"user32.dll`", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);"
+          Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition $sig -ErrorAction Stop
+          $res = [System.UIntPtr]::Zero
+          [void][Win32.NativeMethods]::SendMessageTimeout([System.IntPtr]0xffff, 0x001A, [System.UIntPtr]::Zero, "Environment", 2, 5000, [ref]$res)
+        } catch {
+          # Non-fatal: PATH is already persisted in registry
+        }
+        exit 0
+      } finally {
+        $key.Close()
+      }
+    ' || ps_rc=$?
+
+  case "${ps_rc}" in
+    0) return 0 ;;
+    10) return 1 ;;
+    *)
+      echo "*** ERROR: Failed to update ${target_scope} PATH registry value (exit=${ps_rc})." >&2
+      return 2
+      ;;
+  esac
 }
 
 # -----------------------------------------------------------------------------
@@ -245,12 +329,14 @@ function show_help() {
   echo "  --detect [text|json] Detect current Rust installation and linters status."
   echo "  --linters [<path>]   Install linters/cargo tools. If <path> is provided, extracts"
   echo "                       precompiled binaries directly from that archive."
-  echo "  --package-citools [p] Package compiled linters into a tar.xz archive."
+  echo "  --package-citools [path] Package compiled linters into a tar.xz archive."
   echo ""
   echo "Options:"
   echo "  --version <version>  Specify the target Rust version (e.g., 1.96.1)."
   echo "  --auto               Auto-detect the latest stable Rust version."
   echo "  --cc <path>          Path to custom C compiler (e.g., d:/dev/mingw64/bin/gcc.exe)."
+  echo "  --perl <path>        Path to native Windows Perl (e.g., Strawberry Perl root d:/dev/perl,"
+  echo "                       bin dir, or perl.exe). Overrides PERL env var."
   echo "  --path-update <mode> PATH update mode: none (default), user, system, script."
   echo "                         none:   Do not modify environment variables."
   echo "                         user:   Persistently append bin/ to User PATH (via registry/setx)."
@@ -258,7 +344,7 @@ function show_help() {
   echo "                         script: Generate local setup scripts (env.sh / env.bat)."
   echo "  --target-dir <path>  Target directory for --deploy (default: d:/dev/rust)."
   echo "  --build-dir <path>   Output directory for built packages (default: f:/stage/upload/pending)."
-  echo "  --archive-path <pat> Path to custom archive to deploy (omitting defaults to pending folder)."
+  echo "  --archive-path <path> Path to custom archive to deploy (omitting defaults to pending folder)."
   echo "  --force              Force download, compilation, or deployment even if versions match."
   echo "  --core-components    Deploy core compiler only (exclude docs, preview components)."
   echo "  --no-lto             Disable Link-Time Optimization (LTO) and use parallel codegen"
@@ -266,6 +352,10 @@ function show_help() {
   echo "  --jobs, -j <n>       Number of parallel linter build workers (default: auto from CPU cores)."
   echo "  --log [file]         Redirect stdout/stderr to a log file (default: /var/log/rust_upgrade_win.log)."
   echo "  --help, -h           Show this help message and exit."
+  echo ""
+  echo "Bundled cargo tools include cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)."
+  echo "Cargo install defaults to unlocked resolution (latest compatible deps) with --locked fallback."
+  echo "Env overrides: RUST_CARGO_LOCKED=true (strict --locked), RUST_STRICT_UNLOCKED=true (no fallback)."
   echo ""
 }
 
@@ -278,6 +368,8 @@ RUST_VERSION=""
 HAS_VERSION="false"
 HAS_AUTO="false"
 CC_CUSTOM_PATH=""
+PERL_CUSTOM_PATH="${PERL:-}"
+PERL_FROM_CLI="false"
 PATH_UPDATE_MODE="none"
 TARGET_DIR="${DEFAULT_TARGET_DIR}"
 BUILD_DIR="${DEFAULT_BUILD_DIR}"
@@ -308,7 +400,10 @@ while [ $# -gt 0 ]; do
       RUN_DETECT="true"
       if [ -n "${2:-}" ] && [[ "${2}" != -* ]]; then
         case "$2" in
-          text|json) DETECT_FORMAT="$2"; shift 2 ;;
+          text | json)
+            DETECT_FORMAT="$2"
+            shift 2
+            ;;
           *) echo "ERROR: --detect format must be 'text' or 'json'." && exit 1 ;;
         esac
       else
@@ -316,10 +411,7 @@ while [ $# -gt 0 ]; do
       fi
       ;;
     --version)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --version requires an argument (e.g. 1.96.1)." && exit 1
-      fi
-      RUST_VERSION="$2"
+      RUST_VERSION=$(require_opt_value "--version" "${2:-}" 1)
       HAS_VERSION="true"
       shift 2
       ;;
@@ -328,40 +420,34 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --cc)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --cc requires a compiler path." && exit 1
-      fi
-      CC_CUSTOM_PATH="$2"
+      CC_CUSTOM_PATH=$(require_opt_value "--cc" "${2:-}" 1)
+      shift 2
+      ;;
+    --perl)
+      PERL_CUSTOM_PATH=$(require_opt_value "--perl" "${2:-}" 1)
+      PERL_FROM_CLI="true"
       shift 2
       ;;
     --path-update)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --path-update requires a mode: none, user, system, script." && exit 1
-      fi
-      case "$2" in
-        none|user|system|script) PATH_UPDATE_MODE="$2"; shift 2 ;;
+      val=$(require_opt_value "--path-update" "${2:-}" 1)
+      case "${val}" in
+        none | user | system | script)
+          PATH_UPDATE_MODE="${val}"
+          shift 2
+          ;;
         *) echo "ERROR: Invalid PATH mode. Options: none, user, system, script." && exit 1 ;;
       esac
       ;;
     --target-dir)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --target-dir requires a path." && exit 1
-      fi
-      TARGET_DIR="$2"
+      TARGET_DIR=$(require_opt_value "--target-dir" "${2:-}" 1)
       shift 2
       ;;
     --build-dir)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --build-dir requires a path." && exit 1
-      fi
-      BUILD_DIR="$2"
+      BUILD_DIR=$(require_opt_value "--build-dir" "${2:-}" 1)
       shift 2
       ;;
     --archive-path)
-      if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --archive-path requires a path." && exit 1
-      fi
-      ARCHIVE_PATH="$2"
+      ARCHIVE_PATH=$(require_opt_value "--archive-path" "${2:-}" 1)
       shift 2
       ;;
     --force)
@@ -403,7 +489,7 @@ while [ $# -gt 0 ]; do
       NO_LTO="true"
       shift
       ;;
-    -j|--jobs)
+    -j | --jobs)
       if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -lt 1 ]; then
         echo "ERROR: $1 requires a positive integer." && exit 1
       fi
@@ -418,7 +504,7 @@ while [ $# -gt 0 ]; do
       PARALLEL_JOBS="${val}"
       shift
       ;;
-    -h|--help)
+    -h | --help)
       SHOW_HELP="true"
       shift
       ;;
@@ -463,6 +549,21 @@ if [ "${HAS_VERSION}" == "true" ] && [ "${HAS_AUTO}" == "true" ]; then
   exit 1
 fi
 
+# Validate explicit --version format to prevent URL/path traversal
+if [ "${HAS_VERSION}" == "true" ] && ! rust_validate_semver "${RUST_VERSION}"; then
+  echo "ERROR: Invalid --version format '${RUST_VERSION}'. Expected semver (e.g., 1.96.1)."
+  exit 1
+fi
+
+# Normalize user/default paths to native POSIX format for consistent Cygwin/MSYS2 behavior
+TARGET_DIR=$(to_unix_path "${TARGET_DIR}")
+BUILD_DIR=$(to_unix_path "${BUILD_DIR}")
+[ -n "${ARCHIVE_PATH}" ] && ARCHIVE_PATH=$(to_unix_path "${ARCHIVE_PATH}")
+[ -n "${LINTERS_ARCHIVE}" ] && LINTERS_ARCHIVE=$(to_unix_path "${LINTERS_ARCHIVE}")
+if [ -n "${PACKAGE_CITOOLS_NAME}" ] && { [[ "${PACKAGE_CITOOLS_NAME}" == */* ]] || [[ "${PACKAGE_CITOOLS_NAME}" == *\\* ]]; }; then
+  PACKAGE_CITOOLS_NAME=$(to_unix_path "${PACKAGE_CITOOLS_NAME}")
+fi
+
 if [ "${PATH_UPDATE_MODE}" == "system" ] && [ "$(is_elevated)" != "true" ]; then
   echo -e "\n*** ERROR02: Administrator privileges are required for system PATH updates."
   exit 2
@@ -475,23 +576,27 @@ if [ "${RUN_BUILD}" == "true" ] || [ "${RUN_DEPLOY}" == "true" ] || [ "${HAS_LIN
   mkdir -p "${TEMP_WORKSPACE}"
 fi
 
-# Log Redirection
+# Log Redirection (preserve clean JSON on stdout for --detect json)
 if [ "${HAS_LOG}" == "true" ]; then
   LOG_DIR=$(dirname "${LOG_FILE}")
   mkdir -p "${LOG_DIR}"
-  exec >> "${LOG_FILE}" 2>&1
-  echo -e "\n--- Log session started: $(date) ---"
+  if [ "${RUN_DETECT}" == "true" ] && [ "${DETECT_FORMAT}" == "json" ]; then
+    exec 2>>"${LOG_FILE}"
+  else
+    exec >>"${LOG_FILE}" 2>&1
+    echo -e "\n--- Log session started: $(date) ---"
+  fi
 fi
 
 # -----------------------------------------------------------------------------
 # Function:    resolve_cc
 # Description: Dynamically locates and validates a suitable C compiler (GCC/MinGW)
-#              on the host system. Evaluates CLI custom options, active 
+#              on the host system. Evaluates CLI custom options, active
 #              environment variables, and standard installation directory paths.
-#              Excludes native POSIX compilers (Cygwin/MSYS2 native GCC) to 
+#              Excludes native POSIX compilers (Cygwin/MSYS2 native GCC) to
 #              avoid runtime DLL dependency conflicts.
 # Arguments:   None
-# Returns:     Prints the absolute POSIX path of the resolved compiler, or 
+# Returns:     Prints the absolute POSIX path of the resolved compiler, or
 #              returns empty if no compiler is found.
 # -----------------------------------------------------------------------------
 function resolve_cc() {
@@ -504,7 +609,7 @@ function resolve_cc() {
     if [ -x "${cli_cc_posix}" ]; then
       cc_resolved="${cli_cc_posix}"
     else
-      echo "*** WARNING: Specified C compiler at [${CC_CUSTOM_PATH}] was not found or is not executable."
+      echo "*** WARNING: Specified C compiler at [${CC_CUSTOM_PATH}] was not found or is not executable." >&2
     fi
   fi
 
@@ -516,13 +621,13 @@ function resolve_cc() {
       local resolved_val
       resolved_val=$(command -v "${env_cc_posix}")
       # Skip Cygwin/MSYS2 native compilers which depend on cygwin1.dll/msys-2.0.dll
-      if [[ "${resolved_val}" != "/usr/bin/gcc"* ]] && [[ "${resolved_val}" != "/bin/gcc"* ]] && \
-         [[ "${resolved_val}" != "/usr/bin/clang"* ]] && [[ "${resolved_val}" != "/bin/clang"* ]]; then
+      if [[ "${resolved_val}" != "/usr/bin/gcc"* ]] && [[ "${resolved_val}" != "/bin/gcc"* ]] &&
+        [[ "${resolved_val}" != "/usr/bin/clang"* ]] && [[ "${resolved_val}" != "/bin/clang"* ]]; then
         cc_resolved="${resolved_val}"
       fi
     elif [ -x "${env_cc_posix}" ]; then
-      if [[ "${env_cc_posix}" != "/usr/bin/gcc"* ]] && [[ "${env_cc_posix}" != "/bin/gcc"* ]] && \
-         [[ "${env_cc_posix}" != "/usr/bin/clang"* ]] && [[ "${env_cc_posix}" != "/bin/clang"* ]]; then
+      if [[ "${env_cc_posix}" != "/usr/bin/gcc"* ]] && [[ "${env_cc_posix}" != "/bin/gcc"* ]] &&
+        [[ "${env_cc_posix}" != "/usr/bin/clang"* ]] && [[ "${env_cc_posix}" != "/bin/clang"* ]]; then
         cc_resolved="${env_cc_posix}"
       fi
     fi
@@ -576,6 +681,89 @@ function resolve_cc() {
 }
 
 # -----------------------------------------------------------------------------
+# Function:    _normalize_perl_candidate
+# Description: Resolves a user-supplied Perl path (root directory like
+#              d:/dev/perl, bin directory, or perl.exe) to an executable POSIX
+#              path, or prints nothing if not found.
+# -----------------------------------------------------------------------------
+function _normalize_perl_candidate() {
+  local raw="${1:-}"
+  [ -z "${raw}" ] && return 0
+
+  local p
+  p=$(to_unix_path "${raw}")
+  p="${p%/}"
+
+  if [ -f "${p}" ] && [ -x "${p}" ]; then
+    echo "${p}"
+  elif [ -f "${p}/perl/bin/perl.exe" ] && [ -x "${p}/perl/bin/perl.exe" ]; then
+    echo "${p}/perl/bin/perl.exe"
+  elif [ -f "${p}/bin/perl.exe" ] && [ -x "${p}/bin/perl.exe" ]; then
+    echo "${p}/bin/perl.exe"
+  elif [ -f "${p}/perl.exe" ] && [ -x "${p}/perl.exe" ]; then
+    echo "${p}/perl.exe"
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Function:    resolve_perl
+# Description: Locates a native Windows Perl (preferring Strawberry Perl over
+#              POSIX Cygwin/MSYS /usr/bin/perl) for cargo-c vendored OpenSSL
+#              builds. Order: --perl -> PERL env var -> common Strawberry Perl
+#              locations -> non-POSIX perl.exe on PATH -> fallback perl on PATH.
+# -----------------------------------------------------------------------------
+function resolve_perl() {
+  local perl_resolved=""
+
+  # 1. Check CLI (--perl) unconditionally, or PERL env var (skipping POSIX perl from env)
+  if [ -n "${PERL_CUSTOM_PATH:-}" ]; then
+    local candidate
+    candidate=$(_normalize_perl_candidate "${PERL_CUSTOM_PATH}")
+    if [ -z "${candidate}" ]; then
+      echo "*** WARNING: Specified Perl at [${PERL_CUSTOM_PATH}] was not found or is not executable." >&2
+    elif [ "${PERL_FROM_CLI:-false}" != "true" ] && { [[ "${candidate}" == "/usr/bin/perl"* ]] || [[ "${candidate}" == "/bin/perl"* ]]; }; then
+      : # Skip inherited POSIX Cygwin/MSYS perl in favor of native Strawberry Perl
+    else
+      perl_resolved="${candidate}"
+    fi
+  fi
+
+  # 2. Check common native Windows Strawberry Perl locations
+  if [ -z "${perl_resolved}" ]; then
+    local common_perls=(
+      "d:/dev/perl/perl/bin/perl.exe"
+      "d:/dev/strawberry/perl/bin/perl.exe"
+      "c:/strawberry/perl/bin/perl.exe"
+      "c:/dev/perl/perl/bin/perl.exe"
+    )
+    local p posix_p
+    for p in "${common_perls[@]}"; do
+      posix_p=$(to_unix_path "${p}")
+      if [ -x "${posix_p}" ]; then
+        perl_resolved="${posix_p}"
+        break
+      fi
+    done
+  fi
+
+  # 3. Check PATH for a non-POSIX perl.exe
+  if [ -z "${perl_resolved}" ] && command -v perl.exe &>/dev/null; then
+    local path_perl
+    path_perl=$(command -v perl.exe)
+    if [[ "${path_perl}" != "/usr/bin/perl"* ]] && [[ "${path_perl}" != "/bin/perl"* ]]; then
+      perl_resolved="${path_perl}"
+    fi
+  fi
+
+  # 4. Final fallback: any perl on PATH (may be POSIX Cygwin/MSYS perl)
+  if [ -z "${perl_resolved}" ] && command -v perl &>/dev/null; then
+    perl_resolved=$(command -v perl)
+  fi
+
+  echo "${perl_resolved}"
+}
+
+# -----------------------------------------------------------------------------
 #  Function: install_linters
 #  Description:
 #    Installs Rust code quality tools. If LINTERS_ARCHIVE is provided, extracts
@@ -587,14 +775,17 @@ function install_linters() {
   local target_bin_dir="${install_root}/bin"
   mkdir -p "${target_bin_dir}"
 
-  # If an archive is specified, extract it
+  # If an archive is specified, validate and extract it via shared pkg_archive.sh
   if [ -n "${LINTERS_ARCHIVE}" ]; then
     if [ ! -f "${LINTERS_ARCHIVE}" ]; then
       echo "*** ERROR10: Archive file [${LINTERS_ARCHIVE}] does not exist." && exit 10
     fi
     echo ""
     echo ">> Extracting precompiled linter binaries from [${LINTERS_ARCHIVE}]..."
-    tar --force-local -C "${install_root}" -I "${XZ_OPTS}" -xf "${LINTERS_ARCHIVE}"
+    if ! extract_verified_tar_xz "${LINTERS_ARCHIVE}" "${install_root}" "${XZ_OPTS}"; then
+      echo "*** ERROR11: Failed to validate or extract [${LINTERS_ARCHIVE}]." >&2
+      exit 11
+    fi
     echo "   OK"
     return 0
   fi
@@ -615,18 +806,20 @@ function install_linters() {
 
   local BIN_DIR
   BIN_DIR=$(dirname "${CARGO_BIN}")
-  
+  local TOOLCHAIN_ROOT
+  TOOLCHAIN_ROOT=$(dirname "${BIN_DIR}")
+
   # Setup paths and compiler options
   local CC_PATH
   CC_PATH=$(resolve_cc)
   if [ -z "${CC_PATH}" ]; then
-    local BUNDLED_GCC_PATH="${BIN_DIR}/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe"
+    local BUNDLED_GCC_PATH="${TOOLCHAIN_ROOT}/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe"
     if [ -f "${BUNDLED_GCC_PATH}" ]; then
       CC_PATH="${BUNDLED_GCC_PATH}"
     fi
   fi
 
-  # Copy LLD linker if missing from compiler directory to speed up compilation
+  # Copy LLD linker only into our own bootstrap sandbox (never mutate system MinGW dirs)
   if [ -n "${CC_PATH}" ]; then
     local cc_dir
     cc_dir=$(dirname "${CC_PATH}")
@@ -638,18 +831,17 @@ function install_linters() {
     fi
 
     if [ "${needs_lld}" == "true" ]; then
-      local toolchain_root
-      toolchain_root=$(dirname "${BIN_DIR}")
-      local source_lld="${toolchain_root}/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe"
-      if [ -f "${source_lld}" ]; then
-        echo "   [+] LLD linker not found or broken in compiler directory. Copying from Rust standard library..."
-        # Remove potentially broken wrapper if it exists before copying
+      local source_lld="${TOOLCHAIN_ROOT}/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe"
+      if [ -n "${BOOTSTRAP_BIN_DIR:-}" ] && [[ "${cc_dir}/" == "${BOOTSTRAP_BIN_DIR}/"* ]] && [ -f "${source_lld}" ]; then
+        echo "   [+] LLD linker not found or broken in sandbox compiler dir. Copying rust-lld.exe..."
         [ -f "${cc_dir}/ld.lld.exe" ] && rm -f "${cc_dir}/ld.lld.exe"
         if cp "${source_lld}" "${cc_dir}/ld.lld.exe" 2>/dev/null; then
           echo "       Successfully copied LLD to $(to_mixed_path "${cc_dir}/ld.lld.exe")"
         else
-          echo "       WARNING: Failed to copy LLD (check write permissions for ${cc_dir})"
+          echo "       WARNING: Failed to copy LLD (check write permissions for ${cc_dir})" >&2
         fi
+      else
+        echo "   [!] WARNING: LLD linker missing or broken in [$(to_mixed_path "${cc_dir}")]; skipping modification of external compiler directory." >&2
       fi
     fi
   fi
@@ -658,28 +850,108 @@ function install_linters() {
   echo -e "\n>> Compiling third-party tools/linters..."
   local ORIGINAL_PATH="${PATH}"
   local cc_dir=""
-  [ -n "${CC_PATH:-}" ] && cc_dir="${CC_PATH%/*}"
-  export PATH="${PERSISTENT_TOOLS_DIR}/bin:${BIN_DIR}:${cc_dir}:${PATH}"
+  [ -n "${CC_PATH:-}" ] && cc_dir=$(dirname "${CC_PATH}")
+  export PATH="${PERSISTENT_TOOLS_DIR}/bin:${BIN_DIR}${cc_dir:+:${cc_dir}}:${PATH}"
 
   configure_compiler_env "${CC_PATH}"
   export CARGO_REGISTRIES_CRATES_IO_PROTOCOL="${CARGO_REGISTRIES_CRATES_IO_PROTOCOL:-sparse}"
 
   mkdir -p "${PERSISTENT_TOOLS_DIR}/bin"
 
+  # Track active rustc version in cache stamp so Rust upgrades trigger clean rebuilds
+  local active_rustc_ver="unknown"
+  if [ -x "${BIN_DIR}/rustc.exe" ]; then
+    active_rustc_ver=$("${BIN_DIR}/rustc.exe" --version 2>/dev/null | tr -d '\r' || echo "unknown")
+    [ -z "${active_rustc_ver}" ] && active_rustc_ver="unknown"
+  fi
+  local cache_stamp="${PERSISTENT_TOOLS_DIR}/.rustc_version"
+  local cached_rustc_ver=""
+  [ -f "${cache_stamp}" ] && IFS= read -r cached_rustc_ver <"${cache_stamp}" || true
+  local cache_valid="true"
+  if [ "${active_rustc_ver}" == "unknown" ] || [ "${cached_rustc_ver}" != "${active_rustc_ver}" ]; then
+    if [ "${active_rustc_ver}" == "unknown" ]; then
+      echo "   [+] Active rustc version could not be determined; bypassing tool cache."
+    elif [ -n "${cached_rustc_ver}" ]; then
+      echo "   [+] Cached tools built with [${cached_rustc_ver}], active is [${active_rustc_ver}]; rebuilding all tools."
+    fi
+    cache_valid="false"
+  fi
+
   local CARGO_TOOLS=("${GLOBAL_CARGO_TOOLS[@]}")
   local pending_tools=()
   local tool
   for tool in "${CARGO_TOOLS[@]}"; do
-    # Check if binary already exists in PERSISTENT_TOOLS_DIR/bin to bypass redundant installation checks
-    if [ "${FORCE_INSTALL}" != "true" ] && [ -f "${PERSISTENT_TOOLS_DIR}/bin/${tool}.exe" ]; then
+    # Check if binary (or all binaries for multi-binary crates) already exists in PERSISTENT_TOOLS_DIR/bin
+    local is_cached="true"
+    local bin_name
+    while IFS= read -r bin_name; do
+      if [ ! -f "${PERSISTENT_TOOLS_DIR}/bin/${bin_name}.exe" ]; then
+        is_cached="false"
+        break
+      fi
+    done < <(rust_tool_bins "${tool}")
+    if [ "${FORCE_INSTALL}" != "true" ] && [ "${cache_valid}" == "true" ] && [ "${is_cached}" == "true" ]; then
       echo "   [+] ${tool} is already installed (cached), skipping."
     else
       pending_tools+=("${tool}")
     fi
   done
 
+  # Determine whether cargo-c requires --features=vendored-openssl on Windows GNU
+  local cargo_c_extra_args=()
+  local cargo_c_perl=""
+  local cargo_c_perl_dir=""
+  local cargo_c_make=""
+  local need_cargo_c="false"
+  local pt
+  for pt in "${pending_tools[@]}"; do
+    [ "${pt}" == "cargo-c" ] && need_cargo_c="true" && break
+  done
+  local has_ext_openssl="false"
+  if [ -n "${OPENSSL_DIR:-}" ] || [ -n "${OPENSSL_INCLUDE_DIR:-}" ]; then
+    has_ext_openssl="true"
+  elif [ -n "${cc_dir}" ] && { [ -f "${cc_dir}/../include/openssl/ssl.h" ] || [ -f "${cc_dir}/../x86_64-w64-mingw32/include/openssl/ssl.h" ]; }; then
+    has_ext_openssl="true"
+  fi
+  if [ "${need_cargo_c}" == "true" ] && [ "${has_ext_openssl}" == "false" ]; then
+    local perl_path=""
+    perl_path=$(resolve_perl)
+    local has_make="false"
+    if command -v make &>/dev/null; then
+      has_make="true"
+    elif [ -n "${perl_path}" ]; then
+      if [[ "${perl_path,,}" == */perl/bin/perl.exe ]]; then
+        local perl_root="${perl_path:0:${#perl_path}-18}"
+        if [ -x "${perl_root}/c/bin/gmake.exe" ]; then
+          has_make="true"
+          cargo_c_make=$(to_mixed_path "${perl_root}/c/bin/gmake.exe")
+        fi
+      fi
+    fi
+    if [ -n "${perl_path}" ] && [ "${has_make}" == "true" ]; then
+      if [[ "${perl_path}" == "/usr/bin/perl"* ]] || [[ "${perl_path}" == "/bin/perl"* ]]; then
+        echo "   [!] WARNING: Resolved perl [${perl_path}] is POSIX Cygwin/MSYS perl; set --perl <path> or PERL (e.g. d:/dev/perl) for Strawberry Perl." >&2
+      else
+        cargo_c_perl=$(to_mixed_path "${perl_path}")
+        cargo_c_perl_dir=$(dirname "${perl_path}")
+        echo "   [+] Using native Perl for cargo-c: ${cargo_c_perl}"
+      fi
+      echo "   [+] No external OpenSSL detected for cargo-c; enabling --features=vendored-openssl."
+      cargo_c_extra_args=("--features=vendored-openssl")
+    else
+      echo "*** ERROR14: cargo-c requires OPENSSL_DIR/OPENSSL_INCLUDE_DIR/MinGW OpenSSL headers or native Perl (--perl / PERL) + make for --features=vendored-openssl." >&2
+      exit 14
+    fi
+  fi
+
   local failed_tools=()
+  local locked_fallback_dir=""
   if [ ${#pending_tools[@]} -gt 0 ]; then
+    locked_fallback_dir=$(mktemp -d -p "${TEMP_WORKSPACE:-${SYS_TMP_DIR}}" rust-locked-fallback-XXXXXX)
+    export RUST_LOCKED_FALLBACK_DIR="${locked_fallback_dir}"
+    local crate_work_root=""
+    crate_work_root=$(mktemp -d -p "${TEMP_WORKSPACE:-${SYS_TMP_DIR}}" rc-XXXXXX)
+    export RUST_CRATE_WORK_ROOT="${crate_work_root}"
     local worker_count
     if [ -n "${PARALLEL_JOBS:-}" ]; then
       worker_count="${PARALLEL_JOBS}"
@@ -695,28 +967,35 @@ function install_linters() {
 
     local cargo_jobs_per_worker="${CARGO_BUILD_JOBS:-}"
     if [ -z "${cargo_jobs_per_worker}" ]; then
-      cargo_jobs_per_worker=$(( (HOST_CPUS + worker_count - 1) / worker_count ))
+      cargo_jobs_per_worker=$(((HOST_CPUS + worker_count - 1) / worker_count))
       [ "${cargo_jobs_per_worker}" -lt 1 ] && cargo_jobs_per_worker=1
     fi
+
+    _apply_cargo_c_env() {
+      if [ "$1" == "cargo-c" ] && [ -n "${cargo_c_perl}" ]; then
+        export PERL="${cargo_c_perl}"
+        [ -n "${cargo_c_make}" ] && export MAKE="${cargo_c_make}"
+        export PATH="${PERSISTENT_TOOLS_DIR}/bin:${BIN_DIR}${cc_dir:+:${cc_dir}}:${cargo_c_perl_dir}:${ORIGINAL_PATH}"
+      fi
+    }
 
     if [ "${worker_count}" -eq 1 ]; then
       local win_persistent_root
       win_persistent_root=$(to_win_path "${PERSISTENT_TOOLS_DIR}")
       for tool in "${pending_tools[@]}"; do
         echo "   [+] Installing ${tool}..."
-        local install_args=("--root" "${win_persistent_root}" "--locked")
-        [ "${FORCE_INSTALL}" == "true" ] && install_args+=("--force")
+        local -a extra_args=()
+        [ "${tool}" == "cargo-c" ] && [ "${#cargo_c_extra_args[@]}" -gt 0 ] && extra_args=("${cargo_c_extra_args[@]}")
 
+        local tool_log="${crate_work_root}/${tool}.log"
         local install_success="true"
-        if [ "${tool}" == "cargo-udeps" ]; then
-          CARGO_BUILD_JOBS="${cargo_jobs_per_worker}" RUSTC_BOOTSTRAP=1 "${CARGO_BIN}" install "${install_args[@]}" "${tool}" || install_success="false"
-        else
-          CARGO_BUILD_JOBS="${cargo_jobs_per_worker}" "${CARGO_BIN}" install "${install_args[@]}" "${tool}" || install_success="false"
-        fi
+        (
+          _apply_cargo_c_env "${tool}"
+          rust_install_tool_logged "${CARGO_BIN}" "${win_persistent_root}" "${tool}" "${FORCE_INSTALL}" "${cargo_jobs_per_worker}" \
+            "${tool_log}" "${locked_fallback_dir}" "${SYS_TMP_DIR}/devops" "true" ${extra_args[@]+"${extra_args[@]}"}
+        ) || install_success="false"
 
-        if [ "${install_success}" == "true" ]; then
-          echo "      OK"
-        else
+        if [ "${install_success}" != "true" ]; then
           echo "      ERROR: failed to install [${tool}]"
           failed_tools+=("${tool}")
         fi
@@ -736,7 +1015,7 @@ function install_linters() {
         local finished_pid=""
         local job_exit=0
 
-        if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
           if wait -n -p finished_pid; then
             job_exit=0
           else
@@ -772,7 +1051,7 @@ function install_linters() {
             if [ ${#built_bins[@]} -gt 0 ]; then
               mv -f "${built_bins[@]}" "${PERSISTENT_TOOLS_DIR}/bin/"
             fi
-            echo "   [OK] ${t_name} installed."
+            rust_report_tool_outcome "${t_name}" "${t_log}" "${locked_fallback_dir}" "${SYS_TMP_DIR}/devops" "true" "true"
           else
             echo "   [ERROR] Failed to install [${t_name}] (exit=${job_exit}). Last 30 log lines:" >&2
             tail -n 30 "${t_log}" >&2 || true
@@ -781,6 +1060,7 @@ function install_linters() {
 
           safe_delete "${t_stage}" "${t_log}"
           unset "job_pids[${finished_pid}]" "job_tools[${finished_pid}]" "job_stages[${finished_pid}]" "job_logs[${finished_pid}]"
+          ACTIVE_LINTER_PIDS=("${!job_pids[@]}")
           running_jobs=$((running_jobs - 1))
         fi
       }
@@ -796,38 +1076,50 @@ function install_linters() {
         local win_stage
         win_stage=$(to_win_path "${tool_stage}")
 
-        local install_args=("--root" "${win_stage}" "--locked")
-        [ "${FORCE_INSTALL}" == "true" ] && install_args+=("--force")
+        local -a extra_args=()
+        [ "${tool}" == "cargo-c" ] && [ "${#cargo_c_extra_args[@]}" -gt 0 ] && extra_args=("${cargo_c_extra_args[@]}")
 
         echo "   [>>] Queuing ${tool}..."
         (
-          export CARGO_BUILD_JOBS="${cargo_jobs_per_worker}"
-          if [ "${tool}" == "cargo-udeps" ]; then
-            RUSTC_BOOTSTRAP=1 "${CARGO_BIN}" install "${install_args[@]}" "${tool}"
-          else
-            "${CARGO_BIN}" install "${install_args[@]}" "${tool}"
-          fi
-        ) > "${tool_log}" 2>&1 &
+          _apply_cargo_c_env "${tool}"
+          rust_cargo_install_tool "${CARGO_BIN}" "${win_stage}" "${tool}" "${FORCE_INSTALL}" "${cargo_jobs_per_worker}" ${extra_args[@]+"${extra_args[@]}"}
+        ) >"${tool_log}" 2>&1 &
         local child_pid=$!
 
         job_pids["${child_pid}"]=1
         job_tools["${child_pid}"]="${tool}"
         job_stages["${child_pid}"]="${tool_stage}"
         job_logs["${child_pid}"]="${tool_log}"
+        ACTIVE_LINTER_PIDS=("${!job_pids[@]}")
         running_jobs=$((running_jobs + 1))
       done
 
       while [ "${running_jobs}" -gt 0 ]; do
         reap_linter_job
       done
+      ACTIVE_LINTER_PIDS=()
 
       safe_delete "${work_root}"
     fi
   fi
 
+  rust_report_locked_fallbacks "${locked_fallback_dir}"
+  if [ -n "${locked_fallback_dir}" ]; then
+    unset RUST_LOCKED_FALLBACK_DIR
+    safe_delete "${locked_fallback_dir}"
+  fi
+  if [ -n "${crate_work_root:-}" ]; then
+    unset RUST_CRATE_WORK_ROOT
+    safe_delete "${crate_work_root}"
+  fi
+
   if [ ${#failed_tools[@]} -gt 0 ]; then
     echo -e "\n*** ERROR15: Failed to compile or install one or more tools: ${failed_tools[*]}"
     exit 15
+  fi
+
+  if [ "${active_rustc_ver}" != "unknown" ]; then
+    printf '%s\n' "${active_rustc_ver}" >"${cache_stamp}"
   fi
 
   # Link/copy the compiled tools from PERSISTENT_TOOLS_DIR/bin to install_root/bin
@@ -859,42 +1151,22 @@ function install_linters() {
 function package_linters() {
   local source_root="$1"
   local target_archive="$2"
-  
+
   echo ""
   printf ">> Packaging linter binaries to archive [%s]\n" "$(to_mixed_path "${target_archive}")"
-  
-  # Ensure target output directory exists
-  local archive_dir
-  archive_dir=$(dirname "${target_archive}")
-  mkdir -p "${archive_dir}"
 
-  local exist_bins=()
-  local tool
-  for tool in "${GLOBAL_BUILTIN_TOOLS[@]}" "${GLOBAL_CARGO_TOOLS[@]}"; do
-    if [ -f "${source_root}/bin/${tool}.exe" ]; then
-      exist_bins+=("bin/${tool}.exe")
-    fi
-  done
-
-  if [ "${#exist_bins[@]}" -eq 0 ]; then
-    echo "*** WARNING: No linter binaries found to package under [$(to_mixed_path "${source_root}/bin")]."
+  local retval=0
+  rust_package_citools "${source_root}" "${target_archive}" ".exe" "${XZ_OPTS}" || retval=$?
+  if [ "${retval}" -eq 0 ]; then
+    echo "      OK"
   else
-    tar --force-local -C "${source_root}" -I "${XZ_OPTS}" -cf "${target_archive}" "${exist_bins[@]}"
-    local retval="$?"
-    if [ "${retval}" -eq 0 ]; then
-      echo "      OK"
-    else
-      echo "*** WARNING: Packaging failed with exit code [${retval}]"
-    fi
+    echo "*** ERROR: Packaging failed with exit code [${retval}]" >&2
+    return "${retval}"
   fi
 }
 
 # ----- AUTO DETECTION REPORT MODE -----
 if [ "${RUN_DETECT}" == "true" ]; then
-  # Optional toolchain components that can be skipped via --core-components or audited in --detect
-  OPTIONAL_COMPONENTS=("${GLOBAL_OPTIONAL_COMPONENTS[@]}")
-
-  # Determine local rustc location
   RUSTC_PATH=""
   if command -v rustc.exe &>/dev/null; then
     RUSTC_PATH=$(command -v rustc.exe)
@@ -902,364 +1174,47 @@ if [ "${RUN_DETECT}" == "true" ]; then
     RUSTC_PATH="${TARGET_DIR}/bin/rustc.exe"
   fi
 
-  if [ -z "${RUSTC_PATH}" ]; then
-    if [ "${DETECT_FORMAT}" == "json" ]; then
-      printf '{\n  "status": "not_found",\n  "message": "No active Rust installation detected."\n}\n'
-    else
-      echo -e "\n========================================================================="
-      echo -e "                 RUST WINDOWS INSTALLATION DETECTION REPORT              "
-      echo -e "========================================================================="
-      echo -e "  Status: No active Rust installation detected in PATH or standard folders."
-      echo -e "=========================================================================\n"
-    fi
-    exit 0
-  fi
-
-  BIN_DIR="${RUSTC_PATH%/*}"
   CARGO_PATH=""
-  if [ -x "${BIN_DIR}/cargo.exe" ]; then
-    CARGO_PATH="${BIN_DIR}/cargo.exe"
+  if [ -n "${RUSTC_PATH}" ]; then
+    BIN_DIR=$(dirname "${RUSTC_PATH}")
+    [ -x "${BIN_DIR}/cargo.exe" ] && CARGO_PATH="${BIN_DIR}/cargo.exe"
   fi
 
-  DETECT_TMP_DIR=$(mktemp -d -p "${SYS_TMP_DIR}" rust-detect-XXXXXX)
-
-  # Run core toolchain probes (sysroot, rustc -vV, cargo, CC) in parallel with linter probes
-  (
-    sr=$("${RUSTC_PATH}" --print sysroot 2>/dev/null) || sr=""
-    sr="${sr//$'\r'/}"
-    printf '%s\n' "${sr}" > "${DETECT_TMP_DIR}/sysroot"
-  ) &
-
-  (
-    vv=""
-    first_line=""
-    host_t=""
-    line=""
-    vv=$("${RUSTC_PATH}" -vV 2>/dev/null) || vv=""
-    while IFS= read -r line; do
-      line="${line//$'\r'/}"
-      [ -z "${first_line}" ] && first_line="${line}"
-      if [[ "${line}" == host:\ * ]]; then
-        host_t="${line#host: }"
-      fi
-    done <<< "${vv}"
-    printf '%s\n' "${first_line}" > "${DETECT_TMP_DIR}/rustc_ver"
-    printf '%s\n' "${host_t}" > "${DETECT_TMP_DIR}/host_target"
-  ) &
-
-  if [ -n "${CARGO_PATH}" ]; then
-    (
-      cv=$("${CARGO_PATH}" --version 2>/dev/null) || cv=""
-      read -r cv <<< "${cv}"
-      printf '%s\n' "${cv//$'\r'/}" > "${DETECT_TMP_DIR}/cargo_ver"
-    ) &
-  else
-    printf '\n' > "${DETECT_TMP_DIR}/cargo_ver"
-  fi
-
-  (
-    cc_p=""
-    cc_v="-"
-    cc_p=$(resolve_cc)
-    if [ -n "${cc_p}" ]; then
-      cc_out=$("${cc_p}" --version 2>/dev/null) || cc_out=""
-      read -r cc_v <<< "${cc_out}"
-      cc_v="${cc_v//$'\r'/}"
-      [ -z "${cc_v}" ] && cc_v="-"
-    fi
-    printf '%s\n' "${cc_p}" > "${DETECT_TMP_DIR}/cc_path"
-    printf '%s\n' "${cc_v}" > "${DETECT_TMP_DIR}/cc_ver"
-  ) &
-
-  # Linter detection (Parallelized for Windows speed)
-  LINTERS=("${GLOBAL_CARGO_TOOLS[@]}" "clippy" "rust-analyzer" "rustfmt")
-  LINTER_STATUS=()
-  LINTER_VERSION=()
-
-  for i in "${!LINTERS[@]}"; do
-    linter="${LINTERS[$i]}"
-    binary_name="${linter}"
-    if [ "${linter}" == "clippy" ]; then
-      binary_name="cargo-clippy"
-    elif [ "${linter}" == "rustfmt" ]; then
-      binary_name="rustfmt"
-    fi
-
-    resolved_path=""
-    if [ -x "${BIN_DIR}/${binary_name}.exe" ]; then
-      resolved_path="${BIN_DIR}/${binary_name}.exe"
-    elif command -v "${binary_name}.exe" &>/dev/null; then
-      resolved_path=$(command -v "${binary_name}.exe")
-    fi
-
-    if [ -n "${resolved_path}" ]; then
-      (
-        # Prepend binary and cargo folders to PATH per command to resolve DLL and subcommand dependencies (process-free)
-        local_path="${resolved_path%/*}:${CARGO_PATH%/*}:${PATH}"
-
-        raw_version=""
-        if [[ "${binary_name}" == cargo-* ]] && [ -n "${CARGO_PATH}" ] && [ -x "${CARGO_PATH}" ]; then
-          subcmd="${binary_name#cargo-}"
-          raw_version=$(PATH="${local_path}" "${CARGO_PATH}" "${subcmd}" --version 2>&1) || true
-        else
-          raw_version=$(PATH="${local_path}" "${resolved_path}" --version 2>&1) || true
-        fi
-        
-        # Parse version using 100% native bash builtins (0 processes spawned)
-        read -r first_line <<< "${raw_version}"
-        first_line="${first_line//$'\r'/}"
-        
-        clean_ver=""
-        if [[ "${first_line}" =~ (v?[0-9]+\.[0-9]+\.[0-9]+.*) ]]; then
-          clean_ver="${BASH_REMATCH[1]}"
-        else
-          clean_ver="${first_line}"
-        fi
-        
-        printf 'Installed\n' > "${DETECT_TMP_DIR}/${i}.status"
-        printf '%s\n' "${clean_ver:-Unknown}" > "${DETECT_TMP_DIR}/${i}.version"
-      ) &
-    else
-      printf 'Not Installed\n' > "${DETECT_TMP_DIR}/${i}.status"
-      printf '-\n' > "${DETECT_TMP_DIR}/${i}.version"
-    fi
-  done
-
-  # Wait for all parallel background probes and version queries to complete
-  wait
-
-  # Read core probe outputs back without spawning external processes
-  SYSROOT=""
-  RUSTC_VER=""
-  HOST_TARGET=""
-  CARGO_VER=""
-  CC_PATH=""
-  CC_VER="-"
-  IFS= read -r SYSROOT < "${DETECT_TMP_DIR}/sysroot" || true
-  IFS= read -r RUSTC_VER < "${DETECT_TMP_DIR}/rustc_ver" || true
-  IFS= read -r HOST_TARGET < "${DETECT_TMP_DIR}/host_target" || true
-  IFS= read -r CARGO_VER < "${DETECT_TMP_DIR}/cargo_ver" || true
-  IFS= read -r CC_PATH < "${DETECT_TMP_DIR}/cc_path" || true
-  IFS= read -r CC_VER < "${DETECT_TMP_DIR}/cc_ver" || true
-
-  SYSROOT_UNIX=$(to_unix_path "${SYSROOT}")
-  CC_PATH_WIN="Not Found"
-  if [ -n "${CC_PATH}" ]; then
-    CC_PATH_WIN=$(to_win_path "${CC_PATH}")
-  fi
-
-  # Extract components from registry if present
-  COMPONENTS_FILE="${SYSROOT_UNIX}/lib/rustlib/components"
-  STD_TARGETS=()
-  TOOL_COMPONENTS=()
-  if [ -f "${COMPONENTS_FILE}" ]; then
-    while IFS= read -r line || [ -n "${line}" ]; do
-      line_clean="${line//$'\r'/}"
-      if [[ "${line_clean}" == rust-std-* ]]; then
-        STD_TARGETS+=("${line_clean#rust-std-}")
-      elif [ -n "${line_clean}" ]; then
-        TOOL_COMPONENTS+=("${line_clean}")
-      fi
-    done < "${COMPONENTS_FILE}"
-  fi
-
-  # Check status of core components that could be excluded via --core-components
-  OPT_COMPONENTS_STATUS=()
-  for opt_c in "${OPTIONAL_COMPONENTS[@]}"; do
-    found="false"
-    for c in "${TOOL_COMPONENTS[@]}"; do
-      if [ "${c}" == "${opt_c}" ]; then
-        found="true"
-        break
-      fi
-    done
-
-    if [ "${found}" == "true" ]; then
-      OPT_COMPONENTS_STATUS+=("Installed")
-    else
-      OPT_COMPONENTS_STATUS+=("Excluded")
-    fi
-  done
-
-  # Read linter outputs back without spawning cat/tr
-  for i in "${!LINTERS[@]}"; do
-    st=""
-    vr=""
-    IFS= read -r st < "${DETECT_TMP_DIR}/${i}.status" || true
-    IFS= read -r vr < "${DETECT_TMP_DIR}/${i}.version" || true
-    LINTER_STATUS+=("${st//$'\r'/}")
-    LINTER_VERSION+=("${vr//$'\r'/}")
-  done
-
-  safe_delete "${DETECT_TMP_DIR}"
-  DETECT_TMP_DIR=""
-
-  # Output Formats
-  if [ "${DETECT_FORMAT}" == "text" ]; then
-    echo ""
-    echo "========================================================================="
-    echo "                 RUST WINDOWS INSTALLATION DETECTION REPORT              "
-    echo "========================================================================="
-    echo "[1] Locations & Core Versions"
-    printf "  rustc path:    %s\n" "$(to_mixed_path "${RUSTC_PATH}")"
-    printf "  rustc version: %s\n" "${RUSTC_VER}"
-    printf "  cargo path:    %s\n" "$(to_mixed_path "${CARGO_PATH}")"
-    printf "  cargo version: %s\n" "${CARGO_VER:-Not Found}"
-    printf "  Sysroot path:  %s\n" "$(to_mixed_path "${SYSROOT}")"
-    printf "  Host target:   %s\n" "${HOST_TARGET:-Unknown}"
-    printf "  C compiler:    %s\n" "$(to_mixed_path "${CC_PATH_WIN}")"
-    printf "  CC version:    %s\n" "${CC_VER}"
-    echo ""
-    echo "[2] Target Standard Libraries"
-    if [ ${#STD_TARGETS[@]} -eq 0 ]; then
-      echo "  (No target metadata registry found)"
-    else
-      for t in "${STD_TARGETS[@]}"; do echo "  - ${t}"; done
-    fi
-    echo ""
-    echo "[3] Installed Toolchain Components"
-    if [ ${#TOOL_COMPONENTS[@]} -eq 0 ]; then
-      echo "  (No component metadata registry found)"
-    else
-      for c in "${TOOL_COMPONENTS[@]}"; do echo "  - ${c}"; done
-    fi
-    echo ""
-    echo "[4] Switchable Components"
-    printf "  %-42s %s\n" "Component" "Status"
-    printf "  %-42s %s\n" "---------" "------"
-    for i in "${!OPTIONAL_COMPONENTS[@]}"; do
-      printf "  %-42s %s\n" "${OPTIONAL_COMPONENTS[$i]}" "${OPT_COMPONENTS_STATUS[$i]}"
-    done
-    echo ""
-    echo "[5] Code Quality & Linter Tools"
-    printf "  %-22s %-15s %s\n" "Tool" "Status" "Version"
-    printf "  %-22s %-15s %s\n" "----" "------" "-------"
-    for i in "${!LINTERS[@]}"; do
-      printf "  %-22s %-15s %s\n" "${LINTERS[$i]}" "${LINTER_STATUS[$i]}" "${LINTER_VERSION[$i]}"
-    done
-    printf "=========================================================================\n\n"
-  else
-    # Output JSON (pure bash escaping, 0 sed forks)
-    json_str() {
-      local s="${1//\\/\\\\}"
-      s="${s//\"/\\\"}"
-      printf '%s' "${s}"
-    }
-    printf $'{\n'
-    printf $'  "status": "found",\n'
-    printf $'  "rustc": {\n'
-    printf $'    "path": "%s",\n'    "$(json_str "$(to_win_path "${RUSTC_PATH}")")"
-    printf $'    "version": "%s"\n'  "$(json_str "${RUSTC_VER}")"
-    printf $'  },\n'
-    printf $'  "cargo": {\n'
-    printf $'    "path": "%s",\n'    "$(json_str "$(to_win_path "${CARGO_PATH}")")"
-    printf $'    "version": "%s"\n'  "$(json_str "${CARGO_VER}")"
-    printf $'  },\n'
-    printf $'  "c_compiler": {\n'
-    printf $'    "path": "%s",\n'    "$(json_str "${CC_PATH_WIN}")"
-    printf $'    "version": "%s"\n'  "$(json_str "${CC_VER}")"
-    printf $'  },\n'
-    printf $'  "sysroot": "%s",\n'   "$(json_str "${SYSROOT}")"
-    printf $'  "host_target": "%s",\n' "$(json_str "${HOST_TARGET:-}")"
-    
-    # std targets array
-    printf $'  "std_targets": ['
-    for i in "${!STD_TARGETS[@]}"; do
-      printf $'"%s"' "$(json_str "${STD_TARGETS[$i]}")"
-      [ "$i" -lt $(( ${#STD_TARGETS[@]} - 1 )) ] && printf $', '
-    done
-    printf $'],\n'
-    
-    # toolchain components array
-    printf $'  "toolchain_components": ['
-    for i in "${!TOOL_COMPONENTS[@]}"; do
-      printf $'"%s"' "$(json_str "${TOOL_COMPONENTS[$i]}")"
-      [ "$i" -lt $(( ${#TOOL_COMPONENTS[@]} - 1 )) ] && printf $', '
-    done
-    printf $'],\n'
-    
-    # legacy alias components array
-    printf $'  "components": ['
-    for i in "${!TOOL_COMPONENTS[@]}"; do
-      printf $'"%s"' "$(json_str "${TOOL_COMPONENTS[$i]}")"
-      [ "$i" -lt $(( ${#TOOL_COMPONENTS[@]} - 1 )) ] && printf $', '
-    done
-    printf $'],\n'
-    
-    # switchable components status
-    printf $'  "switchable_components": {\n'
-    for i in "${!OPTIONAL_COMPONENTS[@]}"; do
-      val="unknown"
-      if [ "${OPT_COMPONENTS_STATUS[$i]}" == "Excluded" ]; then
-        val="excluded"
-      elif [ "${OPT_COMPONENTS_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      printf $'    "%s": "%s"' "${OPTIONAL_COMPONENTS[$i]}" "${val}"
-      if [ "${i}" -lt $(( ${#OPTIONAL_COMPONENTS[@]} - 1 )) ]; then printf $',\n'; else printf $'\n'; fi
-    done
-    printf $'  },\n'
-    
-    # Print linters object (v1 backward-compatible/Linux flat layout)
-    printf $'  "linters": {\n'
-    for i in "${!LINTERS[@]}"; do
-      val="not_installed"
-      if [ "${LINTER_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      printf $'    "%s": "%s"' "${LINTERS[$i]}" "${val}"
-      if [ "$i" -lt $(( ${#LINTERS[@]} - 1 )) ]; then printf $',\n'; else printf $'\n'; fi
-    done
-    printf $'  },\n'
-    
-    # Print detailed linter metadata (v2/Linux linter_details layout)
-    printf $'  "linter_details": {\n'
-    for i in "${!LINTERS[@]}"; do
-      val="not_installed"
-      if [ "${LINTER_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      printf $'    "%s": {\n' "${LINTERS[$i]}"
-      printf $'      "status": "%s",\n' "${val}"
-      printf $'      "version": "%s"\n' "$(json_str "${LINTER_VERSION[$i]}")"
-      if [ "$i" -lt $(( ${#LINTERS[@]} - 1 )) ]; then printf $'    },\n'; else printf $'    }\n'; fi
-    done
-    printf $'  }\n}\n'
-  fi
+  rust_run_detect "${DETECT_FORMAT}" \
+    "RUST WINDOWS INSTALLATION DETECTION REPORT" \
+    "${RUSTC_PATH}" \
+    "${CARGO_PATH}" \
+    ".exe" \
+    "" \
+    "true" \
+    "true" \
+    "resolve_cc" \
+    "true" \
+    "empty" \
+    "resolve_perl"
   exit 0
 fi
 
 # ----- STABLE VERSION RESOLUTION -----
 if [ "${HAS_AUTO}" == "true" ]; then
   echo -e "\n>> Auto-detecting latest stable Rust version..."
-  MANIFEST_URL="https://static.rust-lang.org/dist/channel-rust-stable.toml"
-  MANIFEST_DATA=$(fetch_text "$MANIFEST_URL" 30 || true)
-  
-  if [ -z "$MANIFEST_DATA" ]; then
-    echo "ERROR: Failed to download Rust release manifest." && exit 1
-  fi
-  
-  LATEST_VERSION=$(echo "$MANIFEST_DATA" | grep -A 2 '\[pkg.rust\]' | grep 'version =' | cut -d'"' -f2 | cut -d' ' -f1 | tr -d '\r')
-  RUST_VERSION="${LATEST_VERSION}"
+  RUST_VERSION=$(rust_resolve_latest_stable) || exit 1
   echo "Latest Stable Rust Version: ${RUST_VERSION}"
 fi
 
 # Dynamically resolve linter archive if requested but not specified
 if [ "${FORCE_INSTALL}" != "true" ] && [ "${HAS_LINTERS}" == "true" ] && [ -z "${LINTERS_ARCHIVE}" ]; then
   echo -e "\n>> Dynamically searching for latest linter archive..."
-  linter_pattern="${BUILD_DIR}/rust-linters-*-win-x86_64.tar.xz"
-  matches=()
-  for f in ${linter_pattern}; do
-    [ -f "${f}" ] && matches+=("${f}")
-  done
-  if [ ${#matches[@]} -gt 0 ]; then
-    # Sort matches descending (newest version/date first)
-    mapfile -t sorted < <(printf "%s\n" "${matches[@]}" | sort -r)
-    LINTERS_ARCHIVE="${sorted[0]}"
+  if [ "${RUN_BUILD}" == "true" ] && [ -n "${RUST_VERSION}" ]; then
+    search_glob="rust-linters-${RUST_VERSION}-*-win-x86_64.tar.xz"
+  else
+    search_glob="rust-linters-*-win-x86_64.tar.xz"
+  fi
+  if LINTERS_ARCHIVE=$(rust_find_latest_linter_archive "${BUILD_DIR}" "${search_glob}"); then
     echo "   Resolved to: $(to_mixed_path "${LINTERS_ARCHIVE}")"
   else
     if [ "${RUN_BUILD}" == "true" ]; then
-      echo "   No precompiled linter archive found. Will compile from source."
+      echo "   No matching precompiled linter archive found for ${RUST_VERSION}. Will compile from source."
     else
       echo "*** ERROR12: No linter archive matching [$(to_mixed_path "${BUILD_DIR}")/rust-linters-*-win-x86_64.tar.xz] found in build directory."
       exit 12
@@ -1268,16 +1223,15 @@ if [ "${FORCE_INSTALL}" != "true" ] && [ "${HAS_LINTERS}" == "true" ] && [ -z "$
 fi
 
 # Local current version check
-LOCAL_VER="0.0.0"
-RUSTC_BIN_LOCAL="${TARGET_DIR}/bin/rustc.exe"
-if [ -x "${RUSTC_BIN_LOCAL}" ]; then
-  LOCAL_VER=$("${RUSTC_BIN_LOCAL}" --version | cut -d' ' -f2 | tr -d '\r')
+LOCAL_VER=$(rust_get_local_version "${TARGET_DIR}/bin/rustc.exe")
+if [ "${LOCAL_VER}" == "0.0.0" ] && command -v rustc.exe &>/dev/null; then
+  LOCAL_VER=$(rust_get_local_version "$(command -v rustc.exe)")
 fi
 
 # Compare versions if force install is not active and linter tasks are not requested
-if [ "${RUN_BUILD}" == "false" ] && [ "${LOCAL_VER}" == "${RUST_VERSION}" ] && \
-   [ "${FORCE_INSTALL}" == "false" ] && [ "${HAS_LINTERS}" == "false" ] && \
-   [ "${HAS_PACKAGE_CITOOLS}" == "false" ]; then
+if [ "${RUN_BUILD}" == "false" ] && [ "${LOCAL_VER}" == "${RUST_VERSION}" ] &&
+  [ "${FORCE_INSTALL}" == "false" ] && [ "${HAS_LINTERS}" == "false" ] &&
+  [ "${HAS_PACKAGE_CITOOLS}" == "false" ]; then
   echo "Rust is already up to date (Version: ${LOCAL_VER}). No upgrade needed."
   echo "Use --force to override."
   exit 0
@@ -1295,8 +1249,9 @@ FINAL_BUNDLE_PATH="${BUILD_DIR}/${FINAL_BUNDLE_NAME}"
 
 # Resolve default linter package name once target Rust version is resolved
 if [ "${HAS_PACKAGE_CITOOLS}" == "true" ] && [ -z "${PACKAGE_CITOOLS_NAME}" ]; then
+  pkg_ver="${RUST_VERSION:-${LOCAL_VER}}"
   date_str=$(date +%Y%m%d)
-  PACKAGE_CITOOLS_NAME="${BUILD_DIR}/rust-linters-${RUST_VERSION}-${date_str}-win-x86_64.tar.xz"
+  PACKAGE_CITOOLS_NAME="${BUILD_DIR}/rust-linters-${pkg_ver}-${date_str}-win-x86_64.tar.xz"
 fi
 
 # ----- PHASE 1: BUILD MODE (`--build`) -----
@@ -1304,45 +1259,55 @@ if [ "${RUN_BUILD}" == "true" ]; then
   echo -e "\n========================================================================="
   echo -e "                         RUST WINDOWS BUILD MODE                         "
   echo -e "========================================================================="
-  
+
   # Ensure build directory exists
   mkdir -p "${BUILD_DIR}"
 
-  # 1. Download official compiler package and Linux target std library
+  # 1. Download official compiler package and Linux target std library in parallel with SHA-256 verification & cache reuse
   echo -e "\n>> 1. Downloading Rust packages: ${RUST_MAIN_ARCH}, ${RUST_STD_LINUX_ARCH}"
   # Can be overridden via RUST_DOWNLOAD_CACHE_DIR environment variable
   DOWNLOAD_CACHE_DIR=$(to_unix_path "${RUST_DOWNLOAD_CACHE_DIR:-${SYS_TMP_DIR}/devops/downloads}")
   mkdir -p "${DOWNLOAD_CACHE_DIR}"
-  
-  ORIG_PWD=$(pwd)
-  cd "${DOWNLOAD_CACHE_DIR}"
-  
-  curl -sSfL --parallel --connect-timeout 15 --retry 3 --retry-delay 2 \
-             -C - -O "${RUST_URL_BASE}/${RUST_MAIN_ARCH}" \
-             -C - -O "${RUST_URL_BASE}/${RUST_STD_LINUX_ARCH}"
-  
-  if [ ! -s "${RUST_MAIN_ARCH}" ] || [ ! -s "${RUST_STD_LINUX_ARCH}" ]; then
-    echo "*** ERROR04: Failed to download Rust installation packages." && exit 4
+
+  rust_download_dist_archive "${RUST_MAIN_ARCH}" "${DOWNLOAD_CACHE_DIR}" "true" &
+  dl_pid1=$!
+  rust_download_dist_archive "${RUST_STD_LINUX_ARCH}" "${DOWNLOAD_CACHE_DIR}" "true" &
+  dl_pid2=$!
+  ACTIVE_BG_PIDS=("${dl_pid1}" "${dl_pid2}")
+  dl_rc1=0
+  dl_rc2=0
+  wait "${dl_pid1}" || dl_rc1=$?
+  wait "${dl_pid2}" || dl_rc2=$?
+  ACTIVE_BG_PIDS=()
+  if [ "${dl_rc1}" -ne 0 ] || [ "${dl_rc2}" -ne 0 ]; then
+    echo "*** ERROR04: Failed to download or verify Rust installation packages (main=${dl_rc1}, linux-std=${dl_rc2})." >&2
+    exit 4
   fi
-  
-  cd "${ORIG_PWD}"
- 
-  # 2. Extract into staging area (parallel decompression, verify both exit codes)
+
+  # 2. Extract into staging area (parallel decompression, wait for both before checking errors)
   echo -e "\n>> 2. Extracting package components..."
   STAGING_DIR=$(mktemp -d -p "${TEMP_WORKSPACE}" rust-stage-XXXXXX)
   tar --force-local -I "${XZ_OPTS}" -xf "${DOWNLOAD_CACHE_DIR}/${RUST_MAIN_ARCH}" -C "${STAGING_DIR}" &
   pid1=$!
   tar --force-local -I "${XZ_OPTS}" -xf "${DOWNLOAD_CACHE_DIR}/${RUST_STD_LINUX_ARCH}" -C "${STAGING_DIR}" &
   pid2=$!
-  wait "$pid1"
-  wait "$pid2"
- 
+  ACTIVE_BG_PIDS=("${pid1}" "${pid2}")
+  rc1=0
+  rc2=0
+  wait "${pid1}" || rc1=$?
+  wait "${pid2}" || rc2=$?
+  ACTIVE_BG_PIDS=()
+  if [ "${rc1}" -ne 0 ] || [ "${rc2}" -ne 0 ]; then
+    echo "*** ERROR05: Failed to extract Rust archives (main=${rc1}, linux-std=${rc2})." >&2
+    exit 5
+  fi
+
   EXTRACTED_ROOT="${STAGING_DIR}/${RUST_MAIN_PKG}"
- 
+
   # 3. Create sandboxed bootstrapper folder
   echo -e "\n>> 3. Creating bootstrapped compilation sandbox..."
   BOOTSTRAP_BIN_DIR=$(mktemp -d -p "${TEMP_WORKSPACE}" rust-boot-XXXXXX)
-  
+
   # Determine if we can use hard links to speed up copying (highly recommended on Windows/NTFS)
   CP_CMD="cp -rlf"
   if ! ln "${EXTRACTED_ROOT}/cargo/bin/cargo.exe" "${BOOTSTRAP_BIN_DIR}/test_link.exe" &>/dev/null; then
@@ -1358,7 +1323,7 @@ if [ "${RUN_BUILD}" == "true" ]; then
       ${CP_CMD} "${comp_path}." "${BOOTSTRAP_BIN_DIR}/"
     fi
   done
-  
+
   if [ -d "${STAGING_DIR}/${RUST_STD_LINUX_PKG}" ]; then
     for comp_path in "${STAGING_DIR}/${RUST_STD_LINUX_PKG}"/*/; do
       if [ -d "${comp_path}" ]; then
@@ -1379,7 +1344,7 @@ if [ "${RUN_BUILD}" == "true" ]; then
   # 4. Resolve and configure C compiler path
   echo -e "\n>> 4. Resolving C-Compiler..."
   CC_PATH=$(resolve_cc)
-  
+
   if [ -z "${CC_PATH}" ]; then
     # Fallback to the bundled MinGW compiler in our bootstrap sandbox
     BUNDLED_GCC_PATH="${BOOTSTRAP_BIN_DIR}/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe"
@@ -1396,9 +1361,9 @@ if [ "${RUN_BUILD}" == "true" ]; then
   # Prepend the bootstrapped rustc/cargo to path so cargo is invoked from our sandbox
   ORIGINAL_PATH="${PATH}"
   cc_dir=""
-  [ -n "${CC_PATH:-}" ] && cc_dir="${CC_PATH%/*}"
-  export PATH="${BOOTSTRAP_BIN_DIR}/bin:${cc_dir}:${PATH}"
-  
+  [ -n "${CC_PATH:-}" ] && cc_dir=$(dirname "${CC_PATH}")
+  export PATH="${BOOTSTRAP_BIN_DIR}/bin${cc_dir:+:${cc_dir}}:${PATH}"
+
   # Setup compiler variables for cargo build-scripts to compile C dependencies
   # Use Windows-style paths since cargo.exe and rustc.exe are native Windows binaries
   configure_compiler_env "${CC_PATH}"
@@ -1411,14 +1376,14 @@ if [ "${RUN_BUILD}" == "true" ]; then
 
   # 6. Package everything into a custom unified archive
   echo -e "\n>> 6. Packaging unified custom Rust + linters toolchain package..."
-  
+
   # If packaging of linters is requested, run it in background from BOOTSTRAP_BIN_DIR
   # concurrently while PACKAGE_STAGING directories are assembled.
   local_citools_pid=""
   local_citools_log=""
   if [ "${HAS_PACKAGE_CITOOLS}" == "true" ]; then
     local_citools_log="${TEMP_WORKSPACE}/package_citools.log"
-    package_linters "${BOOTSTRAP_BIN_DIR}" "${PACKAGE_CITOOLS_NAME}" > "${local_citools_log}" 2>&1 &
+    package_linters "${BOOTSTRAP_BIN_DIR}" "${PACKAGE_CITOOLS_NAME}" >"${local_citools_log}" 2>&1 &
     local_citools_pid=$!
   fi
 
@@ -1450,7 +1415,7 @@ if [ "${RUN_BUILD}" == "true" ]; then
   if [ -d "${STAGING_DIR}/${RUST_STD_LINUX_PKG}" ]; then
     register_manifest_components "${STAGING_DIR}/${RUST_STD_LINUX_PKG}" "${MANIFEST_DIR}/components"
   fi
-  echo "rust-linters-custom" >> "${MANIFEST_DIR}/components"
+  echo "rust-linters-custom" >>"${MANIFEST_DIR}/components"
 
   for cpid in "${copy_pids[@]}"; do
     wait "${cpid}"
@@ -1465,7 +1430,7 @@ if [ "${RUN_BUILD}" == "true" ]; then
 
   # Compile package
   tar --force-local -C "${PACKAGE_STAGING}" -I "${XZ_OPTS}" -cf "${FINAL_BUNDLE_PATH}" .
-  
+
   # Clean up build staging areas (do NOT delete TEMP_WORKSPACE yet, let trap handle it or keep for deploy)
   export PATH="${ORIGINAL_PATH}"
   safe_delete "${PACKAGE_STAGING}" "${BOOTSTRAP_BIN_DIR}" "${STAGING_DIR}"
@@ -1496,7 +1461,7 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
   # 2. Pre-flight disk space and path check
   echo ">> 1. Verifying target directory: $(to_mixed_path "${TARGET_DIR}")"
   mkdir -p "${TARGET_DIR}"
-  
+
   if [ ! -w "${TARGET_DIR}" ]; then
     echo "*** ERROR03: Target installation directory [$(to_mixed_path "${TARGET_DIR}")] is not writable."
     exit 3
@@ -1516,8 +1481,8 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
   # so the final mv is an instant O(1) NTFS directory rename rather than a cross-drive copy.
   echo -e "\n>> 2. Extracting toolchain files to staging area..."
   DEPLOY_STAGING=$(mktemp -d -p "${TARGET_DIR}" .rust-deploy-stage-XXXXXX 2>/dev/null || mktemp -d -p "${TEMP_WORKSPACE}" rust-deploy-stage-XXXXXX)
-  
-  if ! tar --force-local -I "${XZ_OPTS}" -xf "${ACTIVE_ARCHIVE}" -C "${DEPLOY_STAGING}"; then
+
+  if ! extract_verified_tar_xz "${ACTIVE_ARCHIVE}" "${DEPLOY_STAGING}" "${XZ_OPTS}"; then
     echo "*** ERROR16: Failed to extract toolchain archive."
     safe_delete "${DEPLOY_STAGING}"
     DEPLOY_STAGING=""
@@ -1527,63 +1492,103 @@ if [ "${RUN_DEPLOY}" == "true" ]; then
   # Apply core components filtering in the staging directory if requested
   if [ "${CORE_COMPONENTS}" == "true" ]; then
     echo "   Filtering core compiler components..."
-    # Strip linters and optional tools
-    opt_tool_paths=()
-    for tool in "${GLOBAL_BUILTIN_TOOLS[@]}" "${GLOBAL_CARGO_TOOLS[@]}"; do
-      opt_tool_paths+=("${DEPLOY_STAGING}/bin/${tool}.exe")
-    done
-    safe_delete "${opt_tool_paths[@]}" \
-                "${DEPLOY_STAGING}/lib/rustlib/x86_64-pc-windows-gnu/analysis" \
-                "${DEPLOY_STAGING}/lib/rustlib/x86_64-unknown-linux-gnu/analysis" \
-                "${DEPLOY_STAGING}/bin/llvm-bitcode-linker.exe"
+    local_opt_tool_paths=()
+    local_exclude_comps=("${GLOBAL_OPTIONAL_COMPONENTS[@]}")
+    if [ "${HAS_LINTERS}" != "true" ]; then
+      # Strip linters only when --linters was not explicitly requested
+      for tool in "${GLOBAL_BUILTIN_TOOLS[@]}" "${GLOBAL_CARGO_BINS[@]}"; do
+        local_opt_tool_paths+=("${DEPLOY_STAGING}/bin/${tool}.exe")
+      done
+      local_exclude_comps=("${GLOBAL_EXCLUDE_COMPONENTS[@]}")
+    fi
+    safe_delete_sync ${local_opt_tool_paths[@]+"${local_opt_tool_paths[@]}"} \
+      "${DEPLOY_STAGING}/lib/rustlib/x86_64-pc-windows-gnu/analysis" \
+      "${DEPLOY_STAGING}/lib/rustlib/x86_64-unknown-linux-gnu/analysis" \
+      "${DEPLOY_STAGING}/share/doc" \
+      "${DEPLOY_STAGING}/bin/llvm-bitcode-linker.exe"
 
     # Filter the components manifest registry
     COMP_FILE="${DEPLOY_STAGING}/lib/rustlib/components"
     if [ -f "${COMP_FILE}" ]; then
       temp_comp_file=$(mktemp -p "${TEMP_WORKSPACE}" comp-filter-XXXXXX)
-      regex_pattern="^($(IFS='|'; echo "${GLOBAL_EXCLUDE_COMPONENTS[*]}"))$"
-      grep -vE "${regex_pattern}" "${COMP_FILE}" > "${temp_comp_file}" || true
+      regex_pattern="^($(
+        IFS='|'
+        echo "${local_exclude_comps[*]}"
+      ))$"
+      grep -vE "${regex_pattern}" "${COMP_FILE}" >"${temp_comp_file}" || true
       mv "${temp_comp_file}" "${COMP_FILE}"
     fi
   fi
 
-  # 4. Swap and apply new installation atomically
+  # 4. Swap into target with backup and rollback on failure
   echo -e "\n>> 3. Deploying toolchain files to target..."
-  if [ -x "${TARGET_DIR}/bin/rustc.exe" ]; then
-    # Perform clean sweep of primary folders to prevent orphans
-    safe_delete "${TARGET_DIR}/bin" "${TARGET_DIR}/lib" "${TARGET_DIR}/share" "${TARGET_DIR}/etc" "${TARGET_DIR}/libexec"
-  fi
-
-  # Move folders from staging area to target in parallel (instant O(1) rename on same drive)
   mkdir -p "${TARGET_DIR}"
-  move_pids=()
+  DEPLOY_BACKUP=$(mktemp -d -p "${TARGET_DIR}" .rust-deploy-backup-XXXXXX 2>/dev/null || mktemp -d -p "${TEMP_WORKSPACE}" rust-deploy-backup-XXXXXX)
+  DEPLOY_IN_PROGRESS="true"
+  DEPLOY_BACKED_UP_DIRS=()
+  DEPLOY_MOVED_DIRS=()
+
   for dir in bin lib share etc libexec; do
-    if [ -d "${DEPLOY_STAGING}/${dir}" ]; then
-      (
-        mv "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/" 2>/dev/null || cp -Rf "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/"
-      ) &
-      move_pids+=("$!")
+    if [ -d "${TARGET_DIR}/${dir}" ]; then
+      if ! mv "${TARGET_DIR}/${dir}" "${DEPLOY_BACKUP}/${dir}"; then
+        echo "*** ERROR17: Failed to move existing [${dir}] aside (files may be locked/in use). Rolling back..." >&2
+        for rdir in "${DEPLOY_BACKED_UP_DIRS[@]}"; do
+          mv "${DEPLOY_BACKUP}/${rdir}" "${TARGET_DIR}/${rdir}" 2>/dev/null || true
+        done
+        safe_delete "${DEPLOY_BACKUP}"
+        DEPLOY_BACKUP=""
+        DEPLOY_IN_PROGRESS="false"
+        exit 17
+      fi
+      DEPLOY_BACKED_UP_DIRS+=("${dir}")
     fi
   done
-  for mpid in "${move_pids[@]}"; do
-    wait "${mpid}"
+
+  move_failed="false"
+  for dir in bin lib share etc libexec; do
+    if [ -d "${DEPLOY_STAGING}/${dir}" ]; then
+      if ! { mv "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/" 2>/dev/null || cp -Rf "${DEPLOY_STAGING}/${dir}" "${TARGET_DIR}/"; }; then
+        DEPLOY_MOVED_DIRS+=("${dir}")
+        move_failed="true"
+        break
+      fi
+      DEPLOY_MOVED_DIRS+=("${dir}")
+    fi
   done
 
-  # Clean up staging area
-  safe_delete "${DEPLOY_STAGING}"
+  if [ "${move_failed}" == "true" ]; then
+    echo "*** ERROR17: Failed to deploy one or more toolchain directories. Rolling back..." >&2
+    for rdir in "${DEPLOY_MOVED_DIRS[@]}"; do
+      safe_delete_sync "${TARGET_DIR}/${rdir}"
+    done
+    for rdir in "${DEPLOY_BACKED_UP_DIRS[@]}"; do
+      mv "${DEPLOY_BACKUP}/${rdir}" "${TARGET_DIR}/${rdir}" 2>/dev/null || true
+    done
+    safe_delete "${DEPLOY_BACKUP}"
+    DEPLOY_BACKUP=""
+    DEPLOY_IN_PROGRESS="false"
+    exit 17
+  fi
+
+  # Remove old backup and staging areas after successful swap
+  DEPLOY_IN_PROGRESS="false"
+  DEPLOY_BACKED_UP_DIRS=()
+  DEPLOY_MOVED_DIRS=()
+  safe_delete "${DEPLOY_BACKUP}" "${DEPLOY_STAGING}"
+  DEPLOY_BACKUP=""
   DEPLOY_STAGING=""
 
   # Generate default Cargo config.toml to enable rust-lld for cross-compilation
   mkdir -p "${TARGET_DIR}/.cargo"
   config_file="${TARGET_DIR}/.cargo/config.toml"
   if [ ! -f "${config_file}" ]; then
-    cat <<EOF > "${config_file}"
+    cat <<EOF >"${config_file}"
 [target.x86_64-unknown-linux-gnu]
 linker = "rust-lld"
 EOF
     echo "   Default Cargo config created to enable rust-lld linker for Linux cross-compilation."
   elif ! grep -q "\[target.x86_64-unknown-linux-gnu\]" "${config_file}" 2>/dev/null; then
-    cat <<EOF >> "${config_file}"
+    cat <<EOF >>"${config_file}"
 
 [target.x86_64-unknown-linux-gnu]
 linker = "rust-lld"
@@ -1594,40 +1599,49 @@ EOF
   # 5. Generate Environment Setup
   echo -e "\n>> 4. Configuring environment options..."
   RUST_BIN_WIN=$(to_win_path "${TARGET_DIR}/bin")
-  
+
   if [ "${PATH_UPDATE_MODE}" == "user" ]; then
     echo "   Updating User Environment PATH..."
-    if update_windows_path "User" "${RUST_BIN_WIN}"; then
-      echo "   PATH updated persistently in User Environment registry."
-    else
-      echo "   PATH already exists in User Environment registry."
-    fi
+    path_rc=0
+    update_windows_path "User" "${RUST_BIN_WIN}" || path_rc=$?
+    case "${path_rc}" in
+      0) echo "   PATH updated persistently in User Environment registry." ;;
+      1) echo "   PATH already exists in User Environment registry." ;;
+      *) exit "${path_rc}" ;;
+    esac
 
   elif [ "${PATH_UPDATE_MODE}" == "system" ]; then
     echo "   Updating System Environment PATH (requires Admin)..."
-    if update_windows_path "Machine" "${RUST_BIN_WIN}"; then
-      echo "   PATH updated persistently in System Environment registry."
-    else
-      echo "   PATH already exists in System Environment registry."
-    fi
+    path_rc=0
+    update_windows_path "Machine" "${RUST_BIN_WIN}" || path_rc=$?
+    case "${path_rc}" in
+      0) echo "   PATH updated persistently in System Environment registry." ;;
+      1) echo "   PATH already exists in System Environment registry." ;;
+      *) exit "${path_rc}" ;;
+    esac
 
   elif [ "${PATH_UPDATE_MODE}" == "script" ]; then
     echo "   Generating setup shims in target folder..."
-    
-    # Unix source file
-    cat <<EOF > "${TARGET_DIR}/env.sh"
-# Source this file to add Rust to your Cygwin/MSYS2 path
-export PATH="\$(cygpath -u '${RUST_BIN_WIN}'):\${PATH}"
-export CARGO_HOME="\$(cygpath -u '$(to_win_path "${TARGET_DIR}/.cargo")')"
-EOF
-    chmod +x "${TARGET_DIR}/env.sh"
 
-    # Batch file for CMD/PowerShell
-    cat <<EOF > "${TARGET_DIR}/env.bat"
+    # Unix source file (escape single quotes safely)
+    esc_bin_win="${RUST_BIN_WIN//\'/\'\\\'\'}"
+    cargo_home_win=$(to_win_path "${TARGET_DIR}/.cargo")
+    esc_cargo_win="${cargo_home_win//\'/\'\\\'\'}"
+    cat <<EOF >"${TARGET_DIR}/env.sh"
+# Source this file to add Rust to your Cygwin/MSYS2 path
+export PATH="\$(cygpath -u '${esc_bin_win}'):\${PATH}"
+export CARGO_HOME="\$(cygpath -u '${esc_cargo_win}')"
+EOF
+
+    # Batch file for CMD/PowerShell (escape literal '%' in paths)
+    bat_bin_win="${RUST_BIN_WIN//%/%%}"
+    bat_cargo_win="$(to_win_path "${TARGET_DIR}/.cargo")"
+    bat_cargo_win="${bat_cargo_win//%/%%}"
+    cat <<EOF >"${TARGET_DIR}/env.bat"
 @echo off
 rem Run this file to add Rust to your session path
-set "PATH=${RUST_BIN_WIN};%PATH%"
-set "CARGO_HOME=$(to_win_path "${TARGET_DIR}/.cargo")"
+set "PATH=${bat_bin_win};%PATH%"
+set "CARGO_HOME=${bat_cargo_win}"
 EOF
     echo "   Scripts created: [env.sh] and [env.bat] under $(to_mixed_path "${TARGET_DIR}")."
   fi
@@ -1635,7 +1649,7 @@ EOF
   # 6. Verification
   echo -e "\n>> Deployment Complete!"
   echo -e "   Rust compiler version: $("${TARGET_DIR}/bin/rustc.exe" --version | tr -d '\r')\n"
-  
+
   # Print environment guidance
   echo "========================================================================="
   echo "                  RUST ENVIRONMENT VARIABLES CONFIGURATION               "
@@ -1651,7 +1665,7 @@ EOF
   echo "    [CARGO_HOME]  -> \"$(to_win_path "${TARGET_DIR}/.cargo")\""
   echo "========================================================================="
   echo ""
-  
+
   if [ -n "${LINTERS_ARCHIVE}" ]; then
     install_linters "${TARGET_DIR}"
   fi
@@ -1662,7 +1676,7 @@ if [ "${RUN_BUILD}" == "false" ] && [ "${RUN_DEPLOY}" == "false" ]; then
   if [ "${HAS_LINTERS}" == "true" ]; then
     install_linters "${TARGET_DIR}"
   fi
-  
+
   if [ "${HAS_PACKAGE_CITOOLS}" == "true" ]; then
     package_linters "${TARGET_DIR}" "${PACKAGE_CITOOLS_NAME}"
   fi

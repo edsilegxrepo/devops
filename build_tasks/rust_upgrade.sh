@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------------------------------------------------------
-#  /usr/src/redhat/SPECS/rust_upgrade.sh
-#  v1.0.9xg  2026/11/02  XDG / MIS Center
+#  rust_upgrade.sh
+#  v1.1.0xg  2026/12/24  XDG / MIS Center
 # -----------------------------------------------------------------------------
 #  Purpose:
 #    Automates downloading, extracting, and installing specific Rust toolchain
@@ -9,9 +9,9 @@
 #    Supports both system-wide and localized directory installs.
 #
 #  Syntax:
-#    rust_upgrade.sh [--version <version> | --auto] [--local] [--force] [--core-components] [--linters [<fqdn>]] [--package-citools [fqdn]] [--log [fqdn]] [--help]
+#    rust_upgrade.sh [--version <version> | --auto] [--local] [--force] [--core-components] [--linters [<path>]] [--package-citools [<path>]] [--log [<path>]] [--help]
 #    rust_upgrade.sh --detect [text|json]
-#    rust_upgrade.sh --linters [<fqdn>]
+#    rust_upgrade.sh --linters [<path>]
 #
 #  Examples:
 #    - System-wide install (specific version):   rust_upgrade.sh --version 1.96.0
@@ -26,39 +26,49 @@
 # -----------------------------------------------------------------------------
 
 # ----- ENVIRONMENT AND CONFIGURATION -----
+set -euo pipefail
+
 RUST_ARCH=$(uname -m)
 
 LOG_INFO_TO_STDERR=1
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CORE_LIB="${SCRIPT_DIR}/lib/pkg_core.sh"
-TRANSFER_LIB="${SCRIPT_DIR}/lib/pkg_transfer.sh"
-if [ ! -f "${CORE_LIB}" ] || [ ! -f "${TRANSFER_LIB}" ]; then
-  echo "ERROR: Shared libraries not found under ${SCRIPT_DIR}/lib" >&2
-  exit 1
-fi
+LIB_DIR="${SCRIPT_DIR}/lib"
+for _lib in pkg_core.sh pkg_transfer.sh pkg_archive.sh pkg_json.sh pkg_rust.sh; do
+  if [ ! -f "${LIB_DIR}/${_lib}" ]; then
+    echo "ERROR: Shared library not found: ${LIB_DIR}/${_lib}" >&2
+    exit 1
+  fi
+done
 # shellcheck source=lib/pkg_core.sh
-source "${CORE_LIB}"
+source "${LIB_DIR}/pkg_core.sh"
 # shellcheck source=lib/pkg_transfer.sh
-source "${TRANSFER_LIB}"
+source "${LIB_DIR}/pkg_transfer.sh"
+# shellcheck source=lib/pkg_archive.sh
+source "${LIB_DIR}/pkg_archive.sh"
+# shellcheck source=lib/pkg_json.sh
+source "${LIB_DIR}/pkg_json.sh"
+# shellcheck source=lib/pkg_rust.sh
+source "${LIB_DIR}/pkg_rust.sh"
+unset _lib
 
-# Optional toolchain components that can be skipped via --core-components or audited in --detect
-OPTIONAL_COMPONENTS=(
-  "rust-docs"
-  "rust-docs-json-preview"
-  "rust-analysis-${RUST_ARCH}-unknown-linux-gnu"
-  "rust-analysis-${RUST_ARCH}-unknown-linux-musl"
-  "rust-analysis-${RUST_ARCH}-pc-windows-gnu"
-  "llvm-bitcode-linker-preview"
-)
+XZ_OPTS="${RUST_XZ_OPTS}"
+
+# Populate shared tool, binary, and component arrays from lib/pkg_rust.sh
+rust_populate_tool_arrays "linux"
+rust_populate_optional_components "linux" "${RUST_ARCH}"
+GLOBAL_CARGO_TOOLS=("${RUST_CARGO_TOOLS[@]}")
+OPTIONAL_COMPONENTS=("${RUST_OPTIONAL_COMPONENTS[@]}")
 
 # Resolve system temporary directory via shared detect_temp_root
 SYS_TMP_DIR="$(detect_temp_root)"
 
 # Check if OS_ID or OS_DISTRIB are declared in the environment; otherwise attempt auto-detection
+OS_ID="${OS_ID:-}"
+OS_DISTRIB="${OS_DISTRIB:-}"
 if [ -z "${OS_ID}" ] || [ -z "${OS_DISTRIB}" ]; then
   if [ -f "/etc/os-release" ]; then
-    OS_RELEASE_ID=$(grep -E '^ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"'\' 2>/dev/null)
-    OS_RELEASE_LIKE=$(grep -E '^ID_LIKE=' /etc/os-release | cut -d'=' -f2 | tr -d '"'\' 2>/dev/null)
+    OS_RELEASE_ID=$(grep -E '^ID=' /etc/os-release | cut -d'=' -f2- | tr -d '"'\' 2>/dev/null || true)
+    OS_RELEASE_LIKE=$(grep -E '^ID_LIKE=' /etc/os-release | cut -d'=' -f2- | tr -d '"'\' 2>/dev/null || true)
     OS_COMBINED_LIKE="${OS_RELEASE_ID} ${OS_RELEASE_LIKE}"
     OS_COMBINED_LIKE="${OS_COMBINED_LIKE,,}"
 
@@ -66,9 +76,9 @@ if [ -z "${OS_ID}" ] || [ -z "${OS_DISTRIB}" ]; then
       [ -z "${OS_DISTRIB}" ] && OS_DISTRIB="el"
       if [ -z "${OS_ID}" ]; then
         if [ -f "/etc/distrib" ]; then
-          OS_ID=$(cat /etc/distrib | sed 's|[a-zA-Z]||g' 2>/dev/null)
+          OS_ID=$(sed 's|[a-zA-Z]||g' /etc/distrib 2>/dev/null || true)
         else
-          OS_ID=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"'\' | cut -d'.' -f1 2>/dev/null)
+          OS_ID=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2- | tr -d '"'\' | cut -d'.' -f1 2>/dev/null || true)
         fi
       fi
     elif [[ "${OS_COMBINED_LIKE}" =~ (ubuntu|debian|mint) ]]; then
@@ -76,12 +86,12 @@ if [ -z "${OS_ID}" ] || [ -z "${OS_DISTRIB}" ]; then
       if [ -z "${OS_ID}" ]; then
         UBUNTU_VER=""
         if [ -f "/etc/upstream-release/lsb-release" ]; then
-          UBUNTU_VER=$(grep -E '^DISTRIB_RELEASE=' /etc/upstream-release/lsb-release | cut -d'=' -f2 | tr -d '"'\' 2>/dev/null)
+          UBUNTU_VER=$(grep -E '^DISTRIB_RELEASE=' /etc/upstream-release/lsb-release | cut -d'=' -f2- | tr -d '"'\' 2>/dev/null || true)
         fi
         if [ -z "${UBUNTU_VER}" ]; then
-          UBUNTU_VER=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"'\' 2>/dev/null)
+          UBUNTU_VER=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2- | tr -d '"'\' 2>/dev/null || true)
         fi
-        OS_ID=$(echo "${UBUNTU_VER}" | cut -d'.' -f1 2>/dev/null)
+        OS_ID=$(echo "${UBUNTU_VER}" | cut -d'.' -f1 2>/dev/null || true)
       fi
     fi
   fi
@@ -89,12 +99,12 @@ if [ -z "${OS_ID}" ] || [ -z "${OS_DISTRIB}" ]; then
   # General fallback if still unset
   if [ -z "${OS_ID}" ]; then
     if [ -f "/etc/distrib" ]; then
-      OS_ID=$(cat /etc/distrib | sed 's|[a-zA-Z]||g' 2>/dev/null)
+      OS_ID=$(sed 's|[a-zA-Z]||g' /etc/distrib 2>/dev/null || true)
     elif [ -f "/etc/os-release" ]; then
-      OS_ID=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"'\' | cut -d'.' -f1 2>/dev/null)
+      OS_ID=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d'=' -f2- | tr -d '"'\' | cut -d'.' -f1 2>/dev/null || true)
     fi
   fi
-  
+
   if [ -z "${OS_DISTRIB}" ] && [ -n "${OS_ID}" ]; then
     OS_DISTRIB="el"
   fi
@@ -113,9 +123,6 @@ RUST_PERMS="builder:users"
 RUST_LOCAL="/usr/local/bin"
 RUSTC_BIN="${RUST_LOCAL}/rustc"
 
-# Official Rust distribution mirror URL
-RUST_URL_BASE="https://static.rust-lang.org/dist"
-
 # Variables to track temporary paths for signal-trap cleanup
 ABS_RUST_INSTALL_ARCH=""
 ABS_RUST_STD_WIN_ARCH=""
@@ -124,14 +131,28 @@ ABS_RUST_INSTALL_BASE=""
 ABS_RUST_STD_WIN_BASE=""
 ABS_RUST_STD_MUSL_BASE=""
 ABS_TEMP_CARGO_HOME=""
+ABS_LOCKED_FALLBACK_DIR=""
+ABS_CRATE_WORK_ROOT=""
+RUST_DETECT_TMP_DIR=""
+LOCAL_BACKUP_DIR=""
+LOCAL_BACKUP_ACTIVE="false"
 
 # Cleanup function to purge temporary archives and cache folders on script exit
 # shellcheck disable=SC2329 # Chained onto EXIT trap
 function cleanup() {
+  if [ "${LOCAL_BACKUP_ACTIVE}" == "true" ] && [ -n "${LOCAL_BACKUP_DIR}" ] && [ -d "${LOCAL_BACKUP_DIR}" ]; then
+    # Restore backup even if a partial RUST_HOME directory was already created
+    safe_rm_rf "${RUST_HOME}"
+    mv "${LOCAL_BACKUP_DIR}" "${RUST_HOME}" 2>/dev/null || true
+    LOCAL_BACKUP_DIR=""
+    LOCAL_BACKUP_ACTIVE="false"
+  fi
+  safe_rm_rf "${LOCAL_BACKUP_DIR}"
+  safe_rm_rf "${RUST_DETECT_TMP_DIR}"
+  safe_rm_rf "${ABS_LOCKED_FALLBACK_DIR}"
+  safe_rm_rf "${ABS_CRATE_WORK_ROOT}"
   safe_rm_rf "${ABS_TEMP_CARGO_HOME}"
-  safe_rm_f "${ABS_RUST_INSTALL_ARCH}"
-  safe_rm_f "${ABS_RUST_STD_WIN_ARCH}"
-  safe_rm_f "${ABS_RUST_STD_MUSL_ARCH}"
+  safe_rm_f "${ABS_RUST_INSTALL_ARCH}" "${ABS_RUST_STD_WIN_ARCH}" "${ABS_RUST_STD_MUSL_ARCH}"
   safe_rm_rf "${ABS_RUST_INSTALL_BASE}"
   safe_rm_rf "${ABS_RUST_STD_WIN_BASE}"
   safe_rm_rf "${ABS_RUST_STD_MUSL_BASE}"
@@ -141,10 +162,9 @@ function cleanup() {
 # Trap EXIT cleanly (signals route through pkg_core.sh handlers -> EXIT)
 trap cleanup EXIT
 
-
 # Helper function to display script usage
 function show_help() {
-  echo "Usage: $(basename "$0") [--version <version> | --auto | --detect [text|json] | --linters [<fqdn>]] [--package-citools [fqdn]] [--local] [--force] [--core-components] [--log [fqdn]] [--help]"
+  echo "Usage: $(basename "$0") [--version <version> | --auto | --detect [text|json] | --linters [<path>]] [--package-citools [<path>]] [--local] [--force] [--core-components] [--log [<path>]] [--help]"
   echo ""
   echo "Options:"
   echo "  --version <version>  Install/upgrade to a specific Rust version (e.g. 1.96.0)."
@@ -155,9 +175,9 @@ function show_help() {
   echo "  --local              Install to a prefix-isolated path (/var/opt/rust) and symlink."
   echo "  --force              Force download and installation even if the version is already installed."
   echo "  --core-components    Install only core toolchain components, skipping docs, analysis files, and linkers."
-  echo "  --linters [<fqdn>]   Install Rust code quality tools (can be combined with --version/--auto,"
+  echo "  --linters [<path>]   Install Rust code quality tools (can be combined with --version/--auto,"
   echo "                       or used standalone to add linters to an existing Rust installation)."
-  echo "                       If <fqdn> is specified, checks and extracts precompiled linter binaries"
+  echo "                       If <path> is specified, validates and extracts precompiled linter binaries"
   echo "                       from the archive instead of compilation. Otherwise compiles them:"
   echo "                         Components : clippy, rustfmt, rust-analyzer"
   echo "                         Security   : cargo-audit, cargo-deny"
@@ -165,13 +185,14 @@ function show_help() {
   echo "                         Coverage   : cargo-tarpaulin"
   echo "                         Testing    : cargo-nextest"
   echo "                         Performance: cargo-bloat, cargo-outdated"
+  echo "                         C-ABI build: cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)"
   echo "                         Nightly req: cargo-udeps"
-  echo "  --package-citools [fqdn]"
+  echo "  --package-citools [<path>]"
   echo "                       Generate a tar.xz archive of all installed linter binaries"
-  echo "                       for deployment. If [fqdn] is omitted, defaults to:"
+  echo "                       for deployment. If [<path>] is omitted, defaults to:"
   echo "                       /opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz"
-  echo "  --log [fqdn]         Redirect all output (stdout and stderr) to the specified log file in append mode."
-  echo "                         If [fqdn] is omitted, defaults to /var/log/rust_upgrade.log."
+  echo "  --log [<path>]       Redirect all output (stdout and stderr) to the specified log file in append mode."
+  echo "                         If [<path>] is omitted, defaults to /var/log/rust_upgrade.log."
   echo "  --help, -h           Show this help message and exit."
   echo ""
 }
@@ -205,7 +226,7 @@ HAS_AUTO="false"
 HAS_DETECT="false"
 SHOW_HELP="false"
 FORCE_INSTALL="false"
-DETECT_FORMAT="text"   # Default output format for --detect
+DETECT_FORMAT="text" # Default output format for --detect
 HAS_LINTERS="false"
 LINTERS_ARCHIVE=""
 HAS_PACKAGE_CITOOLS="false"
@@ -218,12 +239,7 @@ LOG_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --version)
-      if [ -z "$2" ] || [[ "$2" == -* ]]; then
-        echo "ERROR: --version option requires an argument (e.g., 1.96.0)."
-        show_help
-        exit 1
-      fi
-      RUST_VERSION="$2"
+      RUST_VERSION=$(require_opt_value "--version" "${2:-}" 1)
       HAS_VERSION="true"
       shift 2
       ;;
@@ -234,9 +250,9 @@ while [ $# -gt 0 ]; do
     --detect)
       HAS_DETECT="true"
       # Consume optional format argument: text | json
-      if [ -n "$2" ] && [[ "$2" != -* ]]; then
+      if [ -n "${2:-}" ] && [[ "${2:-}" != -* ]]; then
         case "$2" in
-          text|json)
+          text | json)
             DETECT_FORMAT="$2"
             shift
             ;;
@@ -260,7 +276,7 @@ while [ $# -gt 0 ]; do
     --linters)
       HAS_LINTERS="true"
       # Consume optional archive file name
-      if [ -n "$2" ] && [[ "$2" != -* ]]; then
+      if [ -n "${2:-}" ] && [[ "${2:-}" != -* ]]; then
         LINTERS_ARCHIVE="$2"
         shift 2
       else
@@ -271,7 +287,7 @@ while [ $# -gt 0 ]; do
     --package-citools)
       HAS_PACKAGE_CITOOLS="true"
       # Consume optional package file name
-      if [ -n "$2" ] && [[ "$2" != -* ]]; then
+      if [ -n "${2:-}" ] && [[ "${2:-}" != -* ]]; then
         PACKAGE_CITOOLS_NAME="$2"
         shift 2
       else
@@ -286,7 +302,7 @@ while [ $# -gt 0 ]; do
     --log)
       HAS_LOG="true"
       # Consume optional log file name
-      if [ -n "$2" ] && [[ "$2" != -* ]]; then
+      if [ -n "${2:-}" ] && [[ "${2:-}" != -* ]]; then
         LOG_FILE="$2"
         shift 2
       else
@@ -294,7 +310,7 @@ while [ $# -gt 0 ]; do
         shift
       fi
       ;;
-    --help|-h)
+    --help | -h)
       SHOW_HELP="true"
       shift
       ;;
@@ -331,361 +347,67 @@ if [ "${HAS_VERSION}" == "true" ] && [ "${HAS_AUTO}" == "true" ]; then
   exit 1
 fi
 
+# Validate explicit --version format to prevent URL/path traversal
+if [ "${HAS_VERSION}" == "true" ] && ! rust_validate_semver "${RUST_VERSION}"; then
+  echo "ERROR: Invalid --version format '${RUST_VERSION}'. Expected semver (e.g., 1.96.0)."
+  exit 1
+fi
+
 if [ "${HAS_VERSION}" == "false" ] && [ "${HAS_AUTO}" == "false" ] && [ "${HAS_DETECT}" == "false" ] && [ "${HAS_LINTERS}" == "false" ]; then
   echo "ERROR: You must specify --version <version>, --auto, --detect, or --linters."
   show_help
   exit 1
 fi
 
-# ----- LOG REDIRECTION -----
+# ----- LOG REDIRECTION (preserve clean JSON on stdout for --detect json) -----
 if [ "${HAS_LOG}" == "true" ]; then
   # Ensure the directory exists
   LOG_DIR=$(dirname "${LOG_FILE}")
   if [ ! -d "${LOG_DIR}" ]; then
-    mkdir -p "${LOG_DIR}" || { echo "ERROR: Failed to create log directory: ${LOG_DIR}"; exit 1; }
+    mkdir -p "${LOG_DIR}" || {
+      echo "ERROR: Failed to create log directory: ${LOG_DIR}"
+      exit 1
+    }
   fi
-  # Redirect stdout and stderr to the log file in append mode
-  exec >> "${LOG_FILE}" 2>&1 || { echo "ERROR: Failed to redirect output to log file: ${LOG_FILE}"; exit 1; }
+  if [ "${HAS_DETECT}" == "true" ] && [ "${DETECT_FORMAT}" == "json" ]; then
+    exec 2>>"${LOG_FILE}" || {
+      echo "ERROR: Failed to redirect stderr to log file: ${LOG_FILE}"
+      exit 1
+    }
+  else
+    exec >>"${LOG_FILE}" 2>&1 || {
+      echo "ERROR: Failed to redirect output to log file: ${LOG_FILE}"
+      exit 1
+    }
+  fi
 fi
 
 # Execute detection routine if requested and terminate cleanly
 if [ "${HAS_DETECT}" == "true" ]; then
-  RUSTC_PATH=$(which rustc 2>/dev/null)
+  RUSTC_PATH=$(command -v rustc 2>/dev/null || true)
   if [ -z "${RUSTC_PATH}" ] && [ -x "${RUSTC_BIN}" ]; then
     RUSTC_PATH="${RUSTC_BIN}"
+  elif [ -z "${RUSTC_PATH}" ] && [ -x "${RUST_HOME}/bin/rustc" ]; then
+    RUSTC_PATH="${RUST_HOME}/bin/rustc"
   fi
 
-  # ---- Gather data regardless of output format ----
-  if [ -z "${RUSTC_PATH}" ] || ! [ -x "${RUSTC_PATH}" ]; then
-    # No Rust found — emit the appropriate not-found response
-    if [ "${DETECT_FORMAT}" == "json" ]; then
-      printf '{\n  "status": "not_found",\n  "message": "No active Rust installation detected in PATH or standard location."\n}\n'
-    else
-      echo -e "\n============================================================================="
-      echo -e "                      RUST INSTALLATION DETECTION REPORT                      "
-      echo -e "============================================================================="
-      echo -e "  Status: No active Rust installation detected in PATH or standard location."
-      echo -e "=============================================================================\n"
-    fi
-    exit 0
-  fi
-
-  CARGO_PATH=$(which cargo 2>/dev/null)
-  if [ -z "${CARGO_PATH}" ]; then
+  CARGO_PATH=$(command -v cargo 2>/dev/null || true)
+  if [ -z "${CARGO_PATH}" ] && [ -n "${RUSTC_PATH}" ]; then
     CARGO_DIR=$(dirname "${RUSTC_PATH}")
-    if [ -x "${CARGO_DIR}/cargo" ]; then
-      CARGO_PATH="${CARGO_DIR}/cargo"
-    fi
+    [ -x "${CARGO_DIR}/cargo" ] && CARGO_PATH="${CARGO_DIR}/cargo"
   fi
 
-  RUSTC_VER=$("${RUSTC_PATH}" --version 2>/dev/null)
-  CARGO_VER=""
-  if [ -n "${CARGO_PATH}" ] && [ -x "${CARGO_PATH}" ]; then
-    CARGO_VER=$("${CARGO_PATH}" --version 2>/dev/null)
-  fi
-
-  SYSROOT=$("${RUSTC_PATH}" --print sysroot 2>/dev/null)
-  HOST_TARGET=$("${RUSTC_PATH}" -vV 2>/dev/null | grep "host:" | cut -d' ' -f2)
-  COMPONENTS_FILE="${SYSROOT}/lib/rustlib/components"
-
-  # Collect installed std targets and toolchain components into arrays
-  STD_TARGETS=()
-  TOOL_COMPONENTS=()
-  COMPONENTS_WARNING=""
-  if [ -f "${COMPONENTS_FILE}" ]; then
-    while IFS= read -r line; do
-      if [[ "${line}" == rust-std-* ]]; then
-        STD_TARGETS+=("${line#rust-std-}")
-      elif [ -n "${line}" ]; then
-        TOOL_COMPONENTS+=("${line}")
-      fi
-    done < "${COMPONENTS_FILE}"
-  else
-    COMPONENTS_WARNING="Component registry file not found at: ${COMPONENTS_FILE}"
-  fi
-
-  # Check status of each code quality/linter tool
-  # Sorted alphabetically:
-  LINTERS=(
-    "cargo-audit"
-    "cargo-bloat"
-    "cargo-deny"
-    "cargo-geiger"
-    "cargo-machete"
-    "cargo-nextest"
-    "cargo-outdated"
-    "cargo-semver-checks"
-    "cargo-tarpaulin"
-    "cargo-udeps"
-    "clippy"
-    "rust-analyzer"
-    "rustfmt"
-  )
-  LINTER_STATUS=()
-  LINTER_VERSION=()
-  BIN_DIR=$(dirname "${RUSTC_PATH}")
-
-  # Create a temporary directory to collect results from parallel background jobs
-  DETECT_TMP_DIR=$(mktemp -d -p "${SYS_TMP_DIR}" rust-detect-XXXXXX)
-
-  for i in "${!LINTERS[@]}"; do
-    linter="${LINTERS[$i]}"
-    binary_name="${linter}"
-    if [ "${linter}" == "clippy" ]; then
-      binary_name="cargo-clippy"
-    elif [ "${linter}" == "rustfmt" ]; then
-      binary_name="rustfmt"
-    fi
-
-    # Check standard PATH first, then toolchain bin directory, then RUST_LOCAL, then RUST_HOME/bin
-    resolved_path=""
-    if command -v "${binary_name}" &>/dev/null; then
-      resolved_path=$(command -v "${binary_name}")
-    elif [ -x "${BIN_DIR}/${binary_name}" ]; then
-      resolved_path="${BIN_DIR}/${binary_name}"
-    elif [ -x "${RUST_LOCAL}/${binary_name}" ]; then
-      resolved_path="${RUST_LOCAL}/${binary_name}"
-    elif [ -x "${RUST_HOME}/bin/${binary_name}" ]; then
-      resolved_path="${RUST_HOME}/bin/${binary_name}"
-    fi
-
-    if [ -n "${resolved_path}" ] && [ -x "${resolved_path}" ]; then
-      # Run version retrieval in background
-      (
-        raw_version=""
-        if [[ "${binary_name}" == cargo-* ]]; then
-          # For cargo tools, run via cargo subcommand to ensure clean execution environment
-          subcmd="${binary_name#cargo-}"
-          if [ -n "${CARGO_PATH}" ] && [ -x "${CARGO_PATH}" ]; then
-            # Prepend the directory of the resolved tool and cargo to PATH so cargo can locate it
-            # shellcheck disable=SC2030
-            PATH="$(dirname "${resolved_path}"):$(dirname "${CARGO_PATH}"):${PATH}"
-            export PATH
-            raw_version=$("${CARGO_PATH}" "${subcmd}" --version 2>&1)
-          else
-            raw_version=$("${resolved_path}" --version 2>&1)
-          fi
-        else
-          raw_version=$("${resolved_path}" --version 2>&1)
-        fi
-        
-        # Take only the first line of output
-        raw_version=$(echo "${raw_version}" | head -n 1)
-
-        # Strip leading alphabetic/hyphenated words followed by space (e.g. clippy, rustfmt, cargo-audit, etc.)
-        clean_version=$(echo "${raw_version}" | sed -E 's/^([a-zA-Z_-]+[[:space:]]*)+//')
-        
-        if [ -z "${clean_version}" ]; then
-          clean_version="Unknown"
-        fi
-        
-        echo "Installed" > "${DETECT_TMP_DIR}/${i}.status"
-        echo "${clean_version}" > "${DETECT_TMP_DIR}/${i}.version"
-      ) &
-    else
-      echo "Not Installed" > "${DETECT_TMP_DIR}/${i}.status"
-      echo "-" > "${DETECT_TMP_DIR}/${i}.version"
-    fi
-  done
-
-  # Wait for all background tasks to complete
-  wait
-
-  # Read parallel outputs back into arrays
-  for i in "${!LINTERS[@]}"; do
-    LINTER_STATUS+=("$(cat "${DETECT_TMP_DIR}/${i}.status")")
-    LINTER_VERSION+=("$(cat "${DETECT_TMP_DIR}/${i}.version")")
-  done
-
-  # Clean up temporary directory
-  rm -rf "${DETECT_TMP_DIR}"
-
-  # Check status of core components that could be excluded via --core-components
-  OPT_COMPONENTS_STATUS=()
-  for opt_c in "${OPTIONAL_COMPONENTS[@]}"; do
-    found="false"
-    if [ -z "${COMPONENTS_WARNING}" ]; then
-      for c in "${TOOL_COMPONENTS[@]}"; do
-        if [ "${c}" == "${opt_c}" ]; then
-          found="true"
-          break
-        fi
-      done
-    fi
-
-    if [ -n "${COMPONENTS_WARNING}" ]; then
-      OPT_COMPONENTS_STATUS+=("Unknown")
-    elif [ "${found}" == "true" ]; then
-      OPT_COMPONENTS_STATUS+=("Installed")
-    else
-      OPT_COMPONENTS_STATUS+=("Excluded")
-    fi
-  done
-
-  # ---- TEXT output (default) ----
-  if [ "${DETECT_FORMAT}" == "text" ]; then
-    echo -e "\n============================================================================="
-    echo -e "                      RUST INSTALLATION DETECTION REPORT                      "
-    echo -e "============================================================================="
-    echo -e "[1] Core Binaries & Locations"
-    echo -e "-----------------------------"
-    echo -e "  rustc path:    ${RUSTC_PATH}"
-    echo -e "  rustc version: ${RUSTC_VER}"
-    echo -e "  cargo path:    ${CARGO_PATH:-Not Found}"
-    echo -e "  cargo version: ${CARGO_VER:-Not Found}"
-    echo -e "  Sysroot path:  ${SYSROOT}"
-    echo -e "  Host target:   ${HOST_TARGET:-Unknown}"
-    echo ""
-
-    if [ -n "${COMPONENTS_WARNING}" ]; then
-      echo -e "[2] Installed Targets & Components"
-      echo -e "----------------------------------"
-      echo -e "  Warning: ${COMPONENTS_WARNING}"
-    else
-      echo -e "[2] Installed Standard Library Targets"
-      echo -e "--------------------------------------"
-      for t in "${STD_TARGETS[@]}"; do
-        echo -e "  - ${t}"
-      done
-      echo ""
-
-      echo -e "[3] Installed Toolchain Components"
-      echo -e "----------------------------------"
-      for c in "${TOOL_COMPONENTS[@]}"; do
-        echo -e "  - ${c}"
-      done
-    fi
-    echo ""
-
-    echo -e "[4] Switchable Components"
-    echo -e "-------------------------"
-    printf "  %-42s %s\n" "Component" "Status"
-    printf "  %-42s %s\n" "---------" "------"
-    for i in "${!OPTIONAL_COMPONENTS[@]}"; do
-      printf "  %-42s %s\n" "${OPTIONAL_COMPONENTS[$i]}" "${OPT_COMPONENTS_STATUS[$i]}"
-    done
-    echo ""
-
-    echo -e "[5] Code Quality & Linter Tools"
-    echo -e "-------------------------------"
-    # Format as a clean 3-column table
-    printf "  %-22s %-15s %s\n" "Tool" "Status" "Version"
-    printf "  %-22s %-15s %s\n" "----" "------" "-------"
-    for i in "${!LINTERS[@]}"; do
-      printf "  %-22s %-15s %s\n" "${LINTERS[$i]}" "${LINTER_STATUS[$i]}" "${LINTER_VERSION[$i]}"
-    done
-
-    echo -e "=============================================================================\n"
-
-  # ---- JSON output ----
-  else
-    # Helper: escape a string for safe JSON embedding
-    json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-
-    printf $'{\n'
-    printf $'  "status": "found",\n'
-    printf $'  "rustc": {\n'
-    printf $'    "path": "%s",\n'    "$(json_str "${RUSTC_PATH}")"
-    printf $'    "version": "%s"\n'  "$(json_str "${RUSTC_VER}")"
-    printf $'  },\n'
-    printf $'  "cargo": {\n'
-    printf $'    "path": "%s",\n'    "$(json_str "${CARGO_PATH:-}")"
-    printf $'    "version": "%s"\n'  "$(json_str "${CARGO_VER:-}")"
-    printf $'  },\n'
-    printf $'  "sysroot": "%s",\n'   "$(json_str "${SYSROOT}")"
-    printf $'  "host_target": "%s",\n' "$(json_str "${HOST_TARGET:-}")"
-
-    # std targets array
-    printf $'  "std_targets": ['
-    if [ "${#STD_TARGETS[@]}" -gt 0 ]; then
-      printf $'\n'
-      for i in "${!STD_TARGETS[@]}"; do
-        if [ "${i}" -lt $(( ${#STD_TARGETS[@]} - 1 )) ]; then
-          printf $'    "%s",\n' "$(json_str "${STD_TARGETS[${i}]}")"
-        else
-          printf $'    "%s"\n'  "$(json_str "${STD_TARGETS[${i}]}")"
-        fi
-      done
-      printf $'  ],\n'
-    else
-      printf $'],\n'
-    fi
-
-    # toolchain components array
-    printf $'  "toolchain_components": ['
-    if [ "${#TOOL_COMPONENTS[@]}" -gt 0 ]; then
-      printf $'\n'
-      for i in "${!TOOL_COMPONENTS[@]}"; do
-        if [ "${i}" -lt $(( ${#TOOL_COMPONENTS[@]} - 1 )) ]; then
-          printf $'    "%s",\n' "$(json_str "${TOOL_COMPONENTS[${i}]}")"
-        else
-          printf $'    "%s"\n'  "$(json_str "${TOOL_COMPONENTS[${i}]}")"
-        fi
-      done
-      printf $'  ]'
-    else
-      printf $']'
-    fi
-
-    # switchable components status
-    printf $',\n  "switchable_components": {\n'
-    for i in "${!OPTIONAL_COMPONENTS[@]}"; do
-      val="unknown"
-      if [ "${OPT_COMPONENTS_STATUS[$i]}" == "Excluded" ]; then
-        val="excluded"
-      elif [ "${OPT_COMPONENTS_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      if [ "${i}" -lt $(( ${#OPTIONAL_COMPONENTS[@]} - 1 )) ]; then
-        printf $'    "%s": "%s",\n' "${OPTIONAL_COMPONENTS[$i]}" "${val}"
-      else
-        printf $'    "%s": "%s"\n' "${OPTIONAL_COMPONENTS[$i]}" "${val}"
-      fi
-    done
-    printf $'  }'
-
-    # Print linters object (v1 backward-compatible)
-    printf $',\n  "linters": {\n'
-    for i in "${!LINTERS[@]}"; do
-      val="not_installed"
-      if [ "${LINTER_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      if [ "${i}" -lt $(( ${#LINTERS[@]} - 1 )) ]; then
-        printf $'    "%s": "%s",\n' "${LINTERS[$i]}" "${val}"
-      else
-        printf $'    "%s": "%s"\n' "${LINTERS[$i]}" "${val}"
-      fi
-    done
-    printf $'  },\n'
-
-    # Print detailed linter metadata (v2)
-    printf $'  "linter_details": {\n'
-    for i in "${!LINTERS[@]}"; do
-      val="not_installed"
-      if [ "${LINTER_STATUS[$i]}" == "Installed" ]; then
-        val="installed"
-      fi
-      printf $'    "%s": {\n' "${LINTERS[$i]}"
-      printf $'      "status": "%s",\n' "${val}"
-      printf $'      "version": "%s"\n' "$(json_str "${LINTER_VERSION[$i]}")"
-      if [ "${i}" -lt $(( ${#LINTERS[@]} - 1 )) ]; then
-        printf $'    },\n'
-      else
-        printf $'    }\n'
-      fi
-    done
-    printf $'  }'
-
-    # Append components warning if registry was missing
-    if [ -n "${COMPONENTS_WARNING}" ]; then
-      printf $',\n  "components_warning": "%s"\n' "$(json_str "${COMPONENTS_WARNING}")"
-    else
-      printf $'\n'
-    fi
-    printf $'}\n'
-  fi
-
+  rust_run_detect "${DETECT_FORMAT}" \
+    "RUST INSTALLATION DETECTION REPORT" \
+    "${RUSTC_PATH}" \
+    "${CARGO_PATH}" \
+    "" \
+    "${RUST_LOCAL}:${RUST_HOME}/bin" \
+    "false" \
+    "false" \
+    "" \
+    "false" \
+    "warning"
   exit 0
 fi
 
@@ -710,29 +432,17 @@ fi
 
 # ----- GET LOCAL RUSTC VERSION -----
 if [ "${STANDALONE_LINTERS}" == "false" ]; then
-  if [ -x "${RUSTC_BIN}" ]; then
-    LOCAL_VERSION=$("${RUSTC_BIN}" --version | cut -d' ' -f2)
+  if [ "${INSTALL_MODE}" == "LOCAL" ] && [ -x "${RUST_HOME}/bin/rustc" ]; then
+    LOCAL_VERSION=$(rust_get_local_version "${RUST_HOME}/bin/rustc")
   else
-    LOCAL_VERSION="0.0.0" # Not installed
+    LOCAL_VERSION=$(rust_get_local_version "${RUSTC_BIN}")
   fi
 fi
 
 # ----- VERSION DETECTION / RESOLUTION -----
 if [ "${STANDALONE_LINTERS}" == "false" ] && [ "${UPGRADE_MODE}" == "AUTO" ]; then
   echo -e "\n>> Auto-detecting latest stable Rust version..."
-
-  # Fetch the official Rust stable manifest
-  MANIFEST_URL="https://static.rust-lang.org/dist/channel-rust-stable.toml"
-  MANIFEST_DATA=$(fetch_text "$MANIFEST_URL" 30 || true)
-
-  if [ -z "$MANIFEST_DATA" ]; then
-    echo "Error: Failed to fetch the Rust release manifest."
-    exit 1
-  fi
-
-  # Parse the version string out of the manifest
-  LATEST_VERSION=$(echo "$MANIFEST_DATA" | grep -A 2 '\[pkg.rust\]' | grep 'version =' | cut -d'"' -f2 | cut -d' ' -f1)
-  RUST_VERSION="${LATEST_VERSION}"
+  RUST_VERSION=$(rust_resolve_latest_stable) || exit 1
 fi
 
 # ----- COMPARE AND VALIDATE VERSIONS -----
@@ -764,7 +474,7 @@ if [ "${STANDALONE_LINTERS}" == "false" ]; then
   # Name and archive variables for the main Linux Rust package
   RUST_INSTALL_BASE="rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu"
   RUST_INSTALL_ARCH="${RUST_INSTALL_BASE}.tar.xz"
- 
+
   # Name and archive variables for the Windows GNU target standard library package
   RUST_STD_WIN_BASE="rust-std-${RUST_VERSION}-${RUST_ARCH}-pc-windows-gnu"
   RUST_STD_WIN_ARCH="${RUST_STD_WIN_BASE}.tar.xz"
@@ -792,6 +502,7 @@ fi
 #      Coverage   : cargo-tarpaulin
 #      Testing    : cargo-nextest
 #      Performance: cargo-bloat, cargo-outdated
+#      C-ABI build: cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)
 #    (* cargo-udeps requires a nightly toolchain; a warning is emitted if not
 #       available.)
 #    Individual failures are non-fatal — reported as warnings and skipped.
@@ -806,7 +517,7 @@ function installLinters() {
   fi
 
   if ! [ -x "${CARGO_BIN}" ]; then
-    echo "*** WARNING: cargo not found at [${CARGO_BIN}]. Skipping linter installation."
+    echo "*** ERROR: cargo not found at [${CARGO_BIN}]. Cannot install linters." >&2
     return 1
   fi
 
@@ -816,19 +527,25 @@ function installLinters() {
   # shellcheck disable=SC2031
   PATH="${BIN_DIR}:${PATH}"
   export PATH
-  export RUSTC="${RUSTC_BIN}"
+  export RUSTC="${BIN_DIR}/rustc"
 
-  # Set CARGO_HOME to a temporary directory to prevent writing to ~/.cargo or /root/.cargo
-  local TEMP_PARENT_DIR
-  if [ -d "${INSTALL_BASE}" ]; then
-    TEMP_PARENT_DIR="${INSTALL_BASE}"
+  # Set CARGO_HOME to a persistent override if provided, otherwise a temporary directory
+  local TEMP_CARGO_HOME=""
+  if [ -n "${RUST_CARGO_CACHE_DIR:-}" ]; then
+    echo "   [!] NOTE: Using shared RUST_CARGO_CACHE_DIR [${RUST_CARGO_CACHE_DIR}] as root; files created there may be root-owned." >&2
+    mkdir -p "${RUST_CARGO_CACHE_DIR}"
+    export CARGO_HOME="${RUST_CARGO_CACHE_DIR}"
   else
-    TEMP_PARENT_DIR="${SYS_TMP_DIR}"
+    local TEMP_PARENT_DIR
+    if [ -d "${INSTALL_BASE}" ]; then
+      TEMP_PARENT_DIR="${INSTALL_BASE}"
+    else
+      TEMP_PARENT_DIR="${SYS_TMP_DIR}"
+    fi
+    TEMP_CARGO_HOME=$(mktemp -d -p "${TEMP_PARENT_DIR}" cargo-linters-XXXXXX)
+    export CARGO_HOME="${TEMP_CARGO_HOME}"
+    ABS_TEMP_CARGO_HOME="${TEMP_CARGO_HOME}"
   fi
-  local TEMP_CARGO_HOME
-  TEMP_CARGO_HOME=$(mktemp -d -p "${TEMP_PARENT_DIR}" cargo-linters-XXXXXX)
-  export CARGO_HOME="${TEMP_CARGO_HOME}"
-  ABS_TEMP_CARGO_HOME="${TEMP_CARGO_HOME}"
 
   # Determine system-wide installation root for cargo packages
   local INSTALL_ROOT
@@ -843,43 +560,41 @@ function installLinters() {
       echo -e "\n*** ERROR10: Archive file [${LINTERS_ARCHIVE}] does not exist."
       exit 10
     fi
-    if ! tar -tf "${LINTERS_ARCHIVE}" &>/dev/null; then
-      echo -e "\n*** ERROR11: Archive file [${LINTERS_ARCHIVE}] is not a valid tar archive."
-      exit 11
-    fi
-    
     echo -e "\n>> 5- Extracting precompiled linter binaries from archive [${LINTERS_ARCHIVE}]"
-    echo    "   target root: ${INSTALL_ROOT}"
-    echo    "-------------------------------------------------------------"
-    
-    if tar -C "${INSTALL_ROOT}" -Jxf "${LINTERS_ARCHIVE}"; then
+    echo "   target root: ${INSTALL_ROOT}"
+    echo "-------------------------------------------------------------"
+
+    if extract_verified_tar_xz "${LINTERS_ARCHIVE}" "${INSTALL_ROOT}" "${XZ_OPTS}"; then
       echo "      OK"
     else
-      echo -e "\n*** ERROR12: Failed to extract linter archive [${LINTERS_ARCHIVE}] to [${INSTALL_ROOT}]."
+      echo -e "\n*** ERROR12: Failed to validate or extract linter archive [${LINTERS_ARCHIVE}] to [${INSTALL_ROOT}]."
       exit 12
     fi
-    
+
     # Clean up the unused temporary CARGO_HOME directory
-    if [ -d "${TEMP_CARGO_HOME}" ]; then
-      rm -rf "${TEMP_CARGO_HOME}"
+    if [ -n "${TEMP_CARGO_HOME}" ] && [ -d "${TEMP_CARGO_HOME}" ]; then
+      safe_rm_rf "${TEMP_CARGO_HOME}"
       ABS_TEMP_CARGO_HOME=""
     fi
   else
     echo -e "\n>> 5- Installing Rust code quality tools [--linters]"
-    echo    "   cargo: ${CARGO_BIN}"
-    echo    "   root:  ${INSTALL_ROOT}"
-    echo    "-------------------------------------------------------------"
+    echo "   cargo: ${CARGO_BIN}"
+    echo "   root:  ${INSTALL_ROOT}"
+    echo "-------------------------------------------------------------"
 
     # ---- Verify system dependencies for compilation ----
     echo -e "\n>> Verifying system dependencies for linter compilation..."
-    
-    # 1. Resolve and validate C compiler (honoring env variables like CC)
+
+    # 1. Resolve and validate C compiler (honoring CC and target-scoped CC_* vars)
     local TARGET_CC="${CC:-}"
     if [ -z "${TARGET_CC}" ]; then
+      local TARGET_LOWER="${RUST_ARCH}_unknown_linux_gnu"
       local TARGET_UPPER
-      TARGET_UPPER=$(echo "${RUST_ARCH}_unknown_linux_gnu" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
-      local TARGET_CC_VAR="CC_${TARGET_UPPER}"
-      TARGET_CC="${!TARGET_CC_VAR:-}"
+      TARGET_UPPER=$(echo "${TARGET_LOWER}" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+      TARGET_LOWER=$(echo "${TARGET_LOWER}" | tr '-' '_')
+      local TARGET_CC_VAR_LOWER="CC_${TARGET_LOWER}"
+      local TARGET_CC_VAR_UPPER="CC_${TARGET_UPPER}"
+      TARGET_CC="${!TARGET_CC_VAR_LOWER:-${!TARGET_CC_VAR_UPPER:-}}"
     fi
     if [ -z "${TARGET_CC}" ]; then
       if command -v gcc &>/dev/null; then
@@ -916,7 +631,7 @@ function installLinters() {
     elif [ -f "/usr/include/openssl/ssl.h" ]; then
       HAS_OPENSSL="true"
     fi
-    
+
     if [ "${HAS_OPENSSL}" == "false" ]; then
       echo -e "\n*** ERROR13: OpenSSL development packages are missing."
       if [ "${OS_DISTRIB}" == "el" ]; then
@@ -926,7 +641,15 @@ function installLinters() {
       fi
       exit 13
     fi
-    
+
+    # 4. Warn if zlib or libcurl headers needed by cargo-c/libgit2 are missing
+    if ! pkg-config --exists zlib && [ ! -f "/usr/include/zlib.h" ]; then
+      echo "   [!] WARNING: zlib development headers not found (cargo-c may require zlib-devel / zlib1g-dev)." >&2
+    fi
+    if ! pkg-config --exists libcurl && [ ! -f "/usr/include/curl/curl.h" ]; then
+      echo "   [!] WARNING: libcurl development headers not found (cargo-c may require libcurl-devel / libcurl4-openssl-dev)." >&2
+    fi
+
     echo "   C compiler:      OK (${TARGET_CC})"
     echo "   pkg-config:      OK"
     echo "   OpenSSL headers: OK"
@@ -935,12 +658,12 @@ function installLinters() {
     # On non-rustup installs the components directory may already include them;
     # attempt to add via rustup if present, otherwise skip gracefully.
     local RUSTUP_BIN
-    RUSTUP_BIN=$(command -v rustup 2>/dev/null)
+    RUSTUP_BIN=$(command -v rustup 2>/dev/null || true)
 
     local COMPONENTS=("clippy" "rustfmt" "rust-analyzer")
     for comp in "${COMPONENTS[@]}"; do
       echo -e "\n  [+] Component: ${comp}"
-      
+
       # Check if the component binary is already present in the toolchain bin directory
       local is_installed="false"
       if [ "${comp}" == "clippy" ]; then
@@ -966,24 +689,16 @@ function installLinters() {
       fi
     done
 
-    # ---- Third-party cargo tools (stable toolchain) ----
-    local CARGO_TOOLS=(
-      "cargo-audit"        # Security: advisory DB vulnerability scan
-      "cargo-deny"         # Security: license / advisory / duplicate-dep policy
-      "cargo-geiger"       # Analysis: counts unsafe { } usage in crate tree
-      "cargo-machete"      # Analysis: detects unused dependencies (stable)
-      "cargo-semver-checks" # Analysis: detects semver-breaking API changes
-      "cargo-tarpaulin"    # Coverage: LCOV/HTML code coverage (Linux)
-      "cargo-nextest"      # Testing : parallel test runner, JUnit XML output
-      "cargo-bloat"        # Performance: binary section size analysis
-      "cargo-outdated"     # Performance: reports outdated dependency versions
-      "cargo-udeps"        # Nightly req: detects unused dependencies (run with RUSTC_BOOTSTRAP=1)
-    )
+    # ---- Third-party cargo tools (derived from GLOBAL_CARGO_TOOLS) ----
     local force_rebuild_linters="false"
     # If not in standalone mode and the compiler was upgraded, force rebuild all linters
     if [ "${STANDALONE_LINTERS}" == "false" ] && [ "${LOCAL_VERSION}" != "${RUST_VERSION}" ]; then
-      echo -e "\n>> Rust toolchain upgraded from ${LOCAL_VERSION} to ${RUST_VERSION}."
-      echo "   Forcing linter rebuilds to compile against the new compiler..."
+      if [ "${LOCAL_VERSION}" == "0.0.0" ]; then
+        echo -e "\n>> Fresh Rust ${RUST_VERSION} installation detected; installing all linters..."
+      else
+        echo -e "\n>> Rust toolchain upgraded from ${LOCAL_VERSION} to ${RUST_VERSION}."
+        echo "   Forcing linter rebuilds to compile against the new compiler..."
+      fi
       force_rebuild_linters="true"
     fi
 
@@ -991,20 +706,48 @@ function installLinters() {
       force_rebuild_linters="true"
     fi
 
-    for tool in "${CARGO_TOOLS[@]}"; do
-      local crate_name
-      crate_name=$(echo "${tool}" | cut -d'#' -f1 | tr -d ' ')
-
-      local cargo_install_args=("--root" "${INSTALL_ROOT}" "--locked")
+    local failed_tools=()
+    local locked_fallback_dir=""
+    locked_fallback_dir=$(mktemp -d -p "${SYS_TMP_DIR}" rust-locked-fallback-XXXXXX)
+    ABS_LOCKED_FALLBACK_DIR="${locked_fallback_dir}"
+    export RUST_LOCKED_FALLBACK_DIR="${locked_fallback_dir}"
+    local crate_tmp_parent="${SYS_TMP_DIR}"
+    [ -d "${INSTALL_BASE}" ] && crate_tmp_parent="${INSTALL_BASE}"
+    local crate_work_root=""
+    crate_work_root=$(mktemp -d -p "${crate_tmp_parent}" rc-XXXXXX)
+    ABS_CRATE_WORK_ROOT="${crate_work_root}"
+    export RUST_CRATE_WORK_ROOT="${crate_work_root}"
+    local fb_log_dir="/var/log/rust_upgrade"
+    local crate_name
+    for crate_name in "${GLOBAL_CARGO_TOOLS[@]}"; do
       if [ "${force_rebuild_linters}" == "true" ]; then
-        cargo_install_args+=("--force")
         echo -e "\n  [+] cargo install ${crate_name} (forced rebuild)"
-      else
+      elif [ "${RUST_CARGO_LOCKED:-false}" == "true" ]; then
         echo -e "\n  [+] cargo install ${crate_name} (conditional update)"
+      else
+        echo -e "\n  [+] cargo install ${crate_name} (refresh deps + rebuild)"
       fi
 
-      "${CARGO_BIN}" install "${cargo_install_args[@]}" "${crate_name}" && echo "      OK" || echo "      WARNING: failed to install [${crate_name}]"
+      local tool_log="${crate_work_root}/${crate_name}.log"
+      if ! rust_install_tool_logged "${CARGO_BIN}" "${INSTALL_ROOT}" "${crate_name}" "${force_rebuild_linters}" "" \
+        "${tool_log}" "${locked_fallback_dir}" "${fb_log_dir}" "false"; then
+        echo "      ERROR: failed to install [${crate_name}]" >&2
+        failed_tools+=("${crate_name}")
+      fi
     done
+
+    rust_report_locked_fallbacks "${locked_fallback_dir}"
+    unset RUST_LOCKED_FALLBACK_DIR
+    safe_rm_rf "${locked_fallback_dir}"
+    ABS_LOCKED_FALLBACK_DIR=""
+    unset RUST_CRATE_WORK_ROOT
+    safe_rm_rf "${crate_work_root}"
+    ABS_CRATE_WORK_ROOT=""
+
+    if [ "${#failed_tools[@]}" -gt 0 ]; then
+      echo -e "\n*** ERROR16: Failed to compile or install one or more tools: ${failed_tools[*]}" >&2
+      exit 16
+    fi
   fi
 
   # For LOCAL mode, generate symlinks to /usr/local/bin and restore permissions
@@ -1024,7 +767,9 @@ function installLinters() {
   if [ "${HAS_PACKAGE_CITOOLS}" == "true" ]; then
     local RUST_VER_VAL="${RUST_VERSION}"
     if [ -z "${RUST_VER_VAL}" ]; then
-      if [ -x "${RUSTC_BIN}" ]; then
+      if [ -x "${BIN_DIR}/rustc" ]; then
+        RUST_VER_VAL=$("${BIN_DIR}/rustc" --version | cut -d' ' -f2)
+      elif [ -x "${RUSTC_BIN}" ]; then
         RUST_VER_VAL=$("${RUSTC_BIN}" --version | cut -d' ' -f2)
       else
         RUST_VER_VAL="0.0.0"
@@ -1034,9 +779,13 @@ function installLinters() {
     local DATE_STR
     DATE_STR=$(date +%Y%m%d)
     local DEFAULT_NAME="rust-linters-${RUST_VER_VAL}-${DATE_STR}-${OS_DISTRIB}${OS_ID}-${RUST_ARCH}.tar.xz"
-    
+
     local ARCHIVE_PATH
     if [ -n "${PACKAGE_CITOOLS_NAME}" ]; then
+      if [[ "${PACKAGE_CITOOLS_NAME}" =~ (^|[\\/])\.\.($|[\\/]) ]]; then
+        echo -e "\n*** ERROR17: Refusing package path containing '..': [${PACKAGE_CITOOLS_NAME}]" >&2
+        exit 17
+      fi
       if [[ "${PACKAGE_CITOOLS_NAME}" == */* ]]; then
         ARCHIVE_PATH="${PACKAGE_CITOOLS_NAME}"
       else
@@ -1047,58 +796,25 @@ function installLinters() {
     fi
 
     echo -e "\n>> 6- Packaging linter binaries to archive [${ARCHIVE_PATH}]"
-    
-    # Ensure target output directory exists
-    local ARCHIVE_DIR
-    ARCHIVE_DIR=$(dirname "${ARCHIVE_PATH}")
-    mkdir -p "${ARCHIVE_DIR}"
 
-    # Build the list of binaries to package
-    local PACKAGE_BINARIES=(
-      "cargo-clippy"
-      "clippy-driver"
-      "cargo-fmt"
-      "rustfmt"
-      "rust-analyzer"
-      "cargo-audit"
-      "cargo-deny"
-      "cargo-geiger"
-      "cargo-machete"
-      "cargo-semver-checks"
-      "cargo-tarpaulin"
-      "cargo-nextest"
-      "cargo-bloat"
-      "cargo-outdated"
-      "cargo-udeps"
-    )
-
-    local EXIST_BINS=()
-    for bin in "${PACKAGE_BINARIES[@]}"; do
-      if [ -x "${INSTALL_ROOT}/bin/${bin}" ]; then
-        EXIST_BINS+=("bin/${bin}")
-      fi
-    done
-
-    if [ "${#EXIST_BINS[@]}" -eq 0 ]; then
-      echo "*** WARNING: No linter binaries found to package under [${INSTALL_ROOT}/bin/]."
+    local RETVAL=0
+    rust_package_citools "${INSTALL_ROOT}" "${ARCHIVE_PATH}" "" "${XZ_OPTS}" || RETVAL=$?
+    if [ "${RETVAL}" -eq 0 ]; then
+      echo "      OK"
     else
-      tar -C "${INSTALL_ROOT}" -Jcf "${ARCHIVE_PATH}" "${EXIST_BINS[@]}"
-      local RETVAL="$?"
-      if [ "${RETVAL}" -eq 0 ]; then
-        echo "      OK"
-      else
-        echo "*** WARNING: Packaging failed with exit code [${RETVAL}]"
-      fi
+      echo "*** ERROR18: Packaging failed with exit code [${RETVAL}]" >&2
+      exit 18
     fi
   fi
 
   # Clean up temporary CARGO_HOME directory
-  if [ -d "${TEMP_CARGO_HOME}" ]; then
-    rm -rf "${TEMP_CARGO_HOME}"
+  if [ -n "${TEMP_CARGO_HOME}" ] && [ -d "${TEMP_CARGO_HOME}" ]; then
+    safe_rm_rf "${TEMP_CARGO_HOME}"
+    ABS_TEMP_CARGO_HOME=""
   fi
 
   echo -e "\n-------------------------------------------------------------"
-  echo    "   Linter installation complete."
+  echo "   Linter installation complete."
 }
 
 # -----------------------------------------------------------------------------
@@ -1109,12 +825,17 @@ function installLinters() {
 #    corresponding to the installation mode.
 # -----------------------------------------------------------------------------
 function execInstall() {
+  if [ ! -f "$1/install.sh" ]; then
+    echo "*** ERROR07: Vendor install script missing [$1/install.sh]" >&2
+    exit 7
+  fi
+
   # Set target folder permissions to root before executing installation
   chown -R root:root "$1"
   pushd "$1" &>/dev/null || exit 1
-  
+
   echo -e "\n>> 2- Installing Rust version [${RUST_VERSION} -> $1]"
-  
+
   local install_args=()
   if [ "${INSTALL_MODE}" == "LOCAL" ]; then
     install_args+=("--destdir=${RUST_HOME}" "--prefix=/")
@@ -1132,23 +853,26 @@ function execInstall() {
 
     if [ "${#WITHOUT_COMPONENTS[@]}" -gt 0 ]; then
       local joined
-      joined=$(IFS=,; echo "${WITHOUT_COMPONENTS[*]}")
+      joined=$(
+        IFS=,
+        echo "${WITHOUT_COMPONENTS[*]}"
+      )
       install_args+=("--without=${joined}")
     fi
   fi
 
-  ./install.sh "${install_args[@]}"
-  RETVAL="$?"
+  local RETVAL=0
+  ./install.sh "${install_args[@]}" || RETVAL=$?
 
   if [ "${INSTALL_MODE}" == "LOCAL" ] && [ "${RETVAL}" -eq 0 ]; then
     chown -R "${RUST_PERMS}" "${RUST_HOME}"
   fi
-  
+
   popd &>/dev/null || exit 1
 
   # Verify if vendor install script succeeded
   if [ "${RETVAL}" -ne 0 ]; then
-    echo "*** ERROR07: Rust installation failed [$1]"
+    echo "*** ERROR07: Rust installation failed [$1]" >&2
     exit 7
   fi
 }
@@ -1165,43 +889,42 @@ fi
 if [ -d "${INSTALL_BASE}" ]; then
   cd "${INSTALL_BASE}" || exit 1
 
-  # Pre-flight check: Ensure there is at least 1GB (1048576 KB) of free disk space on the install partition
+  # Pre-flight check: require 1GB for toolchain-only, 6GB when compiling linters (incl. cargo-c)
+  required_kb=1048576
+  required_label="1GB"
+  if [ "${HAS_LINTERS}" == "true" ] && [ -z "${LINTERS_ARCHIVE}" ]; then
+    required_kb=6291456
+    required_label="6GB"
+  fi
   if command -v df &>/dev/null && command -v awk &>/dev/null; then
     FREE_KB=$(df -P "${INSTALL_BASE}" | tail -1 | awk '{print $4}')
-    if [[ "${FREE_KB}" =~ ^[0-9]+$ ]] && [ "${FREE_KB}" -lt 1048576 ]; then
-      echo -e "\n*** ERROR08: Insufficient disk space on ${INSTALL_BASE}. At least 1GB of free space is required (found $((FREE_KB / 1024))MB)."
+    if [[ "${FREE_KB}" =~ ^[0-9]+$ ]] && [ "${FREE_KB}" -lt "${required_kb}" ]; then
+      echo -e "\n*** ERROR08: Insufficient disk space on ${INSTALL_BASE}. At least ${required_label} of free space is required (found $((FREE_KB / 1024))MB)."
       exit 8
     fi
   fi
 
-  echo -e "\n>> 0- Downloading Rust archives: ${RUST_INSTALL_ARCH}, ${RUST_STD_WIN_ARCH}, ${RUST_STD_MUSL_ARCH}"
+  echo -e "\n>> 0- Downloading Rust archives (SHA-256 verified): ${RUST_INSTALL_ARCH}, ${RUST_STD_WIN_ARCH}, ${RUST_STD_MUSL_ARCH}"
 
-  # Remove older versions / partial downloads to prevent caching issues
-  rm -rf "${RUST_INSTALL_ARCH}" "${RUST_STD_WIN_ARCH}" "${RUST_STD_MUSL_ARCH}" \
-         "${RUST_INSTALL_BASE}" "${RUST_STD_WIN_BASE}" "${RUST_STD_MUSL_BASE}"
-  
-  # Fetch packages securely:
-  # -sSfL ensures curl is silent, reports errors on HTTP failures (like 404),
-  # and follows redirects.
-  curl -fsSL --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 2 \
-    -C - -O "${RUST_URL_BASE}/${RUST_INSTALL_ARCH}" \
-    -C - -O "${RUST_URL_BASE}/${RUST_STD_WIN_ARCH}" \
-    -C - -O "${RUST_URL_BASE}/${RUST_STD_MUSL_ARCH}"
+  safe_rm_rf "${RUST_INSTALL_BASE}"
+  safe_rm_rf "${RUST_STD_WIN_BASE}"
+  safe_rm_rf "${RUST_STD_MUSL_BASE}"
+
+  for a in "${RUST_INSTALL_ARCH}" "${RUST_STD_WIN_ARCH}" "${RUST_STD_MUSL_ARCH}"; do
+    if ! rust_download_dist_archive "${a}" "${INSTALL_BASE}" "true"; then
+      echo -e "\n*** ERROR04: Failed to download or verify [${a}]." >&2
+      exit 4
+    fi
+  done
 else
   echo -e "\nERROR03: Invalid base installation folder [${INSTALL_BASE}]"
   exit 3
 fi
 
-# Confirm downloaded files exist and are not empty
-if ! [ -s "${RUST_INSTALL_ARCH}" ] || ! [ -s "${RUST_STD_WIN_ARCH}" ] || ! [ -s "${RUST_STD_MUSL_ARCH}" ]; then
-  echo -e "\n*** ERROR04: Rust install archive [${RUST_INSTALL_ARCH}], [${RUST_STD_WIN_ARCH}], or [${RUST_STD_MUSL_ARCH}] is missing or invalid."
-  exit 4
-fi
-
 # ----- EXTRACTION -----
 echo -e "\n>> 1- Extracting Rust archive: ${RUST_INSTALL_ARCH}, ${RUST_STD_WIN_ARCH}, ${RUST_STD_MUSL_ARCH}"
 for a in "${RUST_INSTALL_ARCH}" "${RUST_STD_WIN_ARCH}" "${RUST_STD_MUSL_ARCH}"; do
-  if ! tar -Jxf "$a"; then
+  if ! tar -I "${XZ_OPTS}" -xf "$a"; then
     echo "*** ERROR05: Rust archive [$a] extraction failed"
     exit 5
   fi
@@ -1213,18 +936,19 @@ if ! [ -d "${RUST_INSTALL_BASE}" ] || ! [ -d "${RUST_STD_WIN_BASE}" ] || ! [ -d 
   exit 6
 fi
 
-# ----- UNINSTALL PREVIOUS VERSION (IF PRESENT) -----
-# If an existing installation is present, run its uninstaller first to ensure a clean state
-# and prevent orphaned files/components from previous installations.
+# ----- BACKUP / UNINSTALL PREVIOUS VERSION (IF PRESENT) -----
+# In LOCAL mode, move the existing prefix aside so cleanup() restores it on install failure.
 if [ "${INSTALL_MODE}" == "SYSTEM" ]; then
   if [ -x "/usr/local/lib/rustlib/uninstall.sh" ]; then
     echo -e "\n>> Uninstalling existing global Rust installation..."
     /usr/local/lib/rustlib/uninstall.sh
   fi
 else
-  if [ -x "${RUST_HOME}/lib/rustlib/uninstall.sh" ]; then
-    echo -e "\n>> Uninstalling existing local Rust installation..."
-    "${RUST_HOME}/lib/rustlib/uninstall.sh"
+  if [ -d "${RUST_HOME}" ]; then
+    LOCAL_BACKUP_DIR="${RUST_HOME}.bak.$$"
+    LOCAL_BACKUP_ACTIVE="true"
+    echo -e "\n>> Backing up existing local Rust installation to [${LOCAL_BACKUP_DIR}]..."
+    mv "${RUST_HOME}" "${LOCAL_BACKUP_DIR}"
   fi
 fi
 
@@ -1236,10 +960,26 @@ execInstall "${RUST_STD_WIN_BASE}"
 # Run installer for linux musl target standard library
 execInstall "${RUST_STD_MUSL_BASE}"
 
+# All installs succeeded; disarm rollback and drop LOCAL backup if created
+LOCAL_BACKUP_ACTIVE="false"
+if [ -n "${LOCAL_BACKUP_DIR}" ] && [ -d "${LOCAL_BACKUP_DIR}" ]; then
+  safe_rm_rf "${LOCAL_BACKUP_DIR}"
+  LOCAL_BACKUP_DIR=""
+fi
+
 # ----- SYMLINKS GENERATION (LOCAL MODE ONLY) -----
 if [ "${INSTALL_MODE}" == "LOCAL" ]; then
   echo -e ">> 3- ${INSTALL_MODE} mode: Generating symlinks [${RUST_LOCAL}]"
   pushd "${RUST_LOCAL}" &>/dev/null || exit 1
+  # Prune any dangling symlinks pointing into the previous RUST_HOME/bin
+  for link in *; do
+    if [ -L "${link}" ] && [ ! -e "${link}" ]; then
+      link_target=$(readlink "${link}" 2>/dev/null || true)
+      if [[ "${link_target}" == "${RUST_HOME}/bin/"* ]]; then
+        rm -f -- "${RUST_LOCAL}/${link}"
+      fi
+    fi
+  done
   for b in "${RUST_HOME}"/bin/*; do
     if [ -e "$b" ] || [ -L "$b" ]; then
       ln -sfv "$b" .
@@ -1252,9 +992,13 @@ fi
 
 # ----- PURGE & CLEANUP -----
 echo -e "\n>> 4- Purging Rust archives [${RUST_INSTALL_ARCH}, ${RUST_STD_WIN_ARCH}, ${RUST_STD_MUSL_ARCH}]"
-echo    "        and base folders [${RUST_INSTALL_BASE}, ${RUST_STD_WIN_BASE}, ${RUST_STD_MUSL_BASE}]"
-rm -rf "${RUST_INSTALL_ARCH}" "${RUST_STD_WIN_ARCH}" "${RUST_STD_MUSL_ARCH}" \
-       "${RUST_INSTALL_BASE}" "${RUST_STD_WIN_BASE}" "${RUST_STD_MUSL_BASE}"
+echo "        and base folders [${RUST_INSTALL_BASE}, ${RUST_STD_WIN_BASE}, ${RUST_STD_MUSL_BASE}]"
+safe_rm_f "${RUST_INSTALL_ARCH}"
+safe_rm_f "${RUST_STD_WIN_ARCH}"
+safe_rm_f "${RUST_STD_MUSL_ARCH}"
+safe_rm_rf "${RUST_INSTALL_BASE}"
+safe_rm_rf "${RUST_STD_WIN_BASE}"
+safe_rm_rf "${RUST_STD_MUSL_BASE}"
 ABS_RUST_INSTALL_ARCH=""
 ABS_RUST_STD_WIN_ARCH=""
 ABS_RUST_STD_MUSL_ARCH=""
