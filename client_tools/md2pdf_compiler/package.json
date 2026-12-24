@@ -12,12 +12,12 @@
   "type": "commonjs",
   "dependencies": {
     "@vscode/markdown-it-katex": "^1.1.2",
-    "highlight.js": "^11.12.0",
-    "markdown-it": "^15.0.3",
+    "highlight.js": "^11.13.0",
+    "markdown-it": "^15.2.1",
     "markdown-it-container": "^4.0.0",
     "markdown-it-emoji": "^3.1.0",
     "markdown-it-plantuml": "^1.4.1",
-    "puppeteer-core": "^25.16.0"
+    "puppeteer-core": "^26.3.0"
   },
   "overrides": {
     "katex": "^0.19.1"

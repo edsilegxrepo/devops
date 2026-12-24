@@ -257,7 +257,8 @@ To prevent command injection via malformed filenames (e.g., `$(reboot).md`), the
 
 ### Dependency Hardening & Vulnerability Management
 All compiler modules and transitive dependencies are actively pinned, audited, and hardened against known CVEs:
-*   **Zod Hardening (`CVE-2023-54404`)**: `puppeteer-core` is pinned to `25.16.0`, which resolves transitive `zod` to version `4.6.7` (satisfying `>= 4.6.6` and mitigating regular expression denial of service / prototype vulnerabilities).
+*   **Zod Hardening (`CVE-2023-54404`)**: `puppeteer-core` is pinned to `^26.3.0` (`26.3.0` in lockfile), which resolves transitive `zod` to version `4.6.7` (satisfying `>= 4.6.6` and mitigating regular expression denial of service / prototype vulnerabilities).
+*   **WebSocket DoS Mitigation (`GHSA-37g9-w4hg-h9qr` / `CVE-2026-140009`)**: Transitive `ws` is updated to `8.23.4` (fixed in `>= 8.23.0`), mitigating unbounded automatic pong buffering memory exhaustion.
 *   **KaTeX Prototype Pollution Mitigation (`GHSA-238p-pmpm-9mq7`)**: The Markdown-It KaTeX plugin (`@vscode/markdown-it-katex@1.1.2`) originally pinned `katex@^0.16.4`, pulling versions vulnerable to prototype pollution bypass. An explicit npm `overrides` block in `package.json` elevates KaTeX to `0.19.1`, bringing `npm audit` to **0 vulnerabilities**.
 *   **Local Isolated Environment**: Generating dependencies locally via `--generate-modules` ensures that project-level overrides and exact lockfile checksums are enforced, removing dependencies on unverified system-wide global packages.
 
