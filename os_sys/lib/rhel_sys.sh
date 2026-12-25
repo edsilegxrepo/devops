@@ -10,21 +10,20 @@
 #              (DNF/YUM), SQLite database integrity checking and WAL vacuuming,
 #              and backward-compatible boot capacity helpers.
 # ==============================================================================
-set -euo pipefail
-umask 022
+# Note: Do not mutate caller shell options (set -e/-u/-o pipefail) or umask when sourced.
 
 # ------------------------------------------------------------------------------
 # 1. Include Guard & System Foundation Assertion
 # ------------------------------------------------------------------------------
 # Enterprise Linux domain layer must only be loaded via lib/system.sh auto-router
-[[ -n "${_RHEL_SYS_LOADED:-}" ]] && return 0
-_RHEL_SYS_LOADED=1
-
 if [[ -z "${_SYSTEM_SH_LOADED:-}" ]]; then
     echo "[-] Fatal Error: rhel_sys.sh must not be sourced directly. Source lib/system.sh instead." >&2
     # shellcheck disable=SC2317 # Reached when invoked directly rather than sourced
     return 1 2>/dev/null || exit 1
 fi
+
+[[ -n "${_RHEL_SYS_LOADED:-}" ]] && return 0
+_RHEL_SYS_LOADED=1
 
 # ------------------------------------------------------------------------------
 # 2. Package Manager Discovery & Metadata
@@ -32,7 +31,7 @@ fi
 # Auto-detects native package manager binary across Enterprise Linux families.
 # Priority: dnf (EL8/9/10, Fedora) -> yum (EL7/legacy) -> dnf
 # shellcheck disable=SC2034 # Exported for sourcing scripts
-PKG_MGR="$(command -v dnf 2>/dev/null || command -v yum 2>/dev/null || echo "dnf")"
+PKG_MGR="${PKG_MGR:-$(command -v dnf 2>/dev/null || command -v yum 2>/dev/null || echo "dnf")}"
 
 # ------------------------------------------------------------------------------
 # Function: get_pkg_mgr_info
@@ -101,12 +100,16 @@ sqlite_integrity_check() {
         echo "OK"
         if [[ -f "${db}-wal" ]]; then
             local wal_size
-            wal_size="$(stat -c %s "${db}-wal" 2>/dev/null || stat -f %z "${db}-wal" 2>/dev/null || echo "unknown")"
+            wal_size="$(get_file_size "${db}-wal" || echo "unknown")"
             echo "    [i] Active WAL journal detected: [${db}-wal] (${wal_size} bytes)"
         fi
         return 0
     else
-        echo "FAILED (${result})"
+        local summary="${result//$'\n'/ | }"
+        if [[ ${#summary} -gt 500 ]]; then
+            summary="${summary:0:500}..."
+        fi
+        echo "FAILED (${summary})"
         return 1
     fi
 }
@@ -115,6 +118,8 @@ sqlite_integrity_check() {
 # Function: sqlite_vacuum_db
 # Purpose:  Checkpoints WAL journal and vacuums the target SQLite database to
 #           reclaim disk space and prevent journal bloat.
+#           Note: Requires free space roughly equal to DB size; callers must
+#           ensure no active writers hold locks on live DBs (e.g. rpmdb.sqlite).
 # Arguments:
 #   $1 - Absolute filesystem path to the SQLite database file.
 # Returns:

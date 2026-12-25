@@ -148,14 +148,21 @@ validate_os() {
         exit 1
     fi
 
-    # shellcheck disable=SC1091
-    . /etc/os-release
-
-    OS_ID="${ID:-unknown}"
-    OS_PRETTY="${PRETTY_NAME:-${NAME:-unknown}}"
+    # Read /etc/os-release inside a subshell so ID, NAME, VERSION_ID, etc. do not leak globally
+    local os_fields
+    os_fields="$(
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        printf '%s\t%s\t%s\t%s\n' \
+            "${ID:-unknown}" \
+            "${PRETTY_NAME:-${NAME:-unknown}}" \
+            "${VERSION_ID:-unknown}" \
+            "${ID_LIKE:-}"
+    )"
+    local id_like=""
+    IFS=$'\t' read -r OS_ID OS_PRETTY OS_VERSION id_like <<< "${os_fields}"
     # shellcheck disable=SC2034 # Public library variable exposed by validate_os() for callers
-    OS_VERSION="${VERSION_ID:-unknown}"
-    local id_like="${ID_LIKE:-}"
+    OS_VERSION="${OS_VERSION:-unknown}"
 
     # Determine distribution family
     case "${OS_ID}" in
@@ -285,6 +292,28 @@ _check_fs_headroom() {
     return 0
 }
 
+_get_df_summary() {
+    local target_path="$1"
+    LC_ALL=C df -P -BM "${target_path}" 2>/dev/null | awk 'NR==2 {if (match($0, /[0-9]+%[[:space:]]+/)) {mnt=substr($0, RSTART+RLENGTH); pct=substr($0, RSTART, RLENGTH); sub(/[[:space:]]+$/,"",pct); pre=substr($0, 1, RSTART-1); n=split(pre, a, /[[:space:]]+/); avail=(a[n]==""?a[n-1]:a[n]); print avail, pct, mnt}}' || true
+}
+
+_resolve_fs_metrics() {
+    local path="$1"
+    local -n __sys_out_free_mb="$2"
+    local -n __sys_out_summary="$3"
+    local raw pct mnt
+    raw="$(_get_df_summary "${path}")"
+    if [[ -n "${raw}" ]]; then
+        read -r __sys_out_free_mb pct mnt <<< "${raw}"
+        __sys_out_free_mb="${__sys_out_free_mb%M}"
+        __sys_out_summary="${mnt} (${__sys_out_free_mb}M free / ${pct} used)"
+    else
+        __sys_out_free_mb="unknown"
+        __sys_out_summary="N/A"
+    fi
+    [[ "${__sys_out_free_mb}" =~ ^[0-9]+$ ]] || __sys_out_free_mb="$(get_free_mb "${path}" || echo unknown)"
+}
+
 check_storage_capacity() {
     local root_min_mb="${1:-1024}"
     local boot_min_mb="${2:-100}"
@@ -296,28 +325,9 @@ check_storage_capacity() {
     local boot_path="/boot"
     [[ -d "${boot_path}" ]] || boot_path="/"
 
-    local root_df boot_df root_free_mb boot_free_mb root_summary boot_summary root_pct root_mnt boot_pct boot_mnt
-    root_df="$(LC_ALL=C df -P -BM "/" 2>/dev/null | awk 'NR==2 {if (match($0, /[0-9]+%[[:space:]]+/)) {mnt=substr($0, RSTART+RLENGTH); pct=substr($0, RSTART, RLENGTH); sub(/[[:space:]]+$/,"",pct); pre=substr($0, 1, RSTART-1); n=split(pre, a, /[[:space:]]+/); avail=(a[n]==""?a[n-1]:a[n]); print avail, pct, mnt}}' || true)"
-    boot_df="$(LC_ALL=C df -P -BM "${boot_path}" 2>/dev/null | awk 'NR==2 {if (match($0, /[0-9]+%[[:space:]]+/)) {mnt=substr($0, RSTART+RLENGTH); pct=substr($0, RSTART, RLENGTH); sub(/[[:space:]]+$/,"",pct); pre=substr($0, 1, RSTART-1); n=split(pre, a, /[[:space:]]+/); avail=(a[n]==""?a[n-1]:a[n]); print avail, pct, mnt}}' || true)"
-
-    if [[ -n "${root_df}" ]]; then
-        read -r root_free_mb root_pct root_mnt <<< "${root_df}"
-        root_free_mb="${root_free_mb%M}"
-        root_summary="${root_mnt} (${root_free_mb}M free / ${root_pct} used)"
-    else
-        root_free_mb="unknown"
-        root_summary="N/A"
-    fi
-    if [[ -n "${boot_df}" ]]; then
-        read -r boot_free_mb boot_pct boot_mnt <<< "${boot_df}"
-        boot_free_mb="${boot_free_mb%M}"
-        boot_summary="${boot_mnt} (${boot_free_mb}M free / ${boot_pct} used)"
-    else
-        boot_free_mb="unknown"
-        boot_summary="N/A"
-    fi
-    [[ "${root_free_mb}" =~ ^[0-9]+$ ]] || root_free_mb="$(get_free_mb "/" || echo unknown)"
-    [[ "${boot_free_mb}" =~ ^[0-9]+$ ]] || boot_free_mb="$(get_free_mb "${boot_path}" || echo unknown)"
+    local root_free_mb boot_free_mb root_summary boot_summary
+    _resolve_fs_metrics "/" root_free_mb root_summary
+    _resolve_fs_metrics "${boot_path}" boot_free_mb boot_summary
 
     log_info "Filesystem capacity metrics:"
     log_info "  -> Root (/) : ${root_summary} (free: ${root_free_mb} MB, recommended >= ${root_min_mb} MB)"
@@ -369,7 +379,8 @@ get_active_pkg_managers() {
         procs="$(pgrep -a -x "apt|apt-get|dpkg|dpkg-deb|aptitude|synaptic|dnf|dnf-3|dnf5|yum|rpm|rpmdb" 2>/dev/null || true)"
         local bg_procs
         # Exclude persistent D-Bus daemons like packagekitd; actual lock contention from them is caught by get_lock_pids().
-        bg_procs="$(pgrep -a -f "unattended-upgr|apt\.systemd\.daily|dnf-automatic" 2>/dev/null || true)"
+        # Anchor to executable/path boundaries so unrelated commands (e.g. editors/grep) are not matched.
+        bg_procs="$(pgrep -a -f "(^|/)(unattended-upgrade|apt\.systemd\.daily|dnf-automatic)([[:space:]]|$)" 2>/dev/null || true)"
         if [[ -n "${bg_procs}" ]]; then
             if [[ -n "${procs}" ]]; then
                 procs="${procs}"$'\n'"${bg_procs}"
@@ -415,34 +426,47 @@ harden_grub_config() {
     fi
 
     local orig_grub=""
+    local backup_written=false
+    local timestamp_backup=""
     if [[ "${is_detect}" == "false" ]]; then
         # Append and strip sentinel 'x' to preserve exact trailing newlines from original file
         orig_grub="$(cat "${grub_conf}"; printf 'x')"
         orig_grub="${orig_grub%x}"
     fi
 
+    _ensure_grub_backup() {
+        if [[ "${backup_written}" == "false" ]]; then
+            timestamp_backup="${grub_conf}.$(date '+%Y%m%d-%H%M%S')"
+            printf '%s' "${orig_grub}" > "${timestamp_backup}"
+            chmod --reference="${grub_conf}" "${timestamp_backup}" 2>/dev/null || chmod 0644 "${timestamp_backup}"
+            backup_written=true
+        fi
+    }
+
     local modified=false
     local force_nomodeset="${GRUB_FORCE_NOMODESET:-false}"
     local remove_quiet="${GRUB_REMOVE_QUIET:-false}"
 
     # 1. Enforce visible recovery menu style
-    if grep -q "^GRUB_TIMEOUT_STYLE=hidden" "${grub_conf}"; then
+    if grep -qE "^GRUB_TIMEOUT_STYLE=hidden[[:space:]]*$" "${grub_conf}"; then
         if [[ "${is_detect}" == "true" ]]; then
             log_info "[DETECT]   -> Would change GRUB_TIMEOUT_STYLE from 'hidden' to 'menu' for menu visibility."
         else
             log_info "  -> Changing GRUB_TIMEOUT_STYLE from 'hidden' to 'menu' for menu visibility."
-            sed -i 's/^GRUB_TIMEOUT_STYLE=hidden/GRUB_TIMEOUT_STYLE=menu/' "${grub_conf}"
+            _ensure_grub_backup
+            sed -i -E 's/^GRUB_TIMEOUT_STYLE=hidden([[:space:]]*)$/GRUB_TIMEOUT_STYLE=menu\1/' "${grub_conf}"
             modified=true
         fi
     fi
 
     # 2. Enforce minimum recovery timeout of 5 seconds
-    if grep -q "^GRUB_TIMEOUT=0" "${grub_conf}"; then
+    if grep -qE "^GRUB_TIMEOUT=0[[:space:]]*$" "${grub_conf}"; then
         if [[ "${is_detect}" == "true" ]]; then
             log_info "[DETECT]   -> Would change GRUB_TIMEOUT from '0' to '5' to allow fallback selection."
         else
             log_info "  -> Changing GRUB_TIMEOUT from '0' to '5' to allow fallback selection."
-            sed -i 's/^GRUB_TIMEOUT=0/GRUB_TIMEOUT=5/' "${grub_conf}"
+            _ensure_grub_backup
+            sed -i -E 's/^GRUB_TIMEOUT=0([[:space:]]*)$/GRUB_TIMEOUT=5\1/' "${grub_conf}"
             modified=true
         fi
     fi
@@ -507,6 +531,7 @@ harden_grub_config() {
                 escaped_line="${new_line//\\/\\\\}"
                 escaped_line="${escaped_line//&/\\&}"
                 escaped_line="${escaped_line//|/\\|}"
+                _ensure_grub_backup
                 sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|${escaped_line}|" "${grub_conf}"
                 modified=true
             fi
@@ -519,6 +544,7 @@ harden_grub_config() {
             log_info "[DETECT]   -> Would append 'GRUB_RECORDFAIL_TIMEOUT=5' to prevent boot menu hangs after failed boot."
         else
             log_info "  -> Appending 'GRUB_RECORDFAIL_TIMEOUT=5' to prevent boot menu hangs after failed boot."
+            _ensure_grub_backup
             echo "GRUB_RECORDFAIL_TIMEOUT=5" >> "${grub_conf}"
             modified=true
         fi
@@ -526,10 +552,6 @@ harden_grub_config() {
 
     if [[ "${is_detect}" == "false" ]]; then
         if [[ "${modified}" == "true" ]]; then
-            local timestamp_backup
-            timestamp_backup="${grub_conf}.$(date '+%Y%m%d-%H%M%S')"
-            printf '%s' "${orig_grub}" > "${timestamp_backup}"
-            chmod --reference="${grub_conf}" "${timestamp_backup}" 2>/dev/null || chmod 0644 "${timestamp_backup}"
             log_info "Bootloader settings hardened successfully! Backup saved to ${timestamp_backup}."
         else
             log_info "Bootloader recovery settings are already hardened and healthy."
@@ -557,15 +579,34 @@ acquire_script_lock() {
     script_base="$(basename "$0" .sh)"
     local lock_file="${1:-/run/${script_base}.lock}"
 
-    exec 8>"${lock_file}"
-    if ! flock -n 8; then
+    exec {SCRIPT_LOCK_FD}>"${lock_file}"
+    if ! flock -n "${SCRIPT_LOCK_FD}"; then
         log_error "Another instance of $(basename "$0") is currently running (lock ${lock_file} held). Aborting."
         exit 1
     fi
 }
 
 get_safe_hostname() {
-    (hostname -f 2>/dev/null || hostname 2>/dev/null || uname -n || echo "localhost") | tr -dc 'a-zA-Z0-9_.-'
+    printf '%s' "${SYS_HOSTNAME:-$(hostname -f 2>/dev/null || hostname 2>/dev/null || uname -n || echo "localhost")}" | tr -dc 'a-zA-Z0-9_.-'
+}
+
+utc_now() {
+    date -u '+%Y-%m-%d %H:%M:%S UTC'
+}
+
+get_file_size() {
+    local target="$1"
+    stat -c %s "${target}" 2>/dev/null || stat -f %z "${target}" 2>/dev/null || return 1
+}
+
+set_owner_perms() {
+    local target="$1"
+    local mode="$2"
+    local owner="${3:-}"
+    chmod "${mode}" "${target}" 2>/dev/null || true
+    if [[ -n "${owner}" ]]; then
+        chown "${owner}" "${target}" 2>/dev/null || true
+    fi
 }
 
 print_section_header() {

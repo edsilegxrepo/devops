@@ -119,8 +119,7 @@ log_msg "[*] Starting Podman container update inspection on ${SYS_HOSTNAME}..."
 [[ -n "${CLI_ARGS}" ]] && log_msg "[*] Invocation options: ${CLI_ARGS}"
 log_msg "[*] Mode: Dry-Run Inspection via '${CONTAINER_ENGINE:-podman} auto-update --dry-run --format json'"
 
-RAW_SCAN_ERR_TMP="$(mktemp /tmp/container-scan-err.XXXXXX)"
-register_cleanup "rm -f '${RAW_SCAN_ERR_TMP}'"
+make_temp_file RAW_SCAN_ERR_TMP "container-scan-err"
 
 if ! RAW_SCAN_OUTPUT=$(timeout "${SCAN_TIMEOUT:-900}" "${CONTAINER_ENGINE:-podman}" auto-update --dry-run --format json 2> "${RAW_SCAN_ERR_TMP}"); then
   dispatch_failure_alert \
@@ -131,9 +130,9 @@ if ! RAW_SCAN_OUTPUT=$(timeout "${SCAN_TIMEOUT:-900}" "${CONTAINER_ENGINE:-podma
     --terminal-title "Scan Diagnostic Stderr"
 fi
 
-# Validate JSON schema
-if ! echo "${RAW_SCAN_OUTPUT}" | jq empty > /dev/null 2>&1; then
-  log_msg "[-] Error: Failed to parse podman auto-update output as JSON."
+# Validate JSON schema (must be an array, not null or scalar)
+if ! echo "${RAW_SCAN_OUTPUT}" | jq -e 'type == "array"' > /dev/null 2>&1; then
+  log_msg "[-] Error: Failed to parse podman auto-update output as a JSON array."
   log_msg "Raw Output: ${RAW_SCAN_OUTPUT}"
   exit 1
 fi
@@ -156,8 +155,7 @@ if [[ "${AUTO_UPDATE}" == "true" && "${CHECK_ONLY}" -eq 0 && "${PENDING_COUNT}" 
   log_msg "[!] Policy Mode: AUTO_UPDATE enabled. Applying updates to pending containers..."
   AUTO_UPDATE_EXECUTED=1
 
-  AUTO_UPDATE_ERR_TMP="$(mktemp /tmp/container-autoupdate-err.XXXXXX)"
-  register_cleanup "rm -f '${AUTO_UPDATE_ERR_TMP}'"
+  make_temp_file AUTO_UPDATE_ERR_TMP "container-autoupdate-err"
 
   if AUTO_UPDATE_OUTPUT=$(timeout "${SCAN_TIMEOUT:-900}" "${CONTAINER_ENGINE:-podman}" auto-update 2> "${AUTO_UPDATE_ERR_TMP}"); then
     AUTO_UPDATE_SUCCESS=1
@@ -166,10 +164,12 @@ if [[ "${AUTO_UPDATE}" == "true" && "${CHECK_ONLY}" -eq 0 && "${PENDING_COUNT}" 
   else
     AUTO_UPDATE_SUCCESS=0
     log_msg "[-] Error: podman auto-update failed during execution."
-    [[ -s "${AUTO_UPDATE_ERR_TMP}" ]] && cat "${AUTO_UPDATE_ERR_TMP}" >> "${JOB_LOG_FILE}"
+    [[ -s "${AUTO_UPDATE_ERR_TMP}" && -n "${JOB_LOG_FILE:-}" ]] && cat "${AUTO_UPDATE_ERR_TMP}" >> "${JOB_LOG_FILE}"
     AUTO_UPDATE_OUTPUT+=$'\n'"$(< "${AUTO_UPDATE_ERR_TMP}")"
   fi
 fi
+
+JQ_CONTAINER_ROWS='.[] | [.Unit, .ContainerName, .Image, .Updated] | @tsv'
 
 # ------------------------------------------------------------------------------
 # 6. Check-Only Output Handler
@@ -187,7 +187,7 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
       status_label="SCAN FAILED"
     fi
     printf "%-30s %-25s %-12s\n" "${unit}" "${container_name}" "${status_label}"
-  done < <(echo "${RAW_SCAN_OUTPUT}" | jq -r '.[] | [.Unit, .ContainerName, .Image, .Updated] | @tsv')
+  done < <(echo "${RAW_SCAN_OUTPUT}" | jq -r "${JQ_CONTAINER_ROWS}")
 
   echo "================================================================================"
   echo "Summary: ${TOTAL_COUNT} containers monitored, ${PENDING_COUNT} updates available, ${FAILED_COUNT} scan failures."
@@ -260,6 +260,9 @@ TABLE_ROWS=""
 SPECIFIC_COMMANDS=""
 
 while IFS=$'\t' read -r unit container_name image updated; do
+  esc_unit="$(escape_html "${unit}")"
+  esc_name="$(escape_html "${container_name}")"
+  esc_image="$(escape_html "${image}")"
   row_badge="$(get_status_badge "success" "" "UP TO DATE" "table")"
   if [[ "${AUTO_UPDATE_EXECUTED}" -eq 1 ]]; then
     if [[ "${updated}" == "pending" ]]; then
@@ -272,18 +275,18 @@ while IFS=$'\t' read -r unit container_name image updated; do
   elif [[ "${updated}" == "pending" ]]; then
     row_badge="$(get_status_badge "warning" "" "UPDATE PENDING" "table")"
     if [[ -n "${CMD_ITEM_TEMPLATE}" ]]; then
-      SPECIFIC_COMMANDS+="$(render_snippet "${CMD_ITEM_TEMPLATE}" "UNIT" "${unit}" "CONTAINER_NAME" "${container_name}" "IMAGE" "${image}")"
+      SPECIFIC_COMMANDS+="$(render_snippet "${CMD_ITEM_TEMPLATE}" "UNIT" "${esc_unit}" "CONTAINER_NAME" "${esc_name}" "IMAGE" "${esc_image}")"
     fi
   elif [[ "${updated}" == "failed" ]]; then
     row_badge="$(get_status_badge "failed" "" "SCAN FAILED" "table")"
   fi
 
   if [[ -n "${ROW_TEMPLATE}" ]]; then
-    TABLE_ROWS+="$(render_snippet "${ROW_TEMPLATE}" "UNIT" "${unit}" "CONTAINER_NAME" "${container_name}" "IMAGE" "${image}" "ROW_STATUS_BADGE" "${row_badge}")"
+    TABLE_ROWS+="$(render_snippet "${ROW_TEMPLATE}" "UNIT" "${esc_unit}" "CONTAINER_NAME" "${esc_name}" "IMAGE" "${esc_image}" "ROW_STATUS_BADGE" "${row_badge}")"
   else
-    TABLE_ROWS+="<tr><td>${unit}</td><td>${container_name}</td><td>${image}</td><td>${row_badge}</td></tr>"
+    TABLE_ROWS+="<tr><td>${esc_unit}</td><td>${esc_name}</td><td>${esc_image}</td><td>${row_badge}</td></tr>"
   fi
-done < <(echo "${RAW_SCAN_OUTPUT}" | jq -r '.[] | [.Unit, .ContainerName, .Image, .Updated] | @tsv')
+done < <(echo "${RAW_SCAN_OUTPUT}" | jq -r "${JQ_CONTAINER_ROWS}")
 
 # Populate Update Instructions Block
 if [[ "${PENDING_COUNT}" -gt 0 ]]; then
@@ -310,7 +313,9 @@ if [[ "${PENDING_COUNT}" -gt 0 ]]; then
     fi
   fi
 else
-  if [[ -f "${TEMPLATE_INSTR_UPTODATE}" ]]; then
+  if [[ "${FAILED_COUNT}" -gt 0 ]]; then
+    UPDATE_INSTRUCTIONS_BLOCK="<div style=\"background-color: #fef2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; border-radius: 8px; padding: 14px 16px;\"><h3 style=\"margin: 0 0 6px 0; font-size: 13px; font-weight: 700; color: #991b1b;\">✕ Registry Scan Issues Detected</h3><p style=\"margin: 0; font-size: 12px; line-height: 1.5; color: #991b1b;\">${FAILED_COUNT} container registry query error(s) occurred. Review the raw scan output below and inspect registry connectivity or authentication.</p></div>"
+  elif [[ -f "${TEMPLATE_INSTR_UPTODATE}" ]]; then
     UPDATE_INSTRUCTIONS_BLOCK="$(render_template "${TEMPLATE_INSTR_UPTODATE}")"
   else
     UPDATE_INSTRUCTIONS_BLOCK="<p>All containers up to date.</p>"
@@ -340,5 +345,9 @@ dispatch_job_notification \
   --terminal-content "${RAW_SCAN_OUTPUT}"
 
 log_msg "[✓] Email notification successfully dispatched."
+
+if [[ "${AUTO_UPDATE_EXECUTED}" -eq 1 && "${AUTO_UPDATE_SUCCESS}" -eq 0 ]]; then
+  exit 1
+fi
 
 exit 0

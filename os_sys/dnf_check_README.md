@@ -1,21 +1,21 @@
 # `dnf_check.sh` Documentation
 
-Comprehensive operational and architecture guide for [`/opt/scripts/dnf_check.sh`](dnf_check.sh).
+Comprehensive operational and architecture guide for [`/opt/scripts/dnf_check.sh`](../dnf_check.sh).
 
 ---
 
 ## 1. Application Overview and Objectives
 
-[`dnf_check.sh`](dnf_check.sh) is a system maintenance wrapper around the Enterprise Linux package manager (`dnf` / `yum`). It bridges routine package management tasks with automated bootloader kernel synchronization, database integrity validation, storage capacity safeguards, and service restart auditing.
+[`dnf_check.sh`](../dnf_check.sh) is a system maintenance wrapper around the Enterprise Linux package manager (`dnf` / `yum`). It bridges routine package management tasks with automated bootloader kernel synchronization, database integrity validation, storage capacity safeguards, and service restart auditing.
 
 ### Key Objectives
 * **Package Management Gateway:** Execute arbitrary DNF subcommands transparently, preserving options and exit statuses.
 * **RPM Database Auditing & Safe Recovery:** Inspect RPM database health, SQLite engine integrity, active transaction locks, and queryable package inventory via `--verify-rpmdb`; and safely rebuild corrupted RPM databases via `--rebuild-rpmdb` with process concurrency checks, automated pre-rebuild safety backup snapshots in `/var/backups/rpmdb/`, stale lock cleanup, and post-rebuild inventory validation.
-* **Database Integrity Auditing & Vacuuming:** Inspect the structural integrity of DNF's core SQLite databases (`packages.db` and `history.sqlite`), checkpoint active WAL journals, and vacuum databases to recover fragmented disk space.
+* **Database Integrity Auditing & Vacuuming:** Inspect the structural integrity of DNF's core SQLite databases (`packages.db` and `history.sqlite`), checkpoint active WAL journals, and vacuum databases to recover fragmented disk space (guarding live `rpmdb.sqlite` via `check_rpm_idle()`).
 * **Pre-Flight Storage Safeguards:** Proactively inspect `/boot` filesystem capacity (>= 100 MB free recommended) prior to mutating package transactions, preventing `dracut` initramfs generation failures.
 * **Comprehensive Package & DB Cleanup (`--clean`):** Single-command holistic system maintenance combining native cache purging (`dnf clean all`), automated orphan package removal (`dnf autoremove -y`), and WAL checkpointing with SQLite vacuuming for all DNF and RPM databases.
 * **Safe Cache Purging:** Execute clean, native cache invalidation via `dnf clean all` instead of risky direct filesystem deletions.
-* **Automated Bootloader Synchronization:** Detect mutating package transactions (`update`, `install`, `upgrade`, etc.) and automatically trigger [`kernel-default.sh`](kernel-default.sh) to ensure the bootloader default points to the newest valid kernel.
+* **Automated Bootloader Synchronization:** Detect mutating package transactions (`update`, `install`, `upgrade`, etc.) and automatically trigger [`kernel-default.sh`](../kernel-default.sh) to ensure the bootloader default points to the newest valid kernel.
 * **Execution Safety:** Never modify the bootloader on read-only queries (e.g. `check-update`, `search`, `info`, `list`) or failed package operations.
 * **Service Restart & Core Library Auditing:** Integrate `dnf needs-restarting` checks to audit whether running services or core libraries require post-transaction reboots or restarts.
 
@@ -35,8 +35,8 @@ Comprehensive operational and architecture guide for [`/opt/scripts/dnf_check.sh
 * SQLite3 command-line client (`/usr/bin/sqlite3`) is available if `--sqlite-check`, `--sqlite-vacuum`, or `--verify-rpmdb` is invoked.
 
 ### Handled Edge Cases
-* **Options Preceding Subcommands:** Flags with arguments (e.g. `--enablerepo crb install`) are correctly scanned across all arguments so mutating commands are never missed.
-* **RPM Database Corruption and Stale Locks:** Concurrency checks detect whether active package managers (`dnf`, `dnf5`, `rpm`, `yum`) are running. If none are active, stale `.rpm.lock` files are safely pruned, a timestamped compressed backup snapshot is archived in `/var/backups/rpmdb/` (retaining the 5 most recent snapshots), and native `rpmdb --rebuilddb` is executed with post-rebuild integrity and inventory validation.
+* **Options Preceding Subcommands:** Flags with arguments (e.g. `--enablerepo crb`, `--exclude`, `--comment`, `--advisory`/`--advisories`, `--cve`/`--cves`, `--sec-severity`/`--secseverity`) are correctly skipped when locating the positional subcommand so mutating commands are never missed.
+* **RPM Database Corruption, Vacuuming & Stale Locks:** Shared helper `check_rpm_idle()` verifies no active package managers (`dnf`, `dnf-3`, `dnf5`, `yum`, `rpm`, `rpmdb`) or `.rpm.lock` holders are active before `rebuild_rpmdb()` or `sqliteWalVacuum()` touches `rpmdb.sqlite`. During rebuild, stale `.rpm.lock` files are pruned, a `mktemp`-named compressed safety archive (`rpmdb-pre-rebuild-<TS>-XXXXXX.tar.gz`) is written to `/var/backups/rpmdb/`, and obsolete archives (beyond the 5 newest) are pruned only **after** rebuild and verification succeed.
 * **Multi-Flag Maintenance Chaining:** Supports executing multiple maintenance flags sequentially in a single invocation (e.g. `--verify-rpmdb --sqlite-check`). If any maintenance task encounters an error, the execution pipeline halts immediately with the failure exit code, preventing subsequent operations on an unhealthy state.
 * **WSL Platform Awareness:** Detects execution under Windows Subsystem for Linux (WSL) and cleanly bypasses bootloader kernel synchronization post-transaction, since the host Windows hypervisor manages the kernel.
 * **Uninitialized SQLite Databases:** If `/var/cache/dnf/packages.db` does not exist (e.g. after a clean wipe), the script warns and continues without throwing false-positive errors.
@@ -51,7 +51,7 @@ graph TD
     Caller["Administrator / Automated Task"] -->|"Arguments ($@)"| Script["/opt/scripts/dnf_check.sh"]
 
     subgraph "Initialization & Privilege Guard"
-        Script --> SourceLib["Source lib/system.sh (umask 022 + validate_rhel_os)"]
+        Script --> SourceLib["umask 022 + Source lib/system.sh + validate_rhel_os"]
         SourceLib --> HelpCheck{"Standalone -h or --help?"}
         HelpCheck -->|Yes| ShowHelp["Display Usage & Exit 0"]
         HelpCheck -->|No| RequireRoot["require_root (EUID == 0)"]
@@ -165,8 +165,8 @@ graph LR
 | `tar` | Archive Utility | `tar` | 1.30+ | Compressed pre-rebuild safety snapshots in `/var/backups/rpmdb/` |
 | `sqlite3` | SQLite Utility | `sqlite` | 3.26+ | Database integrity validation and vacuuming in `sqliteWalCheck`, `sqliteWalVacuum`, and `verify_rpmdb` |
 | `kernel-default.sh` | Sibling Script | Repository Internal | 2.0.0+ | Post-transaction default boot kernel synchronization |
-| `lib/system.sh` | Shared Library | Repository Internal | 2.0.0+ | Foundation layer (`require_root`, `is_wsl`, `get_lock_pids`, `get_active_pkg_managers`, `log_audit`) |
-| `lib/rhel_sys.sh` | Domain Library | Repository Internal | 2.0.0+ | Auto-loaded via `validate_rhel_os` (`PKG_MGR`, `sqlite_integrity_check`, `sqlite_vacuum_db`, `check_boot_capacity`, `get_default_boot_kernel`) |
+| `lib/system.sh` | Shared Library | Repository Internal | 2.0.0+ | Non-invasive foundation layer (`require_root`, `is_wsl`, `get_lock_pids`, `get_active_pkg_managers`, `get_file_size`, `set_owner_perms`, `log_audit`) |
+| `lib/rhel_sys.sh` | Domain Library | Repository Internal | 2.0.0+ | Non-invasive library auto-loaded via `validate_rhel_os` (`PKG_MGR`, `sqlite_integrity_check`, `sqlite_vacuum_db`, `check_boot_capacity`, `get_default_boot_kernel`) |
 
 ---
 
@@ -195,7 +195,7 @@ graph TD
 
 * **Privileged Execution Context:** Requires `root` permissions for package manager commands and database operations. Non-root users can only invoke `-h` / `--help` cleanly when not combined with subcommands (`dnf update --help` falls through after `require_root`).
 * **Zero Shell Injection Surface:** Avoids `eval` and unquoted variable expansions (`$*`). All arguments pass directly through `"$@"`.
-* **Umask Enforcement:** `lib/system.sh` explicitly declares `umask 022` so packages, logs, and snapshots are created with predictable permissions rather than inheriting restrictive parent environments.
+* **Umask Enforcement:** `dnf_check.sh` explicitly declares `umask 022` (libraries remain non-invasive) so packages, logs, and snapshots are created with predictable permissions rather than inheriting restrictive parent environments.
 * **Non-Destructive Database Audits:** SQLite integrity checks run read-only PRAGMAs without altering journal modes or writing data.
 * **Pre-Rebuild Snapshot Isolation:** Safety snapshots are created in `/var/backups/rpmdb/` with restricted directory permissions (`0750 ${SYS_USER:-csysadm}:${SYS_GROUP:-root}`) and file permissions (`0640`), ensuring sensitive package installation metadata is not accessible to unprivileged system users.
 * **Scoped Legacy Crypto Override (`--allow-sha1`):** Explicitly opts into `OPENSSL_ENABLE_SHA1_SIGNATURES=1` strictly scoped to the `${PKG_MGR}` invocation while logging an audit event (`log_audit`) and warning banner.
@@ -216,11 +216,11 @@ graph TD
 
 | Argument | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--clean`, `--clean-all` | Flag | N/A | Comprehensive package system cleanup: executes `dnf clean all`, autoremoves orphaned packages (`dnf autoremove -y`), checkpoints/vacuums DNF and RPM SQLite databases, and runs `verify_kernel_upgrade`. |
+| `--clean`, `--clean-all` | Flag | N/A | Comprehensive package system cleanup: executes `dnf clean all`, autoremoves orphaned packages (`dnf autoremove -y`), checkpoints/vacuums DNF and RPM SQLite databases (skipping `rpmdb.sqlite` if active), and runs `verify_kernel_upgrade` whenever `autoremove -y` succeeds. |
 | `--verify-rpmdb`, `--rpmdb-verify` | Flag | N/A | Inspects RPM database structural integrity, active transaction locks, underlying SQLite engine health, and queryable package counts. |
-| `--rebuild-rpmdb`, `--rpmdb-rebuild` | Flag | N/A | Safely rebuilds the RPM database with active process concurrency checks, automated pre-rebuild safety archive in `/var/backups/rpmdb/`, stale lock cleanup, and post-rebuild verification. |
+| `--rebuild-rpmdb`, `--rpmdb-rebuild` | Flag | N/A | Safely rebuilds the RPM database with active process/lock checks (`check_rpm_idle()`), automated pre-rebuild safety archive in `/var/backups/rpmdb/`, stale lock cleanup, post-rebuild verification, and post-success rotation (keeps 5 newest). |
 | `--sqlite-check`, `--sqlite-close` | Flag | N/A | Validates the integrity of DNF's SQLite databases (`packages.db`, `history.sqlite`). |
-| `--sqlite-vacuum`, `--sqlite-checkpoint`, `--sqlite-optimize` | Flag | N/A | Checkpoints active WAL journals and vacuums DNF and RPM SQLite databases (`packages.db`, `history.sqlite`, `rpmdb.sqlite`) to reclaim disk space. |
+| `--sqlite-vacuum`, `--sqlite-checkpoint`, `--sqlite-optimize` | Flag | N/A | Checkpoints active WAL journals and vacuums DNF and RPM SQLite databases (`packages.db`, `history.sqlite`, and `rpmdb.sqlite` when `check_rpm_idle()` passes) to reclaim disk space. |
 | `--purge-cache` | Flag | N/A | Safely cleans all DNF metadata and package caches via native `dnf clean all`. |
 | `--show-update-details`, `--update-details` | Flag | N/A | Queries detailed CVEs, severities, and errata descriptions for pending updates via `dnf updateinfo info --updates`. |
 | `--needs-restarting` | Flag | N/A | Audits whether core system libraries or active services require a reboot or restart. |

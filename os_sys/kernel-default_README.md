@@ -1,12 +1,12 @@
 # `kernel-default.sh` Documentation
 
-Comprehensive operational and architecture guide for [`/opt/scripts/kernel-default.sh`](kernel-default.sh).
+Comprehensive operational and architecture guide for [`/opt/scripts/kernel-default.sh`](../kernel-default.sh).
 
 ---
 
 ## 1. Application Overview and Objectives
 
-[`kernel-default.sh`](kernel-default.sh) is a system administration utility designed for Enterprise Linux 8, 9, and 10 (RHEL, AlmaLinux, Rocky Linux, CentOS Stream, Oracle Linux). Its primary mission is to provide safe, deterministic, and scriptable management of GRUB2 bootloader defaults following kernel installations, updates, or maintenance cycles.
+[`kernel-default.sh`](../kernel-default.sh) is a system administration utility designed for Enterprise Linux 8, 9, and 10 (RHEL, AlmaLinux, Rocky Linux, CentOS Stream, Oracle Linux). Its primary mission is to provide safe, deterministic, and scriptable management of GRUB2 bootloader defaults following kernel installations, updates, or maintenance cycles.
 
 ### Key Objectives
 * **Default Bootloader Management:** Inspect and configure default boot entries across modern Boot Loader Specification (BLS) configurations by index or version string.
@@ -15,7 +15,7 @@ Comprehensive operational and architecture guide for [`/opt/scripts/kernel-defau
 * **Rescue Kernel Assignment Safeguard:** Proactively detect and prevent accidental assignment of rescue kernel images as the default boot entry unless `--allow-rescue` is explicitly specified.
 * **Non-Destructive Fail-Safe Design:** Validate kernel indexes and version strings prior to applying configuration changes to prevent unbootable server states.
 * **Storage Visibility:** Monitor and report `/boot` filesystem storage headroom in all status summaries to prevent `dracut` initramfs exhaustion.
-* **Automated Package Manager Integration:** Serve as an idempotent post-transaction hook for [`dnf_check.sh`](dnf_check.sh).
+* **Automated Package Manager Integration:** Serve as an idempotent post-transaction hook for [`dnf_check.sh`](../dnf_check.sh).
 * **System Audit Logging:** Record all kernel modifications and package removals to syslog via `logger` for traceability in `journalctl`.
 
 ---
@@ -25,8 +25,8 @@ Comprehensive operational and architecture guide for [`/opt/scripts/kernel-defau
 ### Architecture and Design Choices
 * **Native Tooling Layer:** Built directly on top of `grubby` and `${PKG_MGR}` (`dnf`/`yum`), avoiding manual editing or parsing of `/boot/grub2/grub.cfg` or `/boot/loader/entries/`.
 * **Universal EL8/9/10 Compatibility:** Operates seamlessly across UEFI and legacy BIOS firmware layouts.
-* **Loose Coupling with Shared Infrastructure:** Sources [`/opt/scripts/lib/system.sh`](lib/system.sh) (auto-routing to [`lib/rhel_sys.sh`](lib/rhel_sys.sh) via `validate_rhel_os`) and exits `1` immediately if the library is absent.
-* **Strict Shell Governance:** Enforces `set -euo pipefail` and `umask 022` (applied on library load).
+* **Loose Coupling with Shared Infrastructure:** Sources [`/opt/scripts/lib/system.sh`](../lib/system.sh) (auto-routing to [`lib/rhel_sys.sh`](../lib/rhel_sys.sh) via `validate_rhel_os`) and exits `1` immediately if the library is absent.
+* **Strict Shell Governance:** Explicitly enforces `set -euo pipefail` and `umask 022` in the script itself (libraries remain non-invasive).
 
 ### Assumptions
 * The host operating system utilizes GRUB2 with the Boot Loader Specification (`BLS`) enabled (standard in EL8+).
@@ -34,7 +34,8 @@ Comprehensive operational and architecture guide for [`/opt/scripts/kernel-defau
 * `/boot` and `/boot/loader/entries` are accessible and mounted read-write during updates.
 
 ### Handled Edge Cases
-* **Missing or Non-Existent Index / Version:** Validates requested indexes via `grubby --info="${INDEX}"` (falling back to `grubby --info=ALL` match) before attempting modification.
+* **Missing, Ambiguous, or Non-Existent Index / Version:** Validates requested indexes via `grubby --info="${INDEX}"` (caching `grubby --info=ALL` once on fallback) before attempting modification. `--set <VERSION>` rejects ambiguous substring matches affecting multiple GRUB entries (printing all matches and exiting `1`).
+* **Standalone Modifier Flags:** Passing `--force` or `--allow-rescue` without an explicit primary action/target exits `1` instead of silently assigning index `0`.
 * **Accidental Rescue Assignment:** Inspects target entry metadata and rejects `rescue` kernel assignments unless explicitly authorized via `--allow-rescue`.
 * **Unbooted Kernel Deletion Window:** Warns and halts if a newly deployed kernel has not been booted, preventing deletion of the active running fallback kernel.
 * **Retention Floor Protection:** Retains at least 2 kernel versions by default (`--keep 2`), ensuring a recovery kernel is always present in GRUB. Requires positive integers ($\ge 1$) to prevent accidental complete purging.
@@ -52,7 +53,7 @@ graph TD
     User["System Administrator / Automation"] -->|"CLI Args"| Entrypoint["/opt/scripts/kernel-default.sh"]
     
     subgraph "Initialization & Safety"
-        Entrypoint --> SourceLib["Source lib/system.sh (umask 022 + validate_rhel_os)"]
+        Entrypoint --> SourceLib["umask 022 + Source lib/system.sh + validate_rhel_os"]
         SourceLib --> ModeCheck{"Action Requested?"}
         ModeCheck -->|"-h / --help"| HelpHandler["Display Usage & Exit 0"]
         ModeCheck -->|"Execution"| RootGuard["require_root (EUID == 0)"]
@@ -210,12 +211,12 @@ graph TD
 | `<INDEX>` | Integer (`^[0-9]+$`) | `0` | Sets the default boot kernel to the specified GRUB index (e.g. `0`, `1`). |
 | `--default` | Flag | N/A | Displays currently active default boot kernel title, file path, index, and `/boot` capacity. |
 | `--report` | Flag | N/A | Displays all available GRUB kernel entries with index, path, title, and `/boot` usage. |
-| `--set <VERSION>` | String | N/A | Resolves and assigns default kernel by version substring (e.g. `6.12.0-211.74.1`). |
-| `--allow-rescue` | Flag | N/A | Explicitly authorizes assigning a rescue kernel as the default boot entry. |
+| `--set <VERSION>` | String | N/A | Resolves and assigns default kernel by version substring (e.g. `6.12.0-211.74.1`). Ambiguous matches spanning multiple entries are rejected with exit `1`. |
+| `--allow-rescue` | Flag | N/A | Explicitly authorizes assigning a rescue kernel as the default boot entry (requires `--set`, `--latest`, or `<INDEX>`). |
 | `--cleanup` | Flag | N/A | Safely purges retired kernel packages beyond the retention floor while preserving the active kernel. |
 | `--keep <N>` | Integer (`>= 1`) | `2` | Number of latest kernel versions to retain during cleanup. Requires positive integer ($\ge 1$); implies `--cleanup` and conflicts with other primary actions (`--report`, `--default`, `--set`, `<INDEX>`). |
 | `--dry-run`, `-n` | Flag | N/A | Previews kernel packages that would be removed by cleanup without modifying the system; implies `--cleanup` and conflicts with other primary actions. |
-| `--force` | Flag | N/A | Bypasses safety guards (e.g. forces cleanup when a reboot into a new kernel is pending). |
+| `--force` | Flag | N/A | Bypasses safety guards (e.g. forces cleanup when a reboot into a new kernel is pending). Rejected if passed standalone without an action. |
 | `--latest` | Flag | N/A | Explicitly assigns index `0` as the default boot kernel. |
 | `-h`, `--help` | Flag | N/A | Displays CLI usage documentation and exits `0`. |
 

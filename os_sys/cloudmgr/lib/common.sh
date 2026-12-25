@@ -35,7 +35,7 @@ fi
 source "${LIB_SYSTEM}"
 validate_rhel_os
 
-DEFAULT_MAIL_TO="criticalsys.mis@gmail.com"
+DEFAULT_MAIL_TO="${DEFAULT_MAIL_TO:-root}"
 DEFAULT_SENDMAIL="/usr/sbin/sendmail"
 
 # ------------------------------------------------------------------------------
@@ -44,13 +44,14 @@ DEFAULT_SENDMAIL="/usr/sbin/sendmail"
 
 # ------------------------------------------------------------------------------
 # Function: load_config
-# Purpose:  Resolves and loads multi-tiered configuration hierarchy for a job.
-# Precedence Order:
-#   1. System-wide common configuration (/etc/devops/common.conf, config/common.env)
-#   2. Job-specific configuration (/etc/devops/${job}.conf, config/${job}.env)
-#   3. OS-level sysconfig overrides (/etc/sysconfig/${job}, /etc/default/${job})
-#   4. Dynamic auto-discovery defaults (hostname, mail sender, log dirs)
-#   5. Convention-based validator hook (validate_${job//-/_}_config)
+# Purpose:  Resolves and loads configuration layers for a job (common, then job-specific).
+#           Within each layer, the first existing file wins:
+#             1. /etc/devops/${name}.conf
+#             2. /etc/sysconfig/${name}
+#             3. /etc/default/${name}
+#             4. ${COMMON_CONFIG_DIR}/${name}.env
+#           Then applies dynamic auto-discovery defaults and invokes the
+#           convention-based validator hook (validate_${job//-/_}_config).
 # Arguments:
 #   $1 - Job identifier name (e.g. "vm-backup", "container-updates").
 # Returns:
@@ -59,9 +60,11 @@ DEFAULT_SENDMAIL="/usr/sbin/sendmail"
 load_config() {
     local job_name="$1"
 
-    # Step 1: Discover System Host Identity
-    SYS_HOSTNAME="${SYS_HOSTNAME:-$(hostname -f 2>/dev/null || hostname)}"
-    SHORT_HOSTNAME="${SYS_HOSTNAME%%.*}"
+    # Step 1: Ensure System Host Identity (normally initialized by lib/system.sh)
+    if [[ -z "${SYS_HOSTNAME:-}" ]]; then
+        SYS_HOSTNAME="$(hostname -f 2>/dev/null || hostname)"
+        SHORT_HOSTNAME="${SYS_HOSTNAME%%.*}"
+    fi
 
     # Step 2 & 3: Load Configuration Hierarchy (Common & Job-Specific)
     _load_config_layer() {
@@ -101,17 +104,11 @@ load_config() {
     SYS_DIR_PERMS="${SYS_DIR_PERMS:-0750}"
     SYS_FILE_PERMS="${SYS_FILE_PERMS:-0640}"
 
-    # Step 5: Execute Sanity & Safety Validation
+    # Step 5: Execute Sanity & Safety Validation (aliases cover legacy job names)
     validate_common_config
     local validator="validate_${job_name//-/_}_config"
     if declare -f "${validator}" >/dev/null 2>&1; then
         "${validator}"
-    elif [[ "${job_name}" == "vm-backup" ]] && declare -f validate_backup_config >/dev/null 2>&1; then
-        validate_backup_config
-    elif [[ "${job_name}" == "container-updates" ]] && declare -f validate_container_config >/dev/null 2>&1; then
-        validate_container_config
-    elif [[ "${job_name}" == "pkg-updates" || "${job_name}" == "check-pkg-updates" || "${job_name}" == "rpm-updates" || "${job_name}" == "check-rpm-updates" ]] && declare -f validate_pkg_updates_config >/dev/null 2>&1; then
-        validate_pkg_updates_config
     fi
 }
 
@@ -222,7 +219,7 @@ validate_container_updates_config() { validate_container_config "$@"; }
 #   0 on success; 1 if package manager binary is not found.
 # ------------------------------------------------------------------------------
 validate_pkg_updates_config() {
-    PKG_MGR="${PKG_MGR:-$(command -v dnf 2>/dev/null || command -v yum 2>/dev/null || echo "dnf")}"
+    PKG_MGR="${PKG_MGR:-dnf}"
     NOTIFY_NEW_ONLY="${NOTIFY_NEW_ONLY:-false}"
     CHECK_TIMEOUT="${CHECK_TIMEOUT:-600}"
     CHECK_SECURITY_ONLY="${CHECK_SECURITY_ONLY:-false}"
@@ -354,10 +351,27 @@ acquire_lock() {
 # ------------------------------------------------------------------------------
 declare -a CLEANUP_HOOKS=()
 
+# Capture any pre-existing EXIT trap so sourcing lib/common.sh preserves caller cleanup
+if [[ -z "${_COMMON_PREV_EXIT_TRAP_CAPTURED:-}" ]]; then
+    _COMMON_PREV_EXIT_TRAP_CAPTURED=1
+    _COMMON_PREV_EXIT_TRAP=""
+    _raw_exit_trap="$(trap -p EXIT || true)"
+    if [[ -n "${_raw_exit_trap}" && "${_raw_exit_trap}" != *$'\n'* ]]; then
+        _parsed_exit_trap="${_raw_exit_trap#trap -- \'}"
+        _parsed_exit_trap="${_parsed_exit_trap%\' EXIT}"
+        _parsed_exit_trap="${_parsed_exit_trap//\'\\\'\'/\'}"
+        if [[ "${_parsed_exit_trap}" != "${_raw_exit_trap}" && "${_parsed_exit_trap}" != "dispatch_cleanup" ]] && bash -n <<< "${_parsed_exit_trap}" 2>/dev/null; then
+            _COMMON_PREV_EXIT_TRAP="${_parsed_exit_trap}"
+        fi
+    fi
+    unset _raw_exit_trap _parsed_exit_trap
+fi
+
 # ------------------------------------------------------------------------------
 # Function: register_cleanup
-# Purpose:  Registers an arbitrary shell command on the LIFO cleanup stack to
-#           be executed when the script exits or receives a termination signal.
+# Purpose:  Registers a shell command on the LIFO cleanup stack to be executed
+#           when the script exits or receives a termination signal.
+#           Note: Callers must safely quote dynamic paths (e.g. printf '%q').
 # Arguments:
 #   $* - Shell command string to execute during cleanup (e.g. "rm -rf '${DIR}'").
 # Returns:
@@ -367,10 +381,29 @@ register_cleanup() {
     CLEANUP_HOOKS+=("$*")
 }
 
+make_temp_file() {
+    local -n __common_out_tmp="$1"
+    local prefix="${2:-job-tmp}"
+    __common_out_tmp="$(mktemp "/tmp/${prefix}.XXXXXX")"
+    local q_path
+    printf -v q_path '%q' "${__common_out_tmp}"
+    register_cleanup "rm -f ${q_path}"
+}
+
+make_temp_dir() {
+    local -n __common_out_tmp="$1"
+    local prefix="${2:-job-dir}"
+    __common_out_tmp="$(mktemp -d "/tmp/${prefix}.XXXXXX")"
+    local q_path
+    printf -v q_path '%q' "${__common_out_tmp}"
+    register_cleanup "rm -rf ${q_path}"
+}
+
 # ------------------------------------------------------------------------------
 # Function: dispatch_cleanup
 # Purpose:  Central trap handler executing registered cleanup commands in
-#           reverse order (LIFO) and finalizing job execution logs.
+#           reverse order (LIFO), finalizing job execution logs, and chaining
+#           any pre-existing EXIT trap captured before sourcing lib/common.sh.
 # Arguments:
 #   Implicit: captures the active exit code ($?) at trap invocation.
 # Returns:
@@ -391,6 +424,11 @@ dispatch_cleanup() {
         local status="COMPLETED"
         [[ "${exit_code}" -ne 0 ]] && status="FAILED"
         finalize_job_log "${exit_code}" "${status}"
+    fi
+
+    # Chain any EXIT trap that was registered before sourcing lib/common.sh
+    if [[ -n "${_COMMON_PREV_EXIT_TRAP:-}" ]]; then
+        eval "${_COMMON_PREV_EXIT_TRAP}" || true
     fi
 
     exit "${exit_code}"
@@ -425,17 +463,15 @@ init_job_log() {
     JOB_RETENTION_DAYS="${retention_days}"
     JOB_START_TS="$(date +%s)"
     JOB_DATE_STAMP="$(date +%Y%m%d_%H%M%S)"
-    JOB_CHECK_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    JOB_CHECK_TIME="$(utc_now)"
     JOB_LOG_FILE="${JOB_LOG_DIR}/${job_name}-${JOB_DATE_STAMP}.log"
     JOB_LOG_FINALIZED=0
 
     mkdir -p "${JOB_LOG_DIR}"
-    chmod "${SYS_DIR_PERMS:-0750}" "${JOB_LOG_DIR}" 2>/dev/null || true
-    chown "${SYS_USER:-csysadm}:${SYS_GROUP:-root}" "${JOB_LOG_DIR}" 2>/dev/null || true
+    set_owner_perms "${JOB_LOG_DIR}" "${SYS_DIR_PERMS:-0750}" "${SYS_USER:-csysadm}:${SYS_GROUP:-root}"
 
     touch "${JOB_LOG_FILE}"
-    chmod "${SYS_FILE_PERMS:-0640}" "${JOB_LOG_FILE}" 2>/dev/null || true
-    chown "${SYS_USER:-csysadm}:${SYS_GROUP:-root}" "${JOB_LOG_FILE}" 2>/dev/null || true
+    set_owner_perms "${JOB_LOG_FILE}" "${SYS_FILE_PERMS:-0640}" "${SYS_USER:-csysadm}:${SYS_GROUP:-root}"
 
     cat <<EOF > "${JOB_LOG_FILE}"
 ================================================================================
@@ -466,7 +502,7 @@ log_msg() {
     local to_stdout="${2:-1}"
     local syslog_tag="${3:-}"
     if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-        echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] ${msg}" >> "${JOB_LOG_FILE}"
+        echo "[$(utc_now)] ${msg}" >> "${JOB_LOG_FILE}"
     fi
     if [[ -n "${syslog_tag}" ]] && command -v logger >/dev/null 2>&1; then
         logger -t "${syslog_tag}" "${msg}" 2>/dev/null || true
@@ -503,7 +539,7 @@ finalize_job_log() {
 ================================================================================
 Execution Summary:
 Status:     ${status_msg} (Exit Code: ${exit_code})
-End Time:   $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+End Time:   $(utc_now)
 Duration:   ${duration}s
 Log File:   ${JOB_LOG_FILE}
 ================================================================================
@@ -537,7 +573,7 @@ escape_html() {
     else
         input="$(cat)"
     fi
-    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<< "${input}"
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\\&#39;/g" <<< "${input}"
 }
 
 # ------------------------------------------------------------------------------
@@ -586,15 +622,28 @@ prepare_email_log() {
 #   Outputs rendered template string to stdout.
 # ------------------------------------------------------------------------------
 render_snippet() {
-    local content="$1"
+    local remaining="$1"
     shift
+    local -A kv=()
     while [[ $# -ge 2 ]]; do
-        local key="$1"
-        local val="$2"
+        kv["$1"]="$2"
         shift 2
-        content="${content//\{\{${key}\}\}/${val}}"
     done
-    echo "${content}"
+
+    local output=""
+    local before token rest
+    while [[ "${remaining}" == *"{{"*"}}"* ]]; do
+        before="${remaining%%\{\{*}"
+        rest="${remaining#*\{\{}"
+        token="${rest%%\}\}*}"
+        remaining="${rest#*\}\}}"
+        if [[ -v kv["${token}"] ]]; then
+            output+="${before}${kv["${token}"]}"
+        else
+            output+="${before}{{${token}}}"
+        fi
+    done
+    printf '%s\n' "${output}${remaining}"
 }
 
 # ------------------------------------------------------------------------------
@@ -672,12 +721,23 @@ get_status_badge() {
 # Returns:
 #   0 on successful handoff to MTA; 1 on sendmail execution failure.
 # ------------------------------------------------------------------------------
+_sanitize_mail_header() {
+    local val="$1"
+    val="${val//$'\r'/}"
+    val="${val//$'\n'/}"
+    printf '%s' "${val}"
+}
+
 send_html_email() {
-    local to="${1:-${DEFAULT_MAIL_TO}}"
-    local from="${2:-${MAIL_FROM:-DevOps Automation <do-not-reply@${SYS_HOSTNAME}>}}"
-    local subject="${3}"
+    local to
+    to="$(_sanitize_mail_header "${1:-${DEFAULT_MAIL_TO}}")"
+    local from
+    from="$(_sanitize_mail_header "${2:-${MAIL_FROM:-DevOps Automation <do-not-reply@${SYS_HOSTNAME}>}}")"
+    local subject
+    subject="$(_sanitize_mail_header "${3}")"
     local body="${4}"
-    local x_header="${5:-X-DevOps-Job: ${JOB_NAME:-automation}}"
+    local x_header
+    x_header="$(_sanitize_mail_header "${5:-X-DevOps-Job: ${JOB_NAME:-automation}}")"
 
     local sendmail_exec="${SENDMAIL_BIN:-${DEFAULT_SENDMAIL}}"
     if [[ ! -x "${sendmail_exec}" ]]; then
@@ -743,22 +803,31 @@ dispatch_job_notification() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --title) shift; title="$1"; shift ;;
-            --category) shift; category="$1"; shift ;;
-            --status) shift; status="$1"; shift ;;
-            --badge-icon) shift; badge_icon="$1"; shift ;;
-            --badge-label) shift; badge_label="$1"; shift ;;
-            --subject) shift; subject="$1"; shift ;;
-            --content) shift; content="$1"; shift ;;
-            --action) shift; action="$1"; shift ;;
-            --log-file) shift; log_file="$1"; shift ;;
-            --log-lines) shift; log_lines="$1"; shift ;;
-            --terminal-title) shift; terminal_title="$1"; shift ;;
-            --terminal-content) shift; terminal_content="$1"; shift ;;
-            --terminal-block) shift; terminal_block="$1"; shift ;;
-            --extra-header) shift; extra_header="$1"; shift ;;
-            --to) shift; to="$1"; shift ;;
-            --from) shift; from="$1"; shift ;;
+            --title|--category|--status|--badge-icon|--badge-label|--subject|--content|--action|--log-file|--log-lines|--terminal-title|--terminal-content|--terminal-block|--extra-header|--to|--from)
+                if [[ $# -lt 2 ]]; then
+                    log_msg "[-] Error: dispatch_job_notification option '$1' requires a value." 1 >&2
+                    return 1
+                fi
+                case "$1" in
+                    --title) title="$2" ;;
+                    --category) category="$2" ;;
+                    --status) status="$2" ;;
+                    --badge-icon) badge_icon="$2" ;;
+                    --badge-label) badge_label="$2" ;;
+                    --subject) subject="$2" ;;
+                    --content) content="$2" ;;
+                    --action) action="$2" ;;
+                    --log-file) log_file="$2" ;;
+                    --log-lines) log_lines="$2" ;;
+                    --terminal-title) terminal_title="$2" ;;
+                    --terminal-content) terminal_content="$2" ;;
+                    --terminal-block) terminal_block="$2" ;;
+                    --extra-header) extra_header="$2" ;;
+                    --to) to="$2" ;;
+                    --from) from="$2" ;;
+                esac
+                shift 2
+                ;;
             *) shift ;;
         esac
     done
@@ -778,20 +847,17 @@ dispatch_job_notification() {
 
     # Render terminal block (custom content, pre-rendered block, or extracted from log file)
     if [[ -z "${terminal_block}" ]]; then
+        local formatted_terminal=""
         if [[ -n "${terminal_content}" ]]; then
-            local formatted_content
-            formatted_content="$(escape_html "${terminal_content}")"
-            terminal_block="$(render_template "${SHARED_TEMPLATES_DIR}/terminal-card.html" \
-                "TERMINAL_TITLE" "${terminal_title}" \
-                "TERMINAL_SUBTITLE" "" \
-                "TERMINAL_CONTENT" "${formatted_content}")"
+            formatted_terminal="$(escape_html "${terminal_content}")"
         elif (( log_lines > 0 )) && [[ -n "${log_file}" && -f "${log_file}" ]]; then
-            local formatted_log
-            formatted_log="$(prepare_email_log "${log_file}" "${log_lines}")"
+            formatted_terminal="$(prepare_email_log "${log_file}" "${log_lines}")"
+        fi
+        if [[ -n "${formatted_terminal}" ]]; then
             terminal_block="$(render_template "${SHARED_TEMPLATES_DIR}/terminal-card.html" \
                 "TERMINAL_TITLE" "${terminal_title}" \
                 "TERMINAL_SUBTITLE" "" \
-                "TERMINAL_CONTENT" "${formatted_log}")"
+                "TERMINAL_CONTENT" "${formatted_terminal}")"
         fi
     fi
 
@@ -812,7 +878,7 @@ dispatch_job_notification() {
         "ACTION_BLOCK" "${action_block}" \
         "TERMINAL_BLOCK" "${terminal_block}" \
         "HOST_NAME" "${SYS_HOSTNAME}" \
-        "EXECUTION_TIME" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+        "EXECUTION_TIME" "$(utc_now)" \
         "LOG_FILE_PATH" "${log_file}")"
 
     send_html_email "${to}" "${from}" "${subject}" "${email_body}" "${extra_header}"
@@ -846,21 +912,37 @@ dispatch_failure_alert() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --title) shift; title="$1"; shift ;;
-            --category) shift; category="$1"; shift ;;
-            --subject) shift; subject="$1"; shift ;;
-            --message) shift; message="$1"; shift ;;
-            --err-file) shift; err_file="$1"; shift ;;
-            --terminal-title) shift; terminal_title="$1"; shift ;;
-            --check-only) shift; check_only="$1"; shift ;;
+            --title|--category|--subject|--message|--err-file|--terminal-title|--check-only)
+                if [[ $# -lt 2 ]]; then
+                    log_msg "[-] Error: dispatch_failure_alert option '$1' requires a value." 1 >&2
+                    return 1
+                fi
+                case "$1" in
+                    --title) title="$2" ;;
+                    --category) category="$2" ;;
+                    --subject) subject="$2" ;;
+                    --message) message="$2" ;;
+                    --err-file) err_file="$2" ;;
+                    --terminal-title) terminal_title="$2" ;;
+                    --check-only) check_only="$2" ;;
+                esac
+                shift 2
+                ;;
             *) shift ;;
         esac
     done
 
     log_msg "[-] Error: ${title} failed."
     if [[ -n "${err_file}" && -s "${err_file}" ]]; then
-        log_msg "--- Stderr Output ---"
-        cat "${err_file}" >> "${JOB_LOG_FILE}"
+        local err_real="" log_real=""
+        err_real="$(readlink -f "${err_file}" 2>/dev/null || echo "${err_file}")"
+        if [[ -n "${JOB_LOG_FILE:-}" ]]; then
+            log_real="$(readlink -f "${JOB_LOG_FILE}" 2>/dev/null || echo "${JOB_LOG_FILE}")"
+        fi
+        if [[ -n "${log_real}" && "${err_real}" != "${log_real}" ]]; then
+            log_msg "--- Stderr Output ---"
+            cat "${err_file}" >> "${JOB_LOG_FILE}"
+        fi
         [[ "${check_only}" -eq 1 ]] && cat "${err_file}" >&2
     fi
 
@@ -901,6 +983,21 @@ dispatch_failure_alert() {
 # Returns:
 #   0 on success; non-zero exit code if transfer or checksum copy fails.
 # ------------------------------------------------------------------------------
+_run_sync_cmd() {
+    local err_file="$1"
+    local tag="$2"
+    shift 2
+    local rc=0
+    "$@" > "${err_file}" 2>&1 || rc=$?
+    if [[ -s "${err_file}" ]]; then
+        cat "${err_file}" >&2
+        if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
+            sed "s/^/    [${tag}] /" "${err_file}" >> "${JOB_LOG_FILE}"
+        fi
+    fi
+    return "${rc}"
+}
+
 sync_to_remote() {
     local source_archive="$1"
     local remote_target="$2"
@@ -908,136 +1005,90 @@ sync_to_remote() {
     local checksum_file="${source_archive}.sha256"
 
     local sync_err_tmp
-    sync_err_tmp="$(mktemp /tmp/sync-remote-err.XXXXXX)"
-    register_cleanup "rm -f '${sync_err_tmp}'"
+    make_temp_file sync_err_tmp "sync-remote-err"
 
+    local rc=0
+    local rc_chk=0
     case "${remote_type}" in
         rclone)
             log_msg "[+] Syncing archive to remote via Rclone: ${remote_target}..."
-            rclone copy "${source_archive}" "${remote_target}" \
-                --fast-list \
-                --drive-chunk-size 64M \
-                --timeout 10m \
-                --log-level NOTICE > "${sync_err_tmp}" 2>&1
-            local rc=$?
-            if [[ -s "${sync_err_tmp}" ]]; then
-                cat "${sync_err_tmp}" >&2
-                if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                    sed 's/^/    [rclone] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                fi
-            fi
+            _run_sync_cmd "${sync_err_tmp}" "rclone" \
+                rclone copy "${source_archive}" "${remote_target}" \
+                --fast-list --drive-chunk-size 64M --timeout 10m --log-level NOTICE || rc=$?
             if [[ ${rc} -ne 0 ]]; then
                 log_msg "[-] Error: Rclone failed to sync archive to ${remote_target} (Exit code: ${rc})."
-                return ${rc}
+                return "${rc}"
             fi
             if [[ -f "${checksum_file}" ]]; then
-                rclone copy "${checksum_file}" "${remote_target}" \
-                    --fast-list \
-                    --timeout 2m \
-                    --log-level NOTICE > "${sync_err_tmp}" 2>&1
-                local rc_chk=$?
-                if [[ -s "${sync_err_tmp}" ]]; then
-                    cat "${sync_err_tmp}" >&2
-                    if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                        sed 's/^/    [rclone] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                    fi
-                fi
+                _run_sync_cmd "${sync_err_tmp}" "rclone" \
+                    rclone copy "${checksum_file}" "${remote_target}" \
+                    --fast-list --timeout 2m --log-level NOTICE || rc_chk=$?
                 if [[ ${rc_chk} -ne 0 ]]; then
                     log_msg "[-] Error: Rclone failed to sync checksum file to ${remote_target} (Exit code: ${rc_chk})."
-                    return ${rc_chk}
+                    return "${rc_chk}"
                 fi
             fi
             log_msg "[✓] Remote sync to ${remote_target} completed successfully."
             ;;
         s3)
+            local s3_dest="${remote_target%/}/"
             log_msg "[+] Uploading archive to AWS S3: ${remote_target}..."
-            aws s3 cp "${source_archive}" "${remote_target}/" --no-progress > "${sync_err_tmp}" 2>&1
-            local rc=$?
-            if [[ -s "${sync_err_tmp}" ]]; then
-                cat "${sync_err_tmp}" >&2
-                if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                    sed 's/^/    [aws] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                fi
-            fi
+            _run_sync_cmd "${sync_err_tmp}" "aws" \
+                aws s3 cp "${source_archive}" "${s3_dest}" --no-progress || rc=$?
             if [[ ${rc} -ne 0 ]]; then
                 log_msg "[-] Error: AWS S3 upload failed for ${remote_target} (Exit code: ${rc})."
-                return ${rc}
+                return "${rc}"
             fi
             if [[ -f "${checksum_file}" ]]; then
-                aws s3 cp "${checksum_file}" "${remote_target}/" --no-progress > "${sync_err_tmp}" 2>&1
-                local rc_chk=$?
-                if [[ -s "${sync_err_tmp}" ]]; then
-                    cat "${sync_err_tmp}" >&2
-                    if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                        sed 's/^/    [aws] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                    fi
-                fi
+                _run_sync_cmd "${sync_err_tmp}" "aws" \
+                    aws s3 cp "${checksum_file}" "${s3_dest}" --no-progress || rc_chk=$?
                 if [[ ${rc_chk} -ne 0 ]]; then
                     log_msg "[-] Error: AWS S3 checksum upload failed for ${remote_target} (Exit code: ${rc_chk})."
-                    return ${rc_chk}
+                    return "${rc_chk}"
                 fi
             fi
             log_msg "[✓] Remote upload to S3 completed successfully."
             ;;
         local)
             local dest_dir="${remote_target#local:}"
+            dest_dir="${dest_dir%/}"
             log_msg "[+] Copying archive to local/NFS destination: ${dest_dir}..."
-            mkdir -p "${dest_dir}"
-            cp -a "${source_archive}" "${dest_dir}/" > "${sync_err_tmp}" 2>&1
-            local rc=$?
-            if [[ -s "${sync_err_tmp}" ]]; then
-                cat "${sync_err_tmp}" >&2
-                if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                    sed 's/^/    [cp] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                fi
+            if ! mkdir -p "${dest_dir}"; then
+                log_msg "[-] Error: Failed to create destination directory ${dest_dir}."
+                return 1
             fi
+            _run_sync_cmd "${sync_err_tmp}" "cp" \
+                cp -a "${source_archive}" "${dest_dir}/" || rc=$?
             if [[ ${rc} -ne 0 ]]; then
                 log_msg "[-] Error: Failed copying archive to ${dest_dir} (Exit code: ${rc})."
-                return ${rc}
+                return "${rc}"
             fi
             if [[ -f "${checksum_file}" ]]; then
-                cp -a "${checksum_file}" "${dest_dir}/" > "${sync_err_tmp}" 2>&1
-                local rc_chk=$?
-                if [[ -s "${sync_err_tmp}" ]]; then
-                    cat "${sync_err_tmp}" >&2
-                    if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                        sed 's/^/    [cp] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                    fi
-                fi
+                _run_sync_cmd "${sync_err_tmp}" "cp" \
+                    cp -a "${checksum_file}" "${dest_dir}/" || rc_chk=$?
                 if [[ ${rc_chk} -ne 0 ]]; then
                     log_msg "[-] Error: Failed copying checksum file to ${dest_dir} (Exit code: ${rc_chk})."
-                    return ${rc_chk}
+                    return "${rc_chk}"
                 fi
             fi
             log_msg "[✓] Local sync to ${dest_dir} completed successfully."
             ;;
         sftp)
             local sftp_dest="${remote_target#sftp:}"
+            sftp_dest="${sftp_dest%/}"
             log_msg "[+] Transferring archive via SFTP/Rsync: ${sftp_dest}..."
-            rsync -avz -e ssh "${source_archive}" "${sftp_dest}/" > "${sync_err_tmp}" 2>&1
-            local rc=$?
-            if [[ -s "${sync_err_tmp}" ]]; then
-                cat "${sync_err_tmp}" >&2
-                if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                    sed 's/^/    [rsync] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                fi
-            fi
+            _run_sync_cmd "${sync_err_tmp}" "rsync" \
+                rsync -avz -e ssh "${source_archive}" "${sftp_dest}/" || rc=$?
             if [[ ${rc} -ne 0 ]]; then
                 log_msg "[-] Error: Rsync failed to transfer archive to ${sftp_dest} (Exit code: ${rc})."
-                return ${rc}
+                return "${rc}"
             fi
             if [[ -f "${checksum_file}" ]]; then
-                rsync -avz -e ssh "${checksum_file}" "${sftp_dest}/" > "${sync_err_tmp}" 2>&1
-                local rc_chk=$?
-                if [[ -s "${sync_err_tmp}" ]]; then
-                    cat "${sync_err_tmp}" >&2
-                    if [[ -n "${JOB_LOG_FILE:-}" && -f "${JOB_LOG_FILE}" ]]; then
-                        sed 's/^/    [rsync] /' "${sync_err_tmp}" >> "${JOB_LOG_FILE}"
-                    fi
-                fi
+                _run_sync_cmd "${sync_err_tmp}" "rsync" \
+                    rsync -avz -e ssh "${checksum_file}" "${sftp_dest}/" || rc_chk=$?
                 if [[ ${rc_chk} -ne 0 ]]; then
                     log_msg "[-] Error: Rsync failed to transfer checksum file to ${sftp_dest} (Exit code: ${rc_chk})."
-                    return ${rc_chk}
+                    return "${rc_chk}"
                 fi
             fi
             log_msg "[✓] SFTP sync to ${sftp_dest} completed successfully."
@@ -1144,15 +1195,23 @@ prune_remote_storage() {
 
             # Construct targeted filter arguments strictly for the excess oldest candidates
             local filter_args=()
+            local escaped_cand
             for (( i=0; i<excess; i++ )); do
                 local candidate="${remote_archives[i]}"
-                filter_args+=(--include "${candidate}" --include "${candidate}.sha256")
+                # Escape rclone filter glob metacharacters
+                escaped_cand="${candidate//\\/\\\\}"
+                escaped_cand="${escaped_cand//\*/\\*}"
+                escaped_cand="${escaped_cand//\?/\\?}"
+                escaped_cand="${escaped_cand//\[/\\[}"
+                escaped_cand="${escaped_cand//\]/\\]}"
+                filter_args+=(--include "${escaped_cand}" --include "${escaped_cand}.sha256")
             done
 
             if [[ ${#filter_args[@]} -gt 0 ]]; then
-                rclone delete "${remote_target}" \
-                    "${filter_args[@]}" \
-                    --min-age "${retention_days}d" 2>/dev/null || true
+                local prune_err=""
+                if ! prune_err="$(rclone delete "${remote_target}" "${filter_args[@]}" --min-age "${retention_days}d" 2>&1)"; then
+                    log_msg "[!] Warning: Remote pruning failed for ${remote_target}: ${prune_err}"
+                fi
             fi
             log_msg "[✓] Remote pruning evaluated for ${remote_target}: enforced retention floor of at least ${min_keep} newest backups."
             ;;
@@ -1183,14 +1242,25 @@ prune_remote_storage() {
 sqlite_hot_backup() {
     local src_db="$1"
     local dst_file="$2"
-    mkdir -p "$(dirname "${dst_file}")"
-    rm -f "${dst_file}"*
+    local dst_dir dst_base
+    dst_dir="$(dirname "${dst_file}")"
+    dst_base="$(basename "${dst_file}")"
+    mkdir -p "${dst_dir}"
+    rm -f "${dst_file}" "${dst_file}-wal" "${dst_file}-shm"
     local err_msg
     if command -v sqlite3 >/dev/null 2>&1; then
-        if ! err_msg="$(sqlite3 "${src_db}" ".backup '${dst_file}'" 2>&1)"; then
+        local tmp_bak
+        tmp_bak="$(mktemp "${dst_dir}/.sqlite-bak.XXXXXX")"
+        local tmp_base
+        tmp_base="$(basename "${tmp_bak}")"
+        local src_abs
+        src_abs="$(readlink -f "${src_db}" 2>/dev/null || echo "${src_db}")"
+        if ! err_msg="$(cd "${dst_dir}" && sqlite3 "${src_abs}" ".backup ${tmp_base}" 2>&1)"; then
+            rm -f "${tmp_bak}"
             log_msg "[-] Error during sqlite hot backup of ${src_db}: ${err_msg}"
             return 1
         fi
+        mv -f "${tmp_bak}" "${dst_dir}/${dst_base}"
     else
         if ! err_msg="$(cp -a "${src_db}" "${dst_file}" 2>&1)"; then
             log_msg "[-] Error copying database ${src_db}: ${err_msg}"
@@ -1253,9 +1323,10 @@ generate_dr_manifest() {
 
     # A. Partition Tables (Replayable via sfdisk and readable via fdisk)
     if command -v sfdisk &>/dev/null; then
-        for dev in $(lsblk -dpno NAME 2>/dev/null | grep -v 'loop\|ram'); do
+        local dev
+        while IFS= read -r dev; do
             [[ -b "${dev}" ]] && sfdisk -d "${dev}" > "${manifest_dir}/storage/partition-table-$(basename "${dev}").sfdisk" 2>/dev/null || true
-        done
+        done < <(lsblk -dpno NAME 2>/dev/null | grep -v 'loop\|ram' || true)
     fi
     command -v fdisk &>/dev/null && fdisk -l > "${manifest_dir}/storage/fdisk-all.txt" 2>/dev/null || true
 

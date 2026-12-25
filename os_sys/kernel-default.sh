@@ -9,6 +9,7 @@
 #              and /boot capacity monitoring.
 # ==============================================================================
 set -euo pipefail
+umask 022
 
 # ------------------------------------------------------------------------------
 # 1. Environment & Library Initialization
@@ -111,20 +112,28 @@ get_boot_summary() {
 # ------------------------------------------------------------------------------
 find_index_by_version() {
   local target_ver="$1"
-  local matched_index
-  matched_index="$(grubby --info=ALL 2>/dev/null | awk -v target="${target_ver}" '
-    /^index=/ { idx = substr($0, 7) }
+  local -a matches=()
+  mapfile -t matches < <(grubby --info=ALL 2>/dev/null | awk -v target="${target_ver}" '
+    /^index=/ { idx = substr($0, 7); seen = 0 }
     /^kernel=/ || /^title=/ {
-      if (index($0, target) > 0) {
-        print idx
-        exit
+      if (!seen && index($0, target) > 0) {
+        print idx "\t" $0
+        seen = 1
       }
     }
-  ')"
+  ')
 
-  if [[ -n "${matched_index}" ]]; then
-    echo "${matched_index}"
+  if [[ ${#matches[@]} -eq 1 ]]; then
+    echo "${matches[0]%%$'\t'*}"
     return 0
+  elif [[ ${#matches[@]} -gt 1 ]]; then
+    echo "[-] Error: Ambiguous version '${target_ver}' matched ${#matches[@]} GRUB entries:" >&2
+    local m
+    for m in "${matches[@]}"; do
+      echo "    index=${m%%$'\t'*}  ${m#*$'\t'}" >&2
+    done
+    echo "    Specify a more exact version string or use a numeric index." >&2
+    return 2
   else
     return 1
   fi
@@ -347,6 +356,14 @@ done
 
 # Default action if no arguments provided: set index 0 (automated update hook behavior)
 if [[ -z "${ACTION}" ]]; then
+  if [[ ${FORCE_FLAG} -eq 1 ]]; then
+    echo "[-] Error: '--force' requires an explicit action (e.g. '--cleanup --force')." >&2
+    exit 1
+  fi
+  if [[ ${ALLOW_RESCUE} -eq 1 ]]; then
+    echo "[-] Error: '--allow-rescue' requires an explicit target ('--set <VERSION>', '--latest', or '<INDEX>')." >&2
+    exit 1
+  fi
   ACTION="set_index"
   KERNEL_INDEX=0
 fi
@@ -369,10 +386,14 @@ case "${ACTION}" in
     ;;
   set_version)
     echo "[*] Resolving GRUB index for kernel version '${SET_VERSION}'..."
-    if ! KERNEL_INDEX="$(find_index_by_version "${SET_VERSION}")"; then
-      echo "[-] Error: No GRUB boot entry matches kernel version '${SET_VERSION}'." >&2
-      echo "" >&2
-      report_all_kernel_entries >&2
+    ver_rc=0
+    KERNEL_INDEX="$(find_index_by_version "${SET_VERSION}")" || ver_rc=$?
+    if [[ ${ver_rc} -ne 0 ]]; then
+      if [[ ${ver_rc} -eq 1 ]]; then
+        echo "[-] Error: No GRUB boot entry matches kernel version '${SET_VERSION}'." >&2
+        echo "" >&2
+        report_all_kernel_entries >&2
+      fi
       exit 1
     fi
     echo "[+] Found entry index '${KERNEL_INDEX}' matching '${SET_VERSION}'."
@@ -385,22 +406,23 @@ esac
 # ------------------------------------------------------------------------------
 # 8. Index Validation, Rescue Guard & Bootloader Assignment
 # ------------------------------------------------------------------------------
-# Validate index exists in GRUB
-if ! grubby --info="${KERNEL_INDEX}" > /dev/null 2>&1 && ! grep -q "^index=${KERNEL_INDEX}$" <(grubby --info=ALL 2> /dev/null); then
-  echo "[-] Error: GRUB index '${KERNEL_INDEX}' does not exist." >&2
-  echo "" >&2
-  report_all_kernel_entries >&2
-  exit 1
-fi
-
-# Rescue Kernel Safeguard
+# Validate index exists in GRUB (cache grubby --info=ALL once if needed)
 target_info="$(grubby --info="${KERNEL_INDEX}" 2>/dev/null || true)"
 if [[ -z "${target_info}" ]]; then
-  target_info="$(grubby --info=ALL 2>/dev/null | awk -v idx="${KERNEL_INDEX}" '
+  all_info="$(grubby --info=ALL 2>/dev/null || true)"
+  if ! grep -q "^index=${KERNEL_INDEX}$" <<< "${all_info}"; then
+    echo "[-] Error: GRUB index '${KERNEL_INDEX}' does not exist." >&2
+    echo "" >&2
+    grep -E "^(index|kernel|title)=" <<< "${all_info}" >&2 || true
+    echo "" >&2
+    echo "Storage: $(get_boot_summary)" >&2
+    exit 1
+  fi
+  target_info="$(awk -v idx="${KERNEL_INDEX}" '
     $0 == "index=" idx { in_blk=1 }
     in_blk { print }
     in_blk && /^$/ { exit }
-  ' || true)"
+  ' <<< "${all_info}" || true)"
 fi
 if [[ "${target_info}" == *"rescue"* && ${ALLOW_RESCUE} -eq 0 ]]; then
   echo "[-] SECURITY GUARD: Entry index '${KERNEL_INDEX}' appears to be a RESCUE kernel!" >&2

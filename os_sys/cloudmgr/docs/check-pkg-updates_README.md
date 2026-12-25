@@ -12,7 +12,7 @@ Comprehensive operational and architecture guide for [`/opt/scripts/check-pkg-up
 * **Non-Intrusive Repository Inspection:** Perform dry-run package checks via `dnf check-update` and `dnf repoquery --upgrades` without downloading or modifying installed packages.
 * **Security Errata & Advisory Correlation:** Automatically cross-reference available package updates against `dnf updateinfo` to categorize updates into Critical, Important, Moderate, and Low security patches, bugfixes, and enhancements.
 * **Controlled Human-in-the-Loop Advisory:** Assemble branded HTML email reports detailing update counts, current vs. candidate versions, target repositories, and severity badges with recommended remediation commands.
-* **DRY Framework Integration:** Built upon [`/opt/scripts/lib/common.sh`](../lib/common.sh) and [`/opt/scripts/lib/rhel_sys.sh`](../../lib/rhel_sys.sh), inheriting centralized logging, flock-based concurrency guards, configuration discovery, and Postfix MTA email delivery.
+* **DRY Framework Integration:** Built upon [`/opt/scripts/lib/common.sh`](../lib/common.sh) (which auto-loads [`/opt/scripts/lib/rhel_sys.sh`](../lib/rhel_sys.sh) via `validate_rhel_os`), inheriting centralized logging, flock-based concurrency guards, configuration discovery, `make_temp_file`, single-pass HTML templating, and local MTA email delivery while preserving `umask 077`.
 * **Execution Logging & Retention:** Maintain persistent, date-stamped execution logs in `/var/log/jobs/pkg-updates-<DATESTAMP>.log` with an automated 14-day retention pruning policy.
 * **Native Systemd Scheduling:** Triggered daily at `06:00:00 UTC` via [`pkg-update-check.timer`](../../../etc/systemd/system/pkg-update-check.timer) with catch-up persistence and randomized jitter.
 
@@ -21,7 +21,7 @@ Comprehensive operational and architecture guide for [`/opt/scripts/check-pkg-up
 ## 2. Architecture and Design Choices, Assumptions, Edge Cases, Performance
 
 ### Architecture and Design Choices
-* **Strictly Advisory Operation:** Operates exclusively as a read-only detection and alerting system. Mutating transactions are delegated to [`/opt/scripts/dnf_check.sh`](../../dnf_check.sh) to ensure SQLite database integrity and post-transaction bootloader kernel synchronization.
+* **Strictly Advisory Operation:** Operates exclusively as a read-only detection and alerting system. Mutating transactions are delegated to [`/opt/scripts/dnf_check.sh`](../dnf_check.sh) to check `/boot` headroom and ensure post-transaction bootloader kernel synchronization.
 * **DRY Modular Architecture:** Follows the identical scaffolding and shared templates established by [`check-container-updates.sh`](../check-container-updates.sh).
 * **Two-Stage Query Model:**
   1. `dnf check-update` fast exit-code verification (0 = no updates, 100 = updates available, 1 = fatal error).
@@ -30,8 +30,10 @@ Comprehensive operational and architecture guide for [`/opt/scripts/check-pkg-up
 
 ### Handled Edge Cases
 * **DNF Exit Code 100:** Correctly handles standard DNF exit code 100 as "updates available" rather than a command failure.
-* **Multi-Architecture and Obsoleted Packages:** Disambiguates packages sharing names across architectures (`.x86_64` vs. `.noarch`) using fully qualified package name lookups.
-* **Network / Mirror Outages:** Traps non-0 and non-100 exit codes from DNF, logs standard error diagnostics, and generates a formatted diagnostic failure email to alert administrators of repository connectivity issues.
+* **Multi-Architecture & Highest-Severity Advisories:** Disambiguates packages sharing names across architectures (`name.arch` with `name` fallback) and ranks multiple security advisories per package so the highest severity (`Critical` > `Important` > `Moderate` > `Low`) is always retained.
+* **Network / Mirror Outages & Unexpected Errors:** Wraps `check-update`, `updateinfo list`, and `repoquery` in `timeout "${CHECK_TIMEOUT:-600}"`, logs warnings if advisory/repoquery lookups return non-zero, and uses a single-shot `ERR` trap (`_on_unexpected_error`) that captures a bounded `tail -n 100` temp snapshot and invokes `dispatch_failure_alert` (self-append guarded in `lib/common.sh`).
+* **Glob-Safe Exclusions:** Parses `EXCLUDED_PACKAGES` with `read -ra` so wildcard patterns never expand against files in the current working directory.
+* **Offline Simulation Mode:** `--simulate-updates` skips live `dnf check-update --refresh` calls and injects mock updates directly.
 * **Missing Advisories:** Gracefully handles packages originating from repositories lacking errata metadata (e.g. EPEL or third-party repositories), classifying them as general package updates without breaking tabular reporting.
 
 ### Architecture Diagram
@@ -73,7 +75,7 @@ graph TD
     end
 
     subgraph "Remediation Phase (Admin Action)"
-        RPT_PEND -.->|"Recommended Command"| DNF_SAFE["sudo /opt/scripts/dnf_check.sh update -y<br/>• SQLite Integrity Check<br/>• Bootloader Kernel Sync"]
+        RPT_PEND -.->|"Recommended Command"| DNF_SAFE["sudo /opt/scripts/dnf_check.sh update -y<br/>• /boot Capacity Check<br/>• Bootloader Kernel Sync"]
     end
 ```
 
@@ -129,7 +131,7 @@ sequenceDiagram
 ## 4. Failure Handling, Idempotency, and Concurrency
 
 * **Concurrency Safety:** Non-blocking kernel file lock via `acquire_lock "pkg-updates"`. Overlapping timer or manual executions immediately terminate with status code 0.
-* **LIFO Cleanup Traps:** Registers temporary scratch files with `register_cleanup`. When exiting or on receiving signals (`INT`, `TERM`, `HUP`), registered files in `/tmp/pkg-*.XXXXXX` are cleaned up.
+* **LIFO Cleanup Traps:** Uses `make_temp_file` (from `lib/common.sh`) to create scratch files and register `printf '%q'`-quoted cleanup hooks. When exiting or on receiving signals (`INT`, `TERM`, `HUP`), registered files in `/tmp/pkg-*.XXXXXX` are cleaned up.
 * **Network & Mirror Failures:** DNF network timeouts and mirror unreachable errors are trapped by standard error redirection. If a scan fails, an alert email is sent with the full terminal diagnostic block.
 * **Zero System Mutation:** The script never runs `install`, `upgrade`, or `clean` on packages. It is strictly read-only and idempotent.
 
@@ -173,8 +175,9 @@ sequenceDiagram
 
 * **Superuser Enforcement:** Enforces UID 0 execution via `require_root`.
 * **Zero Command Injection:** All parameters pass through strict Bash arrays and quoted expansions without `eval`.
-* **Restrictive Umask:** Script executes under `umask 077` ensuring all generated scratch files and execution logs are private and secure.
-* **HTML Sanitization:** Raw command output and error traces pass through `escape_html` before interpolation into email templates to prevent HTML injection.
+* **Restrictive Umask:** Script and `lib/common.sh` execute under `umask 077` (with non-invasive `lib/system.sh` / `lib/rhel_sys.sh`), ensuring generated scratch files and logs are private.
+* **HTML & Header Sanitization:** Raw command output and error traces pass through `escape_html` (`&`, `<`, `>`, `"`, `'`), template substitution uses single-pass `render_snippet()`, and `send_html_email()` strips CR/LF from headers.
+* **Shared Badges:** All four status badges (`success`, `warning`, `failed`, `info`) have dedicated templates in [`templates/shared/`](../templates/shared/).
 
 ---
 

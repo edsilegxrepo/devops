@@ -10,6 +10,7 @@
 #              synchronization.
 # ==============================================================================
 set -euo pipefail
+umask 022
 
 # ------------------------------------------------------------------------------
 # 1. Environment & Library Initialization
@@ -152,6 +153,35 @@ fi
 # ------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------
+# Function: check_rpm_idle
+# Purpose:  Verifies no active package management process or .rpm.lock holder.
+# Arguments:
+#   $1 - Canonical RPM database directory path.
+# Returns:
+#   0 if idle; 1 if active process or lock is held (details printed to stderr).
+# ------------------------------------------------------------------------------
+check_rpm_idle() {
+  local rpm_real_dir="$1"
+  local running_procs
+  running_procs="$(get_active_pkg_managers)"
+  if [[ -n "${running_procs}" ]]; then
+    echo "[-] Error: Active package management process(es) detected:" >&2
+    echo "${running_procs}" >&2
+    return 1
+  fi
+  local lock_file="${rpm_real_dir}/.rpm.lock"
+  if [[ -f "${lock_file}" ]] && { command -v fuser >/dev/null 2>&1 || command -v lsof >/dev/null 2>&1; }; then
+    local locker_pids
+    locker_pids="$(get_lock_pids "${lock_file}")"
+    if [[ -n "${locker_pids}" ]]; then
+      echo "[-] Error: Lock file [${lock_file}] is actively held by process(es): ${locker_pids}" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # Function: verify_rpmdb
 # Purpose:  Inspects RPM database structural integrity, active transaction locks,
 #           underlying SQLite engine health, and queryable package inventory.
@@ -261,35 +291,22 @@ rebuild_rpmdb() {
   echo "[*] RPM Database Rebuild & Recovery"
   echo "=============================================================================="
 
-  # 1. Concurrency check: Ensure no active package managers are running
-  local running_procs
-  running_procs="$(get_active_pkg_managers)"
-  if [[ -n "${running_procs}" ]]; then
-    echo "[-] Error: Active package management process(es) detected:" >&2
-    echo "${running_procs}" >&2
-    echo "[-] Aborting rebuild to prevent data race or active transaction corruption." >&2
-    return 1
-  fi
-
   local rpm_real_dir
   rpm_real_dir="$(get_rpmdb_dir)"
   local lock_file="${rpm_real_dir}/.rpm.lock"
 
-  # 2. Check if .rpm.lock is actively held
+  # 1-2. Concurrency & lock check
+  if ! check_rpm_idle "${rpm_real_dir}"; then
+    echo "[-] Aborting rebuild to prevent data race or active transaction corruption." >&2
+    return 1
+  fi
   if [[ -f "${lock_file}" ]]; then
     if command -v fuser >/dev/null 2>&1 || command -v lsof >/dev/null 2>&1; then
-      local locker_pids
-      locker_pids="$(get_lock_pids "${lock_file}")"
-      if [[ -n "${locker_pids}" ]]; then
-        echo "[-] Error: Lock file [${lock_file}] is actively held by process(es): ${locker_pids}" >&2
-        return 1
-      fi
       echo "[*] Removing stale transaction lock file: [${lock_file}]..."
-      rm -f "${lock_file}"
     else
       echo "[!] Warning: Removing [${lock_file}] (concurrency check confirmed no running package managers)."
-      rm -f "${lock_file}"
     fi
+    rm -f "${lock_file}"
   fi
 
   # 3. Record pre-rebuild package inventory count
@@ -299,14 +316,12 @@ rebuild_rpmdb() {
 
   # 4. Pre-rebuild safety snapshot
   local backup_dir="/var/backups/rpmdb"
-  local backup_user="${SYS_USER:-csysadm}"
-  local backup_group="${SYS_GROUP:-root}"
+  local backup_owner="${SYS_USER:-csysadm}:${SYS_GROUP:-root}"
   if ! mkdir -p "${backup_dir}"; then
     echo "[-] Error: Failed to create backup directory [${backup_dir}]. Aborting rebuild." >&2
     return 1
   fi
-  chmod 0750 "${backup_dir}" || true
-  chown "${backup_user}:${backup_group}" "${backup_dir}" 2>/dev/null || true
+  set_owner_perms "${backup_dir}" 0750 "${backup_owner}"
 
   local ts
   ts="$(date +%Y%m%d_%H%M%S)"
@@ -327,19 +342,11 @@ rebuild_rpmdb() {
     rm -f "${archive_path}"
     return 1
   fi
-  chmod 0640 "${archive_path}"
-  chown "${backup_user}:${backup_group}" "${archive_path}" 2>/dev/null || true
+  set_owner_perms "${archive_path}" 0640 "${backup_owner}"
 
   local archive_size
-  archive_size="$(stat -c %s "${archive_path}" 2>/dev/null || echo "unknown")"
+  archive_size="$(get_file_size "${archive_path}" || echo "unknown")"
   echo "[+] Pre-rebuild safety snapshot created (${archive_size} bytes)."
-
-  # Prune obsolete backups (retain 5 newest snapshots)
-  local old_backups=()
-  mapfile -t old_backups < <(find "${backup_dir}" -maxdepth 1 -name 'rpmdb-pre-rebuild-*.tar.gz' -type f 2>/dev/null | sort -r | tail -n +6)
-  if [[ ${#old_backups[@]} -gt 0 ]]; then
-    rm -f "${old_backups[@]}"
-  fi
 
   # 5. Execute native database rebuild
   echo "[*] Executing native RPM database rebuild..."
@@ -397,6 +404,13 @@ rebuild_rpmdb() {
     echo "[-] Warning: Database rebuilt, but post-verification reported anomalies." >&2
     log_audit "RPM database rebuilt with verification warnings (pre: ${pre_count}, post: ${post_count}, backup: ${archive_path})" "dnf_check"
     return 1
+  fi
+
+  # Prune obsolete backups only after rebuild and verification succeed (retain 5 newest)
+  local old_backups=()
+  mapfile -t old_backups < <(find "${backup_dir}" -maxdepth 1 -name 'rpmdb-pre-rebuild-*.tar.gz' -type f 2>/dev/null | sort -r | tail -n +6)
+  if [[ ${#old_backups[@]} -gt 0 ]]; then
+    rm -f "${old_backups[@]}"
   fi
 
   log_audit "RPM database rebuilt successfully (pre: ${pre_count}, post: ${post_count}, backup: ${archive_path})" "dnf_check"
@@ -475,14 +489,32 @@ sqliteWalCheck() {
 sqliteWalVacuum() {
   local rpm_real_dir
   rpm_real_dir="$(get_rpmdb_dir)"
+  local rc=0
+
   _run_sqlite_batch \
     sqlite_vacuum_db \
-    "[*] Checkpointing and vacuuming DNF & RPM SQLite databases..." \
-    "[+] All SQLite databases vacuumed and checkpointed successfully." \
+    "[*] Checkpointing and vacuuming DNF SQLite databases..." \
+    "[+] All DNF SQLite databases vacuumed and checkpointed successfully." \
     "Errors encountered vacuuming" \
     "${DNF_CACHE}/packages.db" \
-    "${DNF_BASE}/history.sqlite" \
-    "${rpm_real_dir}/rpmdb.sqlite"
+    "${DNF_BASE}/history.sqlite" || rc=1
+
+  local rpmdb_sqlite="${rpm_real_dir}/rpmdb.sqlite"
+  if [[ -f "${rpmdb_sqlite}" ]]; then
+    if ! check_rpm_idle "${rpm_real_dir}"; then
+      echo "[-] Skipping RPM database vacuum ([${rpmdb_sqlite}])." >&2
+      rc=1
+    else
+      _run_sqlite_batch \
+        sqlite_vacuum_db \
+        "[*] Checkpointing and vacuuming RPM SQLite database..." \
+        "[+] RPM SQLite database vacuumed and checkpointed successfully." \
+        "Errors encountered vacuuming" \
+        "${rpmdb_sqlite}" || rc=1
+    fi
+  fi
+
+  return "${rc}"
 }
 
 # Backward-compatibility aliases
@@ -517,13 +549,17 @@ clean_dnf_system() {
   run_pkg_mgr clean all || err=$((err + 1))
 
   # 2. Autoremove unneeded orphaned dependencies
+  local autoremove_ok=1
   echo "[*] Removing orphaned packages via '${PKG_MGR} autoremove -y'..."
-  run_pkg_mgr autoremove -y || err=$((err + 1))
+  if ! run_pkg_mgr autoremove -y; then
+    autoremove_ok=0
+    err=$((err + 1))
+  fi
 
   # 3. Checkpoint WAL journals and vacuum DNF + RPM SQLite databases
   sqliteWalVacuum || err=$((err + 1))
 
-  if [[ ${err} -eq 0 ]] && ! is_wsl; then
+  if [[ ${autoremove_ok} -eq 1 ]] && ! is_wsl; then
     verify_kernel_upgrade "${pre_default_kernel}"
   fi
 
@@ -736,7 +772,7 @@ if [[ ${#dnf_args[@]} -gt 0 ]]; then
       --)
         break
         ;;
-      -c | --config | --installroot | --releasever | --setopt | --repo | --repoid | --enablerepo | --disablerepo | --exclude | -x | --destdir | --downloaddir | --forcearch)
+      -c | --config | --installroot | --releasever | --setopt | --repo | --repoid | --enablerepo | --disablerepo | --exclude | -x | --destdir | --downloaddir | --forcearch | --comment | --advisory | --advisories | --cve | --cves | --sec-severity | --secseverity)
         skip_next=1
         ;;
       -*)

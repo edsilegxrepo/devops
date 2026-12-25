@@ -93,14 +93,13 @@ BACKUP_SUCCESSFUL=0
 LOCAL_BACKUP_CREATED=0
 ARCHIVE_SIZE="Not created"
 START_TS="${JOB_START_TS:-$(date +%s)}"
-START_TIME_STR="${JOB_CHECK_TIME:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
+START_TIME_STR="${JOB_CHECK_TIME:-$(utc_now)}"
 DATE_STAMP="${JOB_DATE_STAMP:-$(date +%Y%m%d_%H%M%S)}"
 ARCHIVE_NAME="${ARCHIVE_PREFIX:-${SHORT_HOSTNAME}-backup}-${DATE_STAMP}.${COMPRESSION_EXT:-tar.zst.gpg}"
 ARCHIVE_PATH="${BACKUP_DIR}/${ARCHIVE_NAME}"
 
 # Temporary staging directory and cleanup hooks
-STAGING_DIR="$(mktemp -d /tmp/vm-backup-stage.XXXXXX)"
-register_cleanup "rm -rf '${STAGING_DIR}'"
+make_temp_dir STAGING_DIR "vm-backup-stage"
 register_cleanup "[[ \${LOCAL_BACKUP_CREATED:-0} -eq 0 ]] && rm -f '${ARCHIVE_PATH}' '${ARCHIVE_PATH}.sha256'"
 
 # ------------------------------------------------------------------------------
@@ -131,7 +130,7 @@ send_backup_notification() {
   local duration_formatted
   duration_formatted=$(printf "%dm %02ds" $((duration_sec / 60)) $((duration_sec % 60)))
   local end_time_str
-  end_time_str="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  end_time_str="$(utc_now)"
 
   local status_type="success"
   local badge_icon="✓"
@@ -151,10 +150,10 @@ send_backup_notification() {
   # Render Summary Grid
   local summary_grid
   summary_grid="$(render_template "${TEMPLATES_DIR}/summary-grid.html" \
-    "HOST_NAME" "${SYS_HOSTNAME}" \
-    "ARCHIVE_NAME" "${ARCHIVE_NAME}" \
-    "ARCHIVE_SIZE" "${ARCHIVE_SIZE}" \
-    "TARGET_REMOTE" "${TARGET_REMOTE}" \
+    "HOST_NAME" "$(escape_html "${SYS_HOSTNAME}")" \
+    "ARCHIVE_NAME" "$(escape_html "${ARCHIVE_NAME}")" \
+    "ARCHIVE_SIZE" "$(escape_html "${ARCHIVE_SIZE}")" \
+    "TARGET_REMOTE" "$(escape_html "${TARGET_REMOTE}")" \
     "START_TIME" "${START_TIME_STR}" \
     "END_TIME" "${end_time_str}" \
     "DURATION" "${duration_formatted} (${duration_sec}s)" \
@@ -196,7 +195,10 @@ execute_backup_routine() {
   log_msg "[*] Starting VM snapshot & cloud backup routine on ${SYS_HOSTNAME}..."
   [[ -n "${CLI_ARGS}" ]] && log_msg "[*] Invocation options: ${CLI_ARGS}"
   log_msg "[*] Backup destination: ${ARCHIVE_PATH}"
-  mkdir -p "${BACKUP_DIR}"
+  if [[ ! -d "${BACKUP_DIR}" ]]; then
+    mkdir -p "${BACKUP_DIR}"
+    chmod 0750 "${BACKUP_DIR}"
+  fi
 
   # 1. Execute Pre-Backup Hook if configured
   if [[ -n "${PRE_BACKUP_HOOK:-}" && -x "${PRE_BACKUP_HOOK}" ]]; then
@@ -277,6 +279,20 @@ execute_backup_routine() {
     fi
   done
 
+  # Exclude any live root_dirs entries that are superseded by staged snapshots
+  if [[ ${#staged_items[@]} -gt 0 ]]; then
+    local deduped_root_dirs=()
+    for r in "${root_dirs[@]}"; do
+      local r_norm="${r%/}"
+      if [[ " ${staged_items[*]} " == *" ${r_norm} "* ]]; then
+        log_msg "[i] Skipping live '${r_norm}' in archive (superseded by staged snapshot)."
+      else
+        deduped_root_dirs+=("${r}")
+      fi
+    done
+    root_dirs=("${deduped_root_dirs[@]}")
+  fi
+
   log_msg "[+] Creating and encrypting archive: ${ARCHIVE_NAME}..."
 
   local file_list_tmp="${STAGING_DIR}/backed-up-files.txt"
@@ -345,7 +361,7 @@ execute_backup_routine() {
 
   # Generate SHA-256 checksum for pre-flight integrity verification
   local checksum_file="${ARCHIVE_PATH}.sha256"
-  (cd "$(dirname "${ARCHIVE_PATH}")" && sha256sum "$(basename "${ARCHIVE_PATH}")" > "${checksum_file}")
+  (cd "$(dirname "${ARCHIVE_PATH}")" && sha256sum "$(basename "${ARCHIVE_PATH}")" > "$(basename "${checksum_file}")")
   chmod 600 "${checksum_file}"
   local sha256_hash
   sha256_hash="$(awk '{print $1}' "${checksum_file}")"
@@ -358,7 +374,7 @@ execute_backup_routine() {
   fi
 
   local archive_bytes
-  archive_bytes=$(stat -c%s "${ARCHIVE_PATH}")
+  archive_bytes=$(get_file_size "${ARCHIVE_PATH}")
   if ((archive_bytes < MIN_ARCHIVE_BYTES)); then
     log_msg "[-] Error: Archive size (${archive_bytes} bytes) is suspiciously smaller than threshold (${MIN_ARCHIVE_BYTES} bytes)!"
     return 1
@@ -410,7 +426,9 @@ execute_backup_routine() {
   # 6. Post-Backup Hook
   if [[ -n "${POST_BACKUP_HOOK:-}" && -x "${POST_BACKUP_HOOK}" ]]; then
     log_msg "[*] Executing Post-Backup Hook: ${POST_BACKUP_HOOK}..."
-    "${POST_BACKUP_HOOK}" "${ARCHIVE_PATH}" || true
+    if ! "${POST_BACKUP_HOOK}" "${ARCHIVE_PATH}"; then
+      log_msg "[!] Warning: Post-Backup Hook exited with non-zero status (backup itself succeeded)."
+    fi
   fi
 
   # 7. Retention Enforcement (Age Threshold + Minimum Backup Count Floor)

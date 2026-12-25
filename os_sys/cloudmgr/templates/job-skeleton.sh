@@ -104,8 +104,7 @@ bootstrap_job "${JOB_NAME}" \
 # 4. Workspace & Cleanup Hooks Registration
 # ------------------------------------------------------------------------------
 # Allocate temporary working directories or scratch files
-WORK_DIR="$(mktemp -d "/tmp/${JOB_NAME}.XXXXXX")"
-register_cleanup "rm -rf '${WORK_DIR}'"
+make_temp_dir WORK_DIR "${JOB_NAME}"
 
 # ------------------------------------------------------------------------------
 # 5. Core Job Execution
@@ -127,7 +126,11 @@ EXIT_CODE=0
 #     EXIT_CODE=1
 # fi
 
-log_msg "[✓] Task completed successfully."
+if [[ "${JOB_STATUS}" == "SUCCESS" ]]; then
+    log_msg "[✓] Task completed successfully."
+else
+    log_msg "[-] Task finished with status: ${JOB_STATUS} (exit code: ${EXIT_CODE})."
+fi
 
 # ------------------------------------------------------------------------------
 # 6. Optional Notification Dispatch (HTML Email)
@@ -138,10 +141,12 @@ if [[ "${SEND_MAIL}" -eq 1 ]]; then
     status="success"
     badge_icon="✓"
     badge_label="COMPLETED"
+    body_text="${JOB_TITLE} executed successfully on <strong>${SYS_HOSTNAME}</strong>."
     if [[ "${JOB_STATUS}" != "SUCCESS" ]]; then
         status="failed"
         badge_icon="✕"
         badge_label="FAILED"
+        body_text="${JOB_TITLE} failed on <strong>${SYS_HOSTNAME}</strong> (exit code ${EXIT_CODE}). Review the execution log below."
     fi
 
     dispatch_job_notification \
@@ -150,7 +155,7 @@ if [[ "${SEND_MAIL}" -eq 1 ]]; then
         --status "${status}" \
         --badge-icon "${badge_icon}" \
         --badge-label "${badge_label}" \
-        --content "<p style=\"font-size: 14px; color: #334155; margin: 0 0 16px 0;\">${JOB_TITLE} executed successfully on <strong>${SYS_HOSTNAME}</strong>.</p>" \
+        --content "<p style=\"font-size: 14px; color: #334155; margin: 0 0 16px 0;\">${body_text}</p>" \
         --log-file "${JOB_LOG_FILE}" \
         --log-lines 300
 

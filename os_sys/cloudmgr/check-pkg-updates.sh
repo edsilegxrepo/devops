@@ -130,32 +130,55 @@ DNF_EXTRA_OPTS=()
 
 log_msg "[*] Starting package update inspection on ${SYS_HOSTNAME}..."
 [[ -n "${CLI_ARGS}" ]] && log_msg "[*] Invocation options: ${CLI_ARGS}"
-log_msg "[*] Mode: Dry-Run Repository Inspection via '${PKG_MGR:-dnf} check-update ${DNF_EXTRA_OPTS[*]:-}'"
+if [[ "${MOCK_PENDING}" -eq 1 ]]; then
+  log_msg "[*] Mode: Simulation (--simulate-updates; live repository scan skipped)"
+else
+  log_msg "[*] Mode: Dry-Run Repository Inspection via '${PKG_MGR:-dnf} check-update ${DNF_EXTRA_OPTS[*]:-}'"
+fi
 
-RAW_SCAN_ERR_TMP="$(mktemp /tmp/pkg-scan-err.XXXXXX)"
-register_cleanup "rm -f '${RAW_SCAN_ERR_TMP}'"
+make_temp_file RAW_SCAN_ERR_TMP "pkg-scan-err"
+make_temp_file RAW_SCAN_OUT_TMP "pkg-scan-out"
+make_temp_file RAW_QUERY_OUT_TMP "pkg-query-out"
+make_temp_file SEC_INFO_TMP "pkg-sec-info"
+make_temp_file BUG_INFO_TMP "pkg-bug-info"
+make_temp_file ENH_INFO_TMP "pkg-enh-info"
 
-RAW_SCAN_OUT_TMP="$(mktemp /tmp/pkg-scan-out.XXXXXX)"
-register_cleanup "rm -f '${RAW_SCAN_OUT_TMP}'"
+# Capture uncaught fatal errors after bootstrap and emit a failure alert once
+_FAILURE_ALERT_SENT=0
+# shellcheck disable=SC2329 # Invoked indirectly via ERR trap
+_on_unexpected_error() {
+  local rc=$?
+  local line="${1:-unknown}"
+  trap - ERR
+  if [[ ${_FAILURE_ALERT_SENT} -eq 0 && ${CHECK_ONLY:-0} -eq 0 && -n "${JOB_LOG_FILE:-}" ]]; then
+    _FAILURE_ALERT_SENT=1
+    log_msg "[-] Fatal Error: Unexpected failure at line ${line} (exit code ${rc})."
+    local err_tail_tmp=""
+    make_temp_file err_tail_tmp "pkg-err-tail"
+    tail -n 100 "${JOB_LOG_FILE}" > "${err_tail_tmp}" 2>/dev/null || true
+    dispatch_failure_alert \
+      --title "Package Update Advisor" \
+      --category "Operating System Lifecycle" \
+      --message "Unexpected failure in $(basename "$0") at line ${line} (exit code ${rc})." \
+      --err-file "${err_tail_tmp}" \
+      --terminal-title "Execution Log Tail"
+  fi
+  exit "${rc}"
+}
+set -E
+trap '_on_unexpected_error "${LINENO}"' ERR
 
-RAW_QUERY_OUT_TMP="$(mktemp /tmp/pkg-query-out.XXXXXX)"
-register_cleanup "rm -f '${RAW_QUERY_OUT_TMP}'"
-
-SEC_INFO_TMP="$(mktemp /tmp/pkg-sec-info.XXXXXX)"
-register_cleanup "rm -f '${SEC_INFO_TMP}'"
-
-BUG_INFO_TMP="$(mktemp /tmp/pkg-bug-info.XXXXXX)"
-register_cleanup "rm -f '${BUG_INFO_TMP}'"
-
-ENH_INFO_TMP="$(mktemp /tmp/pkg-enh-info.XXXXXX)"
-register_cleanup "rm -f '${ENH_INFO_TMP}'"
-
-# Execute DNF check-update
+# Execute DNF check-update (skipped in --simulate-updates mode)
 # DNF Exit codes: 0 = no updates, 100 = updates available, 1 = fatal error
 scan_exit=0
-timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" check-update "${DNF_EXTRA_OPTS[@]}" > "${RAW_SCAN_OUT_TMP}" 2> "${RAW_SCAN_ERR_TMP}" || scan_exit=$?
+if [[ "${MOCK_PENDING}" -eq 1 ]]; then
+  echo "Simulation mode active (--simulate-updates): skipped live repository check." > "${RAW_SCAN_OUT_TMP}"
+else
+  timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" check-update "${DNF_EXTRA_OPTS[@]}" > "${RAW_SCAN_OUT_TMP}" 2> "${RAW_SCAN_ERR_TMP}" || scan_exit=$?
+fi
 
 if [[ "${scan_exit}" -ne 0 && "${scan_exit}" -ne 100 ]]; then
+  _FAILURE_ALERT_SENT=1
   dispatch_failure_alert \
     --title "Package Update Advisor" \
     --category "Operating System Lifecycle" \
@@ -176,45 +199,93 @@ if [[ "${scan_exit}" -eq 100 ]]; then
   log_msg "[*] Package updates detected. Correlating errata and advisories..."
 
   # Query security, bugfix, and enhancement advisories for available updates
-  "${PKG_MGR:-dnf}" updateinfo list --security -q > "${SEC_INFO_TMP}" 2>/dev/null || true
-  "${PKG_MGR:-dnf}" updateinfo list --bugfix -q > "${BUG_INFO_TMP}" 2>/dev/null || true
-  "${PKG_MGR:-dnf}" updateinfo list --enhancement -q > "${ENH_INFO_TMP}" 2>/dev/null || true
+  if ! timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" updateinfo list --security -q > "${SEC_INFO_TMP}" 2>/dev/null; then
+    log_msg "[!] Warning: Failed to query security advisories (updateinfo --security); security classification may be incomplete."
+  fi
+  if ! timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" updateinfo list --bugfix -q > "${BUG_INFO_TMP}" 2>/dev/null; then
+    log_msg "[!] Warning: Failed to query bugfix advisories (updateinfo --bugfix)."
+  fi
+  if ! timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" updateinfo list --enhancement -q > "${ENH_INFO_TMP}" 2>/dev/null; then
+    log_msg "[!] Warning: Failed to query enhancement advisories (updateinfo --enhancement)."
+  fi
 
   # Build in-memory advisory lookup maps (O(1) lookups, immune to regex characters)
   declare -A SEC_MAP=()
   declare -A BUG_MAP=()
   declare -A ENH_MAP=()
 
-  # Helper to parse errata package names and advisory keys from DNF updateinfo
+  # Rank security severities so multiple advisories retain the highest severity
+  _sec_severity_rank() {
+    case "${1:-}" in
+      *[Cc]ritical*)  echo 4 ;;
+      *[Ii]mportant*) echo 3 ;;
+      *[Mm]oderate*)  echo 2 ;;
+      *)              echo 1 ;;
+    esac
+  }
+
+  # Helper to parse errata package names (with arch) and advisory keys from DNF updateinfo
   parse_updateinfo_list() {
     local file="$1"
     local col="${2:-1}"
     awk -v c="${col}" '{
-      pkg = $NF
+      nvra = $NF
+      arch = ""
+      if (match(nvra, /\.[^.]+$/)) {
+        arch = substr(nvra, RSTART + 1)
+      }
+      pkg = nvra
       sub(/\.[^.]+$/, "", pkg)
       sub(/-[^-]+$/, "", pkg)
       sub(/-[^-]+$/, "", pkg)
-      print $c, pkg
+      print $c, pkg, (arch != "" ? pkg "." arch : pkg)
     }' "${file}"
   }
 
-  while read -r adv_sev pkg; do
-    [[ -n "${pkg}" ]] && SEC_MAP["${pkg}"]="${adv_sev}"
+  while read -r adv_sev pkg pkg_arch_key; do
+    [[ -z "${pkg}" ]] && continue
+    new_rank="$(_sec_severity_rank "${adv_sev}")"
+    cur_rank=0
+    [[ -n "${SEC_MAP["${pkg_arch_key}"]:-}" ]] && cur_rank="$(_sec_severity_rank "${SEC_MAP["${pkg_arch_key}"]}")"
+    if [[ ${new_rank} -gt ${cur_rank} ]]; then
+      SEC_MAP["${pkg_arch_key}"]="${adv_sev}"
+    fi
+    cur_name_rank=0
+    [[ -n "${SEC_MAP["${pkg}"]:-}" ]] && cur_name_rank="$(_sec_severity_rank "${SEC_MAP["${pkg}"]}")"
+    if [[ ${new_rank} -gt ${cur_name_rank} ]]; then
+      SEC_MAP["${pkg}"]="${adv_sev}"
+    fi
   done < <(parse_updateinfo_list "${SEC_INFO_TMP}" 2)
 
-  while read -r _adv_id pkg; do
-    [[ -n "${pkg}" ]] && BUG_MAP["${pkg}"]="BUGFIX"
+  while read -r _adv_id pkg pkg_arch_key; do
+    if [[ -n "${pkg}" ]]; then
+      BUG_MAP["${pkg_arch_key}"]="BUGFIX"
+      BUG_MAP["${pkg}"]="BUGFIX"
+    fi
   done < <(parse_updateinfo_list "${BUG_INFO_TMP}" 1)
 
-  while read -r _adv_id pkg; do
-    [[ -n "${pkg}" ]] && ENH_MAP["${pkg}"]="ENHANCEMENT"
+  while read -r _adv_id pkg pkg_arch_key; do
+    if [[ -n "${pkg}" ]]; then
+      ENH_MAP["${pkg_arch_key}"]="ENHANCEMENT"
+      ENH_MAP["${pkg}"]="ENHANCEMENT"
+    fi
   done < <(parse_updateinfo_list "${ENH_INFO_TMP}" 1)
 
   # Query structured package list (name, arch, evr, reponame)
   if [[ "${CHECK_SECURITY_ONLY}" == "true" ]]; then
-    "${PKG_MGR:-dnf}" repoquery --upgrades --security -q --queryformat "%{name}\t%{arch}\t%{evr}\t%{reponame}" > "${RAW_QUERY_OUT_TMP}" 2>/dev/null || true
+    if ! timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" repoquery --upgrades --security -q --queryformat "%{name}\t%{arch}\t%{evr}\t%{reponame}" > "${RAW_QUERY_OUT_TMP}" 2>/dev/null; then
+      log_msg "[!] Warning: repoquery --upgrades --security returned non-zero status; results may be incomplete."
+    fi
   else
-    "${PKG_MGR:-dnf}" repoquery --upgrades -q --queryformat "%{name}\t%{arch}\t%{evr}\t%{reponame}" > "${RAW_QUERY_OUT_TMP}" 2>/dev/null || true
+    if ! timeout "${CHECK_TIMEOUT:-600}" "${PKG_MGR:-dnf}" repoquery --upgrades -q --queryformat "%{name}\t%{arch}\t%{evr}\t%{reponame}" > "${RAW_QUERY_OUT_TMP}" 2>/dev/null; then
+      log_msg "[!] Warning: repoquery --upgrades returned non-zero status; results may be incomplete."
+    fi
+  fi
+
+  # Parse exclusions without pathname globbing
+  excl_list=()
+  if [[ -n "${EXCLUDED_PACKAGES:-}" ]]; then
+    read -ra excl_list <<< "${EXCLUDED_PACKAGES}"
   fi
 
   # Filter exclusions and parse each package candidate
@@ -222,9 +293,9 @@ if [[ "${scan_exit}" -eq 100 ]]; then
     [[ -z "${pkg_name}" ]] && continue
 
     # Check exclusions
-    if [[ -n "${EXCLUDED_PACKAGES:-}" ]]; then
+    if [[ ${#excl_list[@]} -gt 0 ]]; then
       skip_pkg=0
-      for excl in ${EXCLUDED_PACKAGES}; do
+      for excl in "${excl_list[@]}"; do
         # shellcheck disable=SC2053
         if [[ "${pkg_name}" == ${excl} ]]; then
           skip_pkg=1
@@ -242,11 +313,12 @@ if [[ "${scan_exit}" -eq 100 ]]; then
       installed_ver="not installed"
     fi
 
-    # Correlate with updateinfo advisories
+    # Correlate with updateinfo advisories (prefer arch-qualified key)
     adv_badge_type="warning"
     adv_label="UPDATE"
+    pkg_key="${pkg_name}.${pkg_arch}"
 
-    sec_match="${SEC_MAP["${pkg_name}"]:-}"
+    sec_match="${SEC_MAP["${pkg_key}"]:-${SEC_MAP["${pkg_name}"]:-}}"
     if [[ -n "${sec_match}" ]]; then
       SECURITY_COUNT=$((SECURITY_COUNT + 1))
       if [[ "${sec_match}" =~ [Cc]ritical ]]; then
@@ -262,11 +334,11 @@ if [[ "${scan_exit}" -eq 100 ]]; then
         adv_badge_type="warning"
         adv_label="LOW SEC"
       fi
-    elif [[ -n "${BUG_MAP["${pkg_name}"]:-}" ]]; then
+    elif [[ -n "${BUG_MAP["${pkg_key}"]:-${BUG_MAP["${pkg_name}"]:-}}" ]]; then
       adv_badge_type="info"
       adv_label="BUGFIX"
       BUGFIX_COUNT=$((BUGFIX_COUNT + 1))
-    elif [[ -n "${ENH_MAP["${pkg_name}"]:-}" ]]; then
+    elif [[ -n "${ENH_MAP["${pkg_key}"]:-${ENH_MAP["${pkg_name}"]:-}}" ]]; then
       adv_badge_type="info"
       adv_label="ENHANCEMENT"
       ENHANCEMENT_COUNT=$((ENHANCEMENT_COUNT + 1))

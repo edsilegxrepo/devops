@@ -108,7 +108,7 @@ AutoUpdate=registry
 * **Quadlet Standard Integration:** Leverages systemd Quadlet architecture (`.container` units with `AutoUpdate=registry`).
 * **DRY Template Engine:** Employs modular HTML snippet templates located in [`templates/container-update/`](../templates) and shared email layouts from [`lib/common.sh`](../lib/common.sh).
 * **Timeout Protection:** Encapsulates registry network operations within configurable timeouts (`timeout 900`) to prevent hanging processes during upstream registry latency.
-* **Clean Trapped Scratch Space:** Uses `mktemp` with automated trap cleanup hooks (`register_cleanup`) to guarantee zero temporary file leakage.
+* **Clean Trapped Scratch Space:** Uses `make_temp_file` (`mktemp` + `printf '%q'`-quoted `register_cleanup` hooks) and a single `JQ_CONTAINER_ROWS` filter definition to keep parsing DRY and leak-free.
 
 ### Assumptions
 * Podman 4.0+ is installed and configured with Quadlet container units.
@@ -117,7 +117,9 @@ AutoUpdate=registry
 
 ### Handled Edge Cases
 * **Registry Network Outages:** If the inspection fails or times out, an alert email is dispatched containing the sanitized stderr output from the registry scan.
-* **Malformed Output:** Validates that raw output conforms to valid JSON via `jq empty` before parsing.
+* **Malformed Output:** Validates that raw output is a valid JSON **array** via `jq -e 'type == "array"'` (rejecting `null` or scalar outputs) before parsing.
+* **Scan Failures Without Pending Updates:** When `FAILED_COUNT > 0 && PENDING_COUNT == 0`, renders a dedicated red scan-issues alert block instead of `instructions-uptodate.html`.
+* **Auto-Update Failure Exit Code:** If `podman auto-update` fails, dispatches the failure alert email and exits `1` so systemd/monitoring marks the run failed.
 * **Zero Pending Notifications:** Honors `--notify-new-only` to suppress emails when all containers are already running the latest image.
 * **Rollback Guidance:** Every pending advisory email includes the exact shell commands required to apply the update and roll back if necessary.
 
@@ -130,7 +132,7 @@ graph TD
     subgraph "Initialization & Safety"
         Script --> RootGuard["require_root (EUID == 0)"]
         RootGuard --> DepCheck["verify_dependencies (podman, jq, sed, find, mktemp)"]
-        DepCheck --> LockGuard["acquire_lock (/var/run/check-container-updates.lock)"]
+        DepCheck --> LockGuard["acquire_lock (/run/lock/container-updates.lock)"]
         LockGuard --> ConfigLoad["load_config (container-updates.env)"]
         ConfigLoad --> LogInit["init_job_log (/var/log/jobs/)"]
     end
@@ -201,7 +203,7 @@ sequenceDiagram
 ## 5. Performance and Scalability
 
 ### Concurrency Model
-* **File Locking Mutex:** Protects against overlapping runs via `acquire_lock` (using `flock` on `/var/run/check-container-updates.lock`). If a scan is already running, subsequent invocations exit immediately with a warning.
+* **File Locking Mutex:** Protects against overlapping runs via `acquire_lock` (using `flock` on `/run/lock/container-updates.lock`, falling back to `/tmp`). If a scan is already running, subsequent invocations exit immediately with status `0`.
 * **Network Throttling & Timeouts:** Wrapped in `timeout 900` to prevent stalled HTTP connections to remote OCI registries.
 * **Transient Memory:** Streaming parsing via `jq` avoids memory bloat even when monitoring dozens of container services.
 
@@ -243,7 +245,7 @@ graph TD
     PrivilegeCheck -->|No| Deny["Exit 1: Root Privileges Required"]
     PrivilegeCheck -->|Yes| ApplyUmask["umask 077 (Restricted Logs & Temps)"]
 
-    ApplyUmask --> Lock["flock /var/run/check-container-updates.lock"]
+    ApplyUmask --> Lock["flock /run/lock/container-updates.lock"]
     
     subgraph "Privileged Boundary"
         Lock --> PodmanSocket["/run/podman/podman.sock"]
@@ -261,8 +263,8 @@ graph TD
 
 ## 8. Security Assessment
 
-* **Strict Umask Governance:** Sets `umask 077` at initialization. Temporary files (`mktemp`) and job log files are created strictly with `0600`/`0700` root permissions.
-* **HTML Sanitization:** Raw container stderr outputs are passed through `escape_html()` before interpolation into email templates, preventing HTML/script injection in email clients.
+* **Strict Umask Governance:** Sets `umask 077` at initialization (preserved because `lib/system.sh` and `lib/rhel_sys.sh` are non-invasive). Temporary files (`mktemp`) are created strictly `0600` root-only; job logs are explicitly `chmod 0640`.
+* **HTML Sanitization:** Raw scan output, auto-update output, and table/command fields (`UNIT`, `CONTAINER_NAME`, `IMAGE`) pass through `escape_html()` (`&`, `<`, `>`, `"`, `'`) before single-pass template substitution.
 * **Secret Isolation:** Uses Podman's built-in registry authentication credentials (`/root/.config/containers/auth.json`). No plaintext tokens or secrets exist in the script.
 * **TLS Transport Security:** All registry interactions via Podman enforce TLS encryption (HTTPS/443).
 

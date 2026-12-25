@@ -23,12 +23,13 @@ Comprehensive operational and architecture guide for [`/opt/scripts/vm-backup-gd
 
 ### Architecture and Design Choices
 * **Streaming Pipeline (`tar | zstd | gpg`):** Avoids massive disk I/O penalties and disk space exhaustion by streaming data directly through compression and encryption pipes into the target `.tar.zst.gpg` archive.
-* **Isolated Staging Area:** Leverages a transient `mktemp -d` staging directory for SQLite hot copies and DR recovery manifests, automatically cleaned via signal traps.
-* **Strict Concurrency Locking:** Enforces mutex locking via `/var/run/vm-backup.lock` to prevent overlapping runs during extended backup windows.
-* **Modular Configuration Engine:** Resolves settings in a deterministic hierarchy:
-  1. `/etc/devops/vm-backup.conf`
-  2. `/opt/scripts/config/vm-backup.env`
-  3. Environment variables / CLI overrides.
+* **Isolated Staging Area:** Leverages `make_temp_dir` (`mktemp -d` + safe `printf '%q'` cleanup trap) for SQLite hot copies and DR recovery manifests, automatically cleaned via signal traps.
+* **Strict Concurrency Locking:** Enforces mutex locking via `/run/lock/vm-backup.lock` (fallback `/tmp`) to prevent overlapping runs during extended backup windows.
+* **Modular Configuration Engine:** Loads two layers (`common`, then `vm-backup`); within each layer, the first existing file wins:
+  1. `/etc/devops/${name}.conf`
+  2. `/etc/sysconfig/${name}`
+  3. `/etc/default/${name}`
+  4. `/opt/scripts/config/${name}.env`
 
 ### Assumptions
 * Superuser access (`root`) is required to read protected directories (`/root`, `/etc`, `/var/lib`) and LVM metadata.
@@ -37,7 +38,8 @@ Comprehensive operational and architecture guide for [`/opt/scripts/vm-backup-gd
 * Host MTA / `sendmail` is functional.
 
 ### Handled Edge Cases
-* **Database Contention & Locks:** Avoids raw file copying of active SQLite DBs. Calls `sqlite3 "${db}" ".backup '${stage}'"` to ensure transactions in progress are safely flushed without corrupting the snapshot.
+* **Database Contention & Locks:** Avoids raw file copying of active SQLite DBs. `sqlite_hot_backup()` removes only exact sibling WAL/SHM files (`dst`, `dst-wal`, `dst-shm`), snapshots via SQLite's online `.backup` API into a quote-free temp file in `dst_dir`, atomically moves it into place, and sets mode `0600` (safe even if paths contain single quotes).
+* **Duplicate Staging Prevention:** Excludes any live `BACKUP_ROOT_DIRS` entry that matches a staged snapshot in `staged_items`, ensuring directories are archived only once using the consistent staged copy.
 * **Suspiciously Small Archives:** If an archive is smaller than `MIN_ARCHIVE_BYTES` (default 1 MB), the run fails immediately, preventing truncated archives from replacing valid backups.
 * **Failed Backup Rollback:** If the pipeline fails, signal traps purge partial `.tar.zst.gpg` and `.sha256` files from the filesystem.
 * **Changed Files During Tar:** Passes `--warning=no-file-changed` and `--ignore-failed-read` to prevent active log writes from causing tar to abort.
@@ -53,7 +55,7 @@ graph TD
     subgraph "Initialization & Safety"
         Script --> RootGuard["require_root (EUID == 0)"]
         RootGuard --> DepCheck["verify_dependencies (tar, zstd, gpg, rclone, sqlite3)"]
-        DepCheck --> LockGuard["acquire_lock (/var/run/vm-backup.lock)"]
+        DepCheck --> LockGuard["acquire_lock (/run/lock/vm-backup.lock)"]
         LockGuard --> ConfigEngine["load_config (vm-backup.env)"]
         ConfigEngine --> PassphraseValidate["Validate Passphrase File (0600 perms)"]
         PassphraseValidate --> InitLog["init_job_log (/var/log/backups/)"]
@@ -143,7 +145,7 @@ sequenceDiagram
 * **Non-Blocking Hot Snapshots:** SQLite databases are snapshotted using the online `.backup` C-API through `sqlite3`, eliminating database lockouts for active containers.
 * **Parallel Core Saturation:** `zstd -T0` dynamically inspects `/proc/cpuinfo` and binds worker threads across all available CPU cores.
 * **Zero Intermediate Storage:** Traditional backup scripts create an uncompressed tar, then compress it, then encrypt it—requiring 3x the storage volume. This script streams standard output through Unix pipes (`|`), creating the encrypted archive in a single pass.
-* **Mutex Concurrency Lock:** `acquire_lock "vm-backup"` uses kernel `flock` on `/var/run/vm-backup.lock`.
+* **Mutex Concurrency Lock:** `acquire_lock "vm-backup"` uses kernel `flock` on `/run/lock/vm-backup.lock` (fallback `/tmp`).
 
 ---
 
@@ -219,7 +221,9 @@ graph TD
 ## 8. Code Quality Assessment, Review, and Best Practices
 
 * **Bash Strict Mode:** Runs under `set -euo pipefail`.
-* **Zero Orphan Scratch Files:** Scratch files (`file_list_tmp`, `tar_err_tmp`, `STAGING_DIR`) are registered with `register_cleanup` and wiped via `EXIT`, `INT`, and `TERM` trap signals.
+* **Zero Orphan Scratch Files:** `STAGING_DIR` is allocated via `make_temp_dir` (and wiped via `EXIT`, `INT`, `TERM`, `HUP` traps), keeping `file_list_tmp`, `tar_err_tmp`, and `gpg_err_tmp` inside it.
+* **Safe Hook & Directory Handling:** `BACKUP_DIR` is `chmod 0750` only when newly created (preserving existing permissions such as `0770`). Non-zero exits from `POST_BACKUP_HOOK` log a warning without failing the completed backup.
+* **HTML Sanitization:** `HOST_NAME`, `ARCHIVE_NAME`, `ARCHIVE_SIZE`, and `TARGET_REMOTE` pass through `escape_html()` before single-pass template substitution.
 * **Defensive Threshold Testing:** Archive sizes are checked against configurable minimum thresholds before transmission.
 * **Robust Exclusion Engine:** Dynamic array exclusions prevent backing up transient sockets, caches, or virtual filesystems (`/proc`, `/sys`, `/dev`).
 
@@ -362,10 +366,10 @@ Configure nightly VM backups via systemd:
 2. **Timer Unit:** `/etc/systemd/system/vm-backup.timer`
    ```ini
    [Unit]
-   Description=Nightly VM Backup Trigger (02:00 UTC)
+   Description=Run IONOS VM Backup Nightly at 08:00 UTC
 
    [Timer]
-   OnCalendar=*-*-* 02:00:00
+   OnCalendar=*-*-* 08:00:00
    Persistent=true
 
    [Install]
