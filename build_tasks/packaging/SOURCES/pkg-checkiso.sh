@@ -33,14 +33,15 @@
 #
 # Synopsis:
 #   pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
-#                   [--libsubdir <name>] [--forbidden <ere>]
+#                   [--preload-dir <dir>] [--libsubdir <name>] [--forbidden <ere>]
 #                   [--deps "<dep1> <dep2> ..."] [--stems "<stem1> <stem2> ..."]
 #                   [--no-allow-rpath]
 #
 # Options:
 #   --buildroot <dir>   : Staging buildroot to scan for dynamic ELF objects (required)
 #   --srcbase <dir>     : Base isolated prefix (default: /opt/lib)
-#   --libdir <dir>      : Package buildroot libdir for LD_LIBRARY_PATH during ldd
+#   --libdir <dir>      : Package buildroot libdir for preload + self-RPATH check
+#   --preload-dir <dir> : Buildroot libdir to preload during trace without enforcing self-RPATH
 #   --libsubdir <name>  : Library subdirectory under each dep prefix (default: lib64)
 #   --forbidden <ere>   : Extended regex of prohibited DT_NEEDED entries
 #   --deps "<list>"     : Space-separated isolated dependency directory names
@@ -56,6 +57,7 @@ set -euo pipefail
 BUILDROOT=""
 SRCBASE="/opt/lib"
 EXTRA_LIBDIR=""
+PRELOAD_DIR=""
 LIBSUBDIR="lib64"
 FORBIDDEN_NEEDED=""
 DEPS=""
@@ -81,6 +83,7 @@ while [ "$#" -gt 0 ]; do
     --buildroot)      _require_arg "$1" "$#"; BUILDROOT="$2"; shift 2 ;;
     --srcbase)        _require_arg "$1" "$#"; SRCBASE="$2"; shift 2 ;;
     --libdir)         _require_arg "$1" "$#"; EXTRA_LIBDIR="$2"; shift 2 ;;
+    --preload-dir)    _require_arg "$1" "$#"; PRELOAD_DIR="$2"; shift 2 ;;
     --libsubdir)      _require_arg "$1" "$#"; LIBSUBDIR="$2"; shift 2 ;;
     --forbidden)      _require_arg "$1" "$#"; FORBIDDEN_NEEDED="$2"; shift 2 ;;
     --deps)           _require_arg "$1" "$#"; DEPS="$2"; shift 2 ;;
@@ -97,10 +100,15 @@ done
 BUILDROOT="${BUILDROOT%/}"
 SRCBASE="${SRCBASE%/}"
 EXTRA_LIBDIR="${EXTRA_LIBDIR%/}"
+PRELOAD_DIR="${PRELOAD_DIR%/}"
 
 if [ -z "${BUILDROOT}" ] || [ ! -d "${BUILDROOT}" ]; then
   echo "ERROR: Valid --buildroot directory is required (got '${BUILDROOT}')" >&2
   exit 1
+fi
+
+if [ -n "${PRELOAD_DIR}" ] && [ ! -d "${PRELOAD_DIR}" ]; then
+  echo "WARN: --preload-dir '${PRELOAD_DIR}' does not exist; skipping preload from it" >&2
 fi
 
 EXPECTED_SELF_RPATH=""
@@ -193,19 +201,69 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
   fi
 
   _ld_preload=""
-  if [ -n "${EXTRA_LIBDIR}" ]; then
+  _extra_preloaded=0
+  _nosoname_preload=0
+  _trace_libpath=""
+  for _pdir in "${EXTRA_LIBDIR}" "${PRELOAD_DIR}"; do
+    [ -n "${_pdir}" ] && [ -d "${_pdir}" ] || continue
+    case ":${_trace_libpath}:" in
+      *":${_pdir}:"*) ;;
+      *) _trace_libpath="${_trace_libpath:+${_trace_libpath}:}${_pdir}" ;;
+    esac
     for _n in ${_needed}; do
-      if [ -e "${EXTRA_LIBDIR}/${_n}" ]; then
-        _ld_preload="${_ld_preload:+${_ld_preload}:}${EXTRA_LIBDIR}/${_n}"
+      if [ -e "${_pdir}/${_n}" ]; then
+        case ":${_ld_preload}:" in
+          *":${_pdir}/${_n}:"*) ;;
+          *) _ld_preload="${_ld_preload:+${_ld_preload}:}${_pdir}/${_n}" ;;
+        esac
+        if [ -n "${EXTRA_LIBDIR}" ] && [ "${_pdir}" = "${EXTRA_LIBDIR}" ]; then
+          _extra_preloaded=1
+        fi
+        if ! readelf -d "${_pdir}/${_n}" 2>/dev/null | grep -q "(SONAME)"; then
+          _nosoname_preload=1
+        fi
       fi
     done
-    _ldd_out="$(LD_LIBRARY_PATH="${EXTRA_LIBDIR}" LD_PRELOAD="${_ld_preload}" ldd "$_elf" 2>&1)" || {
-      echo "ERROR: ldd failed for ${_elf}:" >&2
-      echo "${_ldd_out}" >&2
-      exit 1
-    }
+  done
+  _ldso=""
+  if [ -n "${_ld_preload}" ]; then
+    # Invoke the dynamic linker directly when preloading so -Wl,-z,now libraries
+    # with host-executable callbacks (e.g. libc-client mm_dlog) never crash ldd's bash wrapper.
+    _ldso="$(printf '%s\n' "${_phdrs}" | sed -En 's/.*\[Requesting program interpreter: (.*)\]/\1/p' | head -n1)"
+    if [ -z "${_ldso}" ] || [ ! -x "${_ldso}" ]; then
+      if readelf -h "$_elf" 2>/dev/null | grep -q "ELF32"; then
+        _ldso_cands="/lib/ld-linux.so.2 /lib/ld-linux-armhf.so.3"
+      else
+        _ldso_cands="/lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1"
+      fi
+      for _cand in ${_ldso_cands}; do
+        if [ -x "${_cand}" ]; then _ldso="${_cand}"; break; fi
+      done
+    fi
+  fi
+  if [ -n "${_ld_preload}" ] && [ -n "${_ldso}" ] && [ -x "${_ldso}" ]; then
+    if [ "${_nosoname_preload}" -eq 1 ]; then
+      # Without DT_SONAME (e.g. libfreeradius-eap.so), glibc cannot deduplicate LD_PRELOAD
+      # against DT_NEEDED and still loads the old host copy from DT_RPATH; inhibit the main
+      # object's RPATH and search BUILDROOT first, then its own RPATHs (EL8+ compatible).
+      _elf_dir="$(dirname "${_elf}")"
+      _resolved_rpaths="${_rpaths//\$ORIGIN/${_elf_dir}}"
+      _inhibit_libpath="${_trace_libpath}${_resolved_rpaths:+:${_resolved_rpaths}}"
+      _ldd_out="$(LD_LIBRARY_PATH="" LD_PRELOAD="" LD_TRACE_LOADED_OBJECTS=1 "${_ldso}" --inhibit-rpath "" --library-path "${_inhibit_libpath}" "$_elf" 2>&1)" || {
+        echo "ERROR: ${_ldso} trace failed for ${_elf}:" >&2
+        echo "${_ldd_out}" >&2
+        exit 1
+      }
+    else
+      # Pass LD_PRELOAD to the statically linked dynamic linker (not --preload, which requires glibc >= 2.30 / EL9+)
+      _ldd_out="$(LD_LIBRARY_PATH="" LD_PRELOAD="${_ld_preload}" LD_TRACE_LOADED_OBJECTS=1 "${_ldso}" --library-path "${_trace_libpath}" "$_elf" 2>&1)" || {
+        echo "ERROR: ${_ldso} trace failed for ${_elf}:" >&2
+        echo "${_ldd_out}" >&2
+        exit 1
+      }
+    fi
   else
-    _ldd_out="$(LD_LIBRARY_PATH="" LD_PRELOAD="" ldd "$_elf" 2>&1)" || {
+    _ldd_out="$(LD_LIBRARY_PATH="${_trace_libpath}" LD_PRELOAD="${_ld_preload}" ldd "$_elf" 2>&1)" || {
       echo "ERROR: ldd failed for ${_elf}:" >&2
       echo "${_ldd_out}" >&2
       exit 1
@@ -218,7 +276,7 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
     exit 1
   fi
 
-  if [ -n "${EXPECTED_SELF_RPATH}" ] && { [ -n "${_ld_preload}" ] || grep -Fq "=> ${EXTRA_LIBDIR}/" <<< "${_ldd_out}"; }; then
+  if [ -n "${EXPECTED_SELF_RPATH}" ] && { [ "${_extra_preloaded}" -eq 1 ] || grep -Fq "=> ${EXTRA_LIBDIR}/" <<< "${_ldd_out}"; }; then
     _has_self_rpath=0
     _old_ifs="$IFS"
     IFS=:
@@ -249,7 +307,7 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
 
   for _so_stem in $(printf '%s' "${_all_stems}" | sort -u); do
     [ -n "$_so_stem" ] || continue
-    _leak_lines="$(printf '%s\n' "${_ldd_out}" | awk -v stem="${_so_stem}.so" -v src="${SRCBASE}/" -v extra="${EXTRA_LIBDIR:+${EXTRA_LIBDIR}/}" '
+    _leak_lines="$(printf '%s\n' "${_ldd_out}" | awk -v stem="${_so_stem}.so" -v src="${SRCBASE}/" -v extra="${EXTRA_LIBDIR:+${EXTRA_LIBDIR}/}" -v preload="${PRELOAD_DIR:+${PRELOAD_DIR}/}" '
       {
         lib = $1
         if (substr(lib, 1, length(stem)) == stem) {
@@ -258,7 +316,8 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
           rest = substr($0, idx + 3)
           ok_src = (substr(rest, 1, length(src)) == src)
           ok_ext = (extra != "" && substr(rest, 1, length(extra)) == extra)
-          if (!ok_src && !ok_ext) print $0
+          ok_pre = (preload != "" && substr(rest, 1, length(preload)) == preload)
+          if (!ok_src && !ok_ext && !ok_pre) print $0
         }
       }')"
     if [ -n "${_leak_lines}" ]; then

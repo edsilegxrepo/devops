@@ -81,6 +81,7 @@
 %{!?iso_forbidden_needed:%global iso_forbidden_needed %{nil}}
 %{!?iso_check_stems:%global iso_check_stems %{nil}}
 %{!?iso_check_libdir:%define iso_check_libdir %{buildroot}%{_libdir}}
+%{!?iso_preload_dir:%define iso_preload_dir %{nil}}
 
 # ------------------------------------------------------------------------------
 # 3. DRY Lifecycle Macros
@@ -167,6 +168,9 @@ bash %{SOURCE99} \\\
   --srcbase "%{srcbase}" \\\
 %if "%{?iso_check_libdir}" != "" \
   --libdir "%{iso_check_libdir}" \\\
+%endif \
+%if "%{?iso_preload_dir}" != "" \
+  --preload-dir "%{iso_preload_dir}" \\\
 %endif \
   --libsubdir "%{_lib}" \\\
   --forbidden "%{?iso_forbidden_needed}" \\\
