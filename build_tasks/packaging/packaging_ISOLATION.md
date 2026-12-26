@@ -161,7 +161,7 @@ Audit of `/opt/lib` on this **EL9** host (AlmaLinux 9.9; including non-TLS direc
   /usr/local/bin/perl5.44   -> /opt/lib/perl5/bin/perl5.44.0
   ```
 - **Never shadow OS names** (`python`, `python3`, `pip`, `pip3`, `php`, `perl`, `curl`, `openssl`) in `/usr/local/bin/` (avoids hijacking OS tools or `#!/usr/bin/env python3` scripts).
-- **Systemd units, `httpd` configs, and RPM shebangs:** point directly to `/opt/lib/<pkg>/bin/...` without relying on `PATH` or symlinks; keep `/usr/local/bin` symlinks purely as ergonomic interactive/CLI entrypoints (and ensure symlinked Python console scripts carry a pinned `#!/opt/lib/python3xx/bin/python3.xx` shebang).
+- **Systemd units, `httpd` configs, and RPM shebangs:** point directly to `/opt/lib/<pkg>/bin/...` without relying on `PATH` or symlinks; keep `/usr/local/bin` symlinks purely as ergonomic interactive/CLI entrypoints (and ensure symlinked Python/Perl scripts carry a pinned `#!/opt/lib/python3xx/bin/python3.xx` or `#!/opt/lib/perl5/bin/perl` shebang). Isolated `perl-cs-<Dist>` module CLIs symlink into `/usr/local/bin` by default via `perl_symlink_bins=1` in `perl-common.inc` (disable per build with `--define 'perl_symlink_bins 0'`).
 - Why symlinks instead of shell stubs: no extra `exec`, and `argv[0]`, `sys.executable`, `pyvenv.cfg`, signal handling, and `ps` output all work accurately.
 
 ### 5.4 RPM Metadata & `%check` Isolation Guard (`pkg-checkiso.sh`)
@@ -197,6 +197,47 @@ Because `pip install` defaults to downloading prebuilt `manylinux` wheels (which
    - Confirm `DT_RPATH` points to `/opt/lib/<dep>/lib64` (no `DT_RUNPATH` if transitive `/opt/lib` deps are needed, no build-dir RPATHs).
    - Confirm `ldd` resolves `libssl-awslc.so.1` / `libcrypto-awslc.so.1` (or `libssl41.so` / `libcrypto41.so` under `openssl-cs`), `libcurl.so.4`, `libldap.so.2`, `libxml2.so.16`, `libpq.so.5`, etc. from `/opt/lib/` rather than `/lib64/` or bundled wheel `.libs/` directories.
    - This guarantees `mod_wsgi` (inside `httpd`) and standalone Python processes never mix vendored/OS TLS or OpenLDAP libraries with `/opt/lib`.
+
+### 5.6 Package Placement Policy (Isolate vs `/usr` Consumer)
+
+> **Guiding rule:**
+> 1. **Libraries & headers only** (`<pkg>-cs`, `<pkg>-cs-libs`, `<pkg>-cs-devel`) → isolate under `/opt/lib/<pkg>/{lib64,include}` with zero `/usr` or `/etc` files, side-by-side with OS (zero conflict).
+> 2. **Daemon / CLI (and daemon-bound plugins)** → keep standard OS names and paths (`/usr`, `/etc`, systemd) and **replace** the OS package cleanly (linking isolated deps strictly via `DT_RPATH`, no `/etc/ld.so.conf.d`).
+> *(Language ecosystems — PHP and Python — are the intentional dual-mode exception because they are application runtimes that do not replace core OS libraries or daemons; Python is additionally strictly versioned so even `/usr` installs never conflict with OS Python. Perl — `perl-cs` and all Perl modules — is **mandatory isolated** by design and must never replace OS Perl modules.)*
+
+Do **not** isolate consumers/daemons under `/opt/lib` when they cannot coexist with their OS equivalents (systemd units, `/etc/*`, standard `/usr/bin/*` entrypoints). Instead, classify every custom `.xg` spec into one of the buckets below:
+
+| Bucket | Install Prefix | Links `/opt/lib` via `DT_RPATH`? | RPM Metadata / Guard Rules | Examples |
+| --- | --- | --- | --- | --- |
+| **Pure consumer** (daemons, CLIs; no shared lib used by others) | `/usr` | **Yes** (`use_iso_deps 1`) | `is_library 0`, `iso_check_libdir %{nil}`, no `__provides_exclude_from`; exclude **only** `-cs` dep SONAMEs in `__requires_exclude` | `nginx`, `haproxy`, `memcached`, `git` |
+| **Shared library** (consumed by multiple specs or must coexist with OS `lib*.so`) | `/opt/lib/<pkg>` (`-cs` suffix, **mandatory isolated** — no `%bcond_with isolated`) | **Yes** (when it has `-cs` deps) | `is_library 1`, `iso_check_libdir %{buildroot}%{_libdir}`, `__provides_exclude_from ^%{srcprefix}/.*$`, exclude own + dep SONAMEs in `__requires_exclude`, no `%ldconfig_scriptlets`; emits single `<name>-cs-*.src.rpm` | `zlib-ng-cs`, `uriparser-cs`, `lizard-cs`, `gpgme-cs` (+ `gpgmepp-cs`), `poppler-cs`, `freetds-cs` |
+| **Core isolated runtime** (must never overwrite OS runtime) | `/opt/lib/<pkg>` (`-cs` suffix, **mandatory isolated**) | **Yes** | Same as shared library; emits single `<name>-cs-*.src.rpm` | `perl-cs` (+ all `perl-cs-<Dist>` modules), `curl-cs`, `openssl-cs`, `aws-lc`, `apr-cs`, `apr-util-cs` |
+| **Language ecosystem** (runtime + modules intentionally run side-by-side with OS) | `/usr` (default) or `/opt/lib/<rt>` (`--with isolated`) | **Yes** (when linking `-cs` deps) | **Dual-mode (`%bcond_with isolated`)**: OS pass uses `-ba` (single non-`-cs` `.src.rpm`), isolated pass uses `-bb` (binary `-cs` RPMs only) | `php86` + 48 PHP extensions, `pythonXXX-<pkg>` modules |
+| **Hybrid** (ships both a `.so` and CLI tools) | Depends on decision test below | **Yes** | Match whichever bucket the decision test selects | `createrepo_c` → `/usr` consumer; `gpgme` / `poppler` → `-cs` isolated |
+| **Split daemon/CLI + isolated libs** (daemon/config/CLI/plugins replace OS package; isolated `-cs-libs` / `-cs-devel` live under `/opt/lib/<pkg>/{lib64,include}`) | `/usr` + `/etc` for daemon/CLI/plugins; `/opt/lib/<pkg>/{lib64,include}` for `.so`/headers (`<pkg>-cs-libs`, `<pkg>-cs-devel`) | **Yes** (pure `DT_RPATH`, **no** `/etc/ld.so.conf.d`) | Set `--libdir=%{srcbase}/<pkg>/%{_lib}` and `--includedir=%{srcbase}/<pkg>/include`, add `-Wl,-rpath,%{srcbase}/<pkg>/%{_lib}` to `LDFLAGS`, split `-cs-libs` and `-cs-devel` subpackages with zero `/etc` or `/usr` files, exclude `^%{srcbase}/<pkg>/%{_lib}/.*$` from `__provides_exclude_from`, exclude own `.so` from `__requires_exclude`, drop `ld.so.conf.d`/`ldconfig`, run `%iso_check_elf` with `--preload-dir` | `freeradius` |
+
+#### Mandatory Isolation vs Dual-Mode Policy (`1 spec = 1 .src.rpm`)
+- **C/C++ shared libraries and core runtimes are always mandatory isolated** (no `%bcond_with isolated` toggle). We never want an accidental `rpmbuild -ba SPECS/<lib>-xg.spec` to overwrite `/usr/lib64/*.so` on EL8/EL9/EL10. Removing `%bcond_with isolated` eliminates dead OS-mode `%else` branches and ensures `rpmbuild -ba` natively produces a single `<name>-cs-*.src.rpm` alongside the `-cs` binary RPMs.
+- **Language ecosystems (PHP, Python) remain dual-mode** (`%bcond_with isolated` via `php-common.inc`, `python-common.inc`) because both OS (`/usr`) and isolated (`/opt/lib/*`) stacks are intentionally built and run side-by-side (and Python is strictly versioned). To preserve the **1 spec = 1 `.src.rpm`** rule, build the OS pass with `rpmbuild -ba --without isolated` (emits the single non-`-cs` `.src.rpm`) and the isolated pass with `rpmbuild -bb --with isolated` (binary `-cs` RPMs only). Perl (`perl-cs` + all `perl-cs-<Dist>` modules) is **mandatory isolated** and must never replace OS Perl modules.
+- **Mandatory-isolated template:** New C/C++ library specs start from [pkg-c-isolation-template-xg.spec](./SPECS/pkg-c-isolation-template-xg.spec), which has no `%bcond_with isolated`.
+
+#### Split Daemon / CLI + Isolated Libs Pattern (Reference: `freeradius-xg.spec`)
+Use this pattern when a **daemon or CLI** belongs in `/usr`, `/etc`, and systemd (only one instance runs on the host), while its **shared libraries and loadable plugins** must stay isolated with zero OS linker impact:
+1. **Isolate `--libdir` and `--includedir`, split `-cs-libs` / `-cs-devel`:** Point `--libdir` to `%{srcbase}/<pkg>/%{_lib}` and `--includedir` to `%{srcbase}/<pkg>/include` (e.g. `/opt/lib/freeradius/{lib64,include}`), and package them in `<pkg>-cs-libs` and `<pkg>-cs-devel` (with zero `/etc`, `/usr/include`, or `/usr/lib64` files so they coexist side-by-side with OS packages). Keep `%{_sbindir}`, `%{_bindir}`, `%{_sysconfdir}`, systemd units, `/var/log/*`, and daemon `rlm_*` plugins in the main `<pkg>` / `<pkg>-<mod>` packages.
+2. **Pure `DT_RPATH` — no `/etc/ld.so.conf.d`:** Prepend `-Wl,-rpath,%{srcbase}/<pkg>/%{_lib}` to `LDFLAGS` after `%iso_setup_env`, remove any `/etc/ld.so.conf.d/*.conf` file, and omit `ldconfig`. Nothing outside the package can accidentally load its `.so` files.
+3. **Contain RPM Provides/Requires:** Set `%global __provides_exclude_from ^%{srcbase}/<pkg>/%{_lib}/.*$` and add the package's own private `.so` regex (e.g. `libfreeradius-.*\.so.*`) to `__requires_exclude` so companion subpackages (e.g. `freeradius-utils`) rely on `Requires: <pkg> = %{version}-%{release}` rather than unprovided SONAMEs.
+4. **Verify with `%iso_check_elf`:** Set `iso_check_libdir %{nil}` and `iso_preload_dir %{buildroot}%{srcbase}/<pkg>/%{_lib}`. Because all `.so` libraries now live under `%{srcbase}`, no `--no-allow-rpath` exception is needed.
+5. **Process-boundary caveat (TLS):** Isolating `.so` paths eliminates filesystem and `ld.so.conf` impact, **not** runtime co-residency inside a single process. If the daemon loads OS-runtime plugins (e.g. `rlm_python3` → OS `python3.13`, `rlm_perl` → OS `libperl`) that pull OS OpenSSL (`OPENSSL_3.0.0` / `OPENSSL_1_1_0`) into the same process as `openssl-cs` (`OPENSSL_4.0.0`), either leave those plugins unloaded, build with `--define 'crypto_lib openssl'`, or link them against the isolated runtime (`python3XX-cs` / `perl-cs`).
+
+#### Decision Test for Hybrid Packages
+Ask one question: **“Does any OS package link this package’s `.so` or need an older SONAME / ABI to coexist with it?”**
+
+- **No** (only its own CLI or your `.xg` stack calls it) → Treat as a **`/usr` consumer** linking `-cs` deps via `DT_RPATH`.
+  - Keep `%ldconfig_scriptlets` on the `-libs` subpackage and leave the package's own `.so` in normal RPM Provides/Requires (exclude **only** the `-cs` dependencies in `__requires_exclude`).
+  - Example: `createrepo_c` — nothing outside `createrepo_c` links `libcreaterepo_c.so.1` (`repoview-cs` invokes the CLI), so installing in `/usr` avoids `/opt/lib/createrepo_c/bin` `PATH` friction while still linking `curl-cs`, `sqlite-cs`, `aws-lc`, `glib2-cs`, `libxml2-cs`, `xz-cs`, `libzstd-cs`, and `rpm-cs`.
+- **Yes** (OS packages link it, or an OS subpackage/version mismatch exists) → Isolate the **entire package** (library + companion CLIs) under `/opt/lib/<pkg>` (`-cs` suffix, `--with isolated`) so its CLIs use its own `.so` via `DT_RPATH` and never collide with `/usr/bin/*` or `/usr/lib64/*.so`.
+  - Examples: `gpgme-cs` (+ `gpgmepp-cs`) protects EL9's OS `gpgme` stack used by system tooling; `poppler-cs` (`26.12.0`, built without X11/glib on EL9) avoids colliding with OS `poppler-glib-21.01.0`.
+  - **Language bindings** (e.g. Python/Perl wrappers): either keep them OS-mode only (as in `gpgme-xg.spec` `--without python` when isolated) or install them into the target runtime's `site-packages`/`vendor_perl` with `DT_RPATH` pointing to `/opt/lib/<pkg>/lib64`.
 
 ---
 

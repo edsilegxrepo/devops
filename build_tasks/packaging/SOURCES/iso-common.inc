@@ -55,6 +55,10 @@
 # Prevent RPM 4.19+ (RHEL 10) libsymlink.attr from turning isolated lib*.so symlinks into unprovided SONAME Requires
 %global __libsymlink_exclude_path %{?__libsymlink_exclude_path:%{__libsymlink_exclude_path}|}^%{srcbase}/.*$
 
+# Prevent RHEL 10 perlcompat.attr from matching every file as ^(|||)/.+ and emitting empty
+# perl(:MODULE_COMPAT_) Requires on isolated *.so files when perl macros are undefined
+%global __perlcompat_exclude_path %{?__perlcompat_exclude_path:%{__perlcompat_exclude_path}|}^%{srcbase}/.*$
+
 # ------------------------------------------------------------------------------
 # 2. Overridable Feature & Dependency Toggles
 # ------------------------------------------------------------------------------

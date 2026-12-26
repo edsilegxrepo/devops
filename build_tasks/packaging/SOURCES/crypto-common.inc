@@ -39,7 +39,8 @@
 %global crypto_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+
 %global crypto_check_stems      libssl libcrypto
 %global crypto_soname_regex     %{nil}
-%elif "%{crypto_lib}" == "openssl"
+%else
+%if "%{crypto_lib}" == "openssl"
 %global crypto_dep              %{nil}
 %global crypto_soname           %{nil}
 %global crypto_pc               openssl
@@ -51,7 +52,8 @@
 %global crypto_forbidden_needed %{nil}
 %global crypto_check_stems      %{nil}
 %global crypto_soname_regex     %{nil}
-%elif "%{crypto_lib}" == "openssl-cs"
+%else
+%if "%{crypto_lib}" == "openssl-cs"
 %global crypto_dep              openssl
 %{!?crypto_soname:%global crypto_soname 41}
 %{!?crypto_pc:%global crypto_pc openssl%{crypto_soname}}
@@ -65,6 +67,8 @@
 %global crypto_soname_regex     lib(ssl|crypto)%{crypto_soname}
 %else
 %{error:Unsupported crypto_lib '%{crypto_lib}' (expected aws-lc, openssl, or openssl-cs)}
+%endif
+%endif
 %endif
 
 %define crypto_buildrequires \
