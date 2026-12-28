@@ -208,6 +208,20 @@ if [ "$1" = "build-openssl" ]; then
   trap 'rm -rf -- "${_ossl_work}"' EXIT
   cp -a "${_src_real}" "${_ossl_work}/src"
   SELF="$(readlink -f "$0")"
+  # Prefer isolated perl-cs (/opt/lib/perl5/bin/perl) when available.
+  _ossl_perl="${PERL:-}"
+  if [ -z "$_ossl_perl" ]; then
+    if [ -x "/opt/lib/perl5/bin/perl" ]; then
+      _ossl_perl="/opt/lib/perl5/bin/perl"
+    else
+      _ossl_perl="$(command -v perl || true)"
+    fi
+  fi
+  [ -n "$_ossl_perl" ] && [ -x "$_ossl_perl" ] || {
+    echo "ERROR: perl not found for OpenSSL Configure (install perl-cs or perl-interpreter)!" >&2
+    exit 1
+  }
+  _ossl_perl_dir="$(dirname "$_ossl_perl")"
   if [[ "$OSSL_TARGET" == *windows* ]] || [[ "$OSSL_TARGET" == *mingw* ]]; then
     _win_arch="${OSSL_TARGET%%-*}"
     case "$_win_arch" in
@@ -222,14 +236,16 @@ if [ "$1" = "build-openssl" ]; then
     (
       cd "${_ossl_work}/src"
       unset CC AR RANLIB CFLAGS LDFLAGS
+      PATH="${_ossl_perl_dir}:${PATH}" \
+      PERL="${_ossl_perl}" \
       ./Configure "${_ossl_cfg_target}" \
         --cross-compile-prefix="${_win_prefix}-" \
         --prefix="${_inst_real}" \
         --libdir=lib \
         no-shared no-tests no-dso no-engine no-async no-zlib \
         "$@"
-      make -j"$(nproc)" build_libs
-      make install_dev
+      PATH="${_ossl_perl_dir}:${PATH}" make -j"$(nproc)" build_libs
+      PATH="${_ossl_perl_dir}:${PATH}" make install_dev
     )
   else
     if [ -z "$ZIG_BIN" ]; then
@@ -254,6 +270,8 @@ EOF_RL
     chmod 0755 "${_wrap}/cc" "${_wrap}/ar" "${_wrap}/ranlib"
     (
       cd "${_ossl_work}/src"
+      PATH="${_ossl_perl_dir}:${PATH}" \
+      PERL="${_ossl_perl}" \
       CC="${_wrap}/cc" \
       AR="${_wrap}/ar" \
       RANLIB="${_wrap}/ranlib" \
@@ -264,8 +282,8 @@ EOF_RL
         --libdir=lib \
         no-shared no-tests no-dso no-engine no-async no-zlib \
         "$@"
-      make -j"$(nproc)" build_libs
-      make install_dev
+      PATH="${_ossl_perl_dir}:${PATH}" make -j"$(nproc)" build_libs
+      PATH="${_ossl_perl_dir}:${PATH}" make install_dev
     )
   fi
   exit 0

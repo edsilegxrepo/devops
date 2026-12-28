@@ -50,6 +50,12 @@
 %global has_cargo_machete %(command -v cargo-machete >/dev/null 2>&1 && echo 1 || echo 0)
 %global has_cargo_nextest %(command -v cargo-nextest >/dev/null 2>&1 && echo 1 || echo 0)
 %global has_cargo_bloat   %(command -v cargo-bloat >/dev/null 2>&1 && echo 1 || echo 0)
+%global has_sccache       %(command -v sccache >/dev/null 2>&1 && echo 1 || echo 0)
+
+# Optional sccache configuration (auto-enabled when sccache is in PATH and cache dir is writable)
+%{!?enable_sccache:%global enable_sccache         1}
+%{!?sccache_dir:%global sccache_dir               %{xg_cache_base}/rust/sccache}
+%{!?sccache_cache_size:%global sccache_cache_size 5G}
 
 # ------------------------------------------------------------------------------
 # 2. Compiler Flag Policy, Target Triples & Preflight Guards
@@ -80,10 +86,32 @@
 # ------------------------------------------------------------------------------
 # 3. Build, Security Audit, Static Analysis & Testsuite Macros
 # ------------------------------------------------------------------------------
+# Enable sccache for rustc when installed, enabled, and cache dir is writable.
+# Guards against stale RUSTC_WRAPPER=sccache (e.g. from /opt/scripts/rust_env.sh) when sccache is absent.
+%define rust_enable_sccache \
+if [ "%{enable_sccache}" = "1" ] && [ "%{has_sccache}" = "1" ]; then \
+  if [ -z "${RUSTC_WRAPPER:-}" ] || [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then \
+    _scc_dir="${SCCACHE_DIR:-%{sccache_dir}}" \
+    if mkdir -p "${_scc_dir}" 2>/dev/null && [ -w "${_scc_dir}" ]; then \
+      export RUSTC_WRAPPER="sccache" \
+      export SCCACHE_DIR="${_scc_dir}" \
+      export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-%{sccache_cache_size}}" \
+      echo "==> sccache enabled (dir: ${SCCACHE_DIR}, max: ${SCCACHE_CACHE_SIZE})" \
+    elif [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then \
+      echo "NOTICE: sccache dir '${_scc_dir}' not writable; unsetting RUSTC_WRAPPER=sccache" >&2 \
+      unset RUSTC_WRAPPER \
+    fi \
+  fi \
+elif [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then \
+  echo "NOTICE: sccache unavailable or disabled; unsetting RUSTC_WRAPPER=sccache" >&2 \
+  unset RUSTC_WRAPPER \
+fi
+
 # Compile target binary (usage: %%rust_build_target linux | %%rust_build_target windows)
 %define rust_build_target() \
 _rs_target_os="%{1}" \
 mkdir -p bin \
+%rust_enable_sccache \
 export RUSTFLAGS="%{rustflags_core}" \
 if [ "${_rs_target_os}" = "windows" ]; then \
   _rs_triple="%{rust_target_win}" \
@@ -167,7 +195,8 @@ if [ -n "${_rec_sqlib}" ]; then \
   export SQLITE3_STATIC=1 \
   export SQLITE3_NO_PKG_CONFIG=1 \
 fi \
-export RUSTFLAGS="${_rec_rf}"
+export RUSTFLAGS="${_rec_rf}"; \
+%rust_enable_sccache
 
 # Static code, unused dependency, and binary footprint checks (opt-in via --with lint)
 # Override per-crate features via CARGO_FEATURES env var (defaults to %%{cargo_features}).

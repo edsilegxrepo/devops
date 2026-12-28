@@ -22,6 +22,7 @@
 %{!?iso_perl_bin:%global iso_perl_bin %{iso_perl_prefix}/bin/perl}
 %{!?iso_java_home:%global iso_java_home /u01/java/jdk110}
 %{!?iso_node_base:%global iso_node_base /u01/node}
+%{!?xg_cache_base:%global xg_cache_base %(printf '%s' "${TEMP:-${TMPDIR:-/tmp}}/cache")}
 
 # Default hardening + DT_RPATH linker flags (prevents DT_RUNPATH drift)
 %{!?iso_ld_hardening:%global iso_ld_hardening -Wl,-z,relro -Wl,-z,now -Wl,--disable-new-dtags}

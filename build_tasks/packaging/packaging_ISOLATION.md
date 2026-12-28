@@ -18,9 +18,13 @@
   - [6.5 RPM Metadata & `%check` Isolation Guard (`pkg-checkiso.sh`)](#65-rpm-metadata--check-isolation-guard-pkg-checkisosh)
   - [6.6 `pip` Binary Module Isolation Design](#66-pip-binary-module-isolation-design)
 - [7. Operational Considerations & Rebuild DAG](#7-operational-considerations--rebuild-dag)
-- [8. `aws-lc` Compatibility Watch-Outs & Escape Hatches](#8-aws-lc-compatibility-watch-outs--escape-hatches)
-- [9. Open Items & Cleanup Backlog](#9-open-items--cleanup-backlog)
-- [10. Related Helpers & Documentation](#10-related-helpers--documentation)
+- [8. Host Bootstrap, Rebuild Orchestration & Integrity Auditing](#8-host-bootstrap-rebuild-orchestration--integrity-auditing)
+  - [8.1 `bootstrap/install.sh` (One-Time Host Setup)](#81-bootstrapinstallsh-one-time-host-setup)
+  - [8.2 `bootstrap/rebuild-stack.sh` (Dependency-Ordered Rebuilds)](#82-bootstraprebuild-stacksh-dependency-ordered-rebuilds)
+  - [8.3 `control/build_integrity_checks.py` (Fleet & Module Auditing)](#83-controlbuild_integrity_checkspy-fleet--module-auditing)
+- [9. `aws-lc` Compatibility Watch-Outs & Escape Hatches](#9-aws-lc-compatibility-watch-outs--escape-hatches)
+- [10. Open Items & Cleanup Backlog](#10-open-items--cleanup-backlog)
+- [11. Related Helpers & Documentation](#11-related-helpers--documentation)
 
 ---
 
@@ -205,7 +209,7 @@ Live audit snapshot from `cs-main-vm110` (`AlmaLinux release 9.9`):
 | :--- | :--- |
 | `/opt/lib` directories | **151** |
 | Specs under `/usr/src/redhat/SPECS/` | **231** (**210** migrated to `TEMPLATE` includes via `%{_xg_tpl_src}`; **21** legacy unconverted) |
-| `rebuild-stack.sh` steps | **212** steps across **19 tiers** (`tier0`–`tier9`, `mongo*`, `apps`, `php-core`, `post-php`, `php-l1`–`l4`) |
+| `rebuild-stack.sh` steps | **284** steps across **19 tiers** (`tier0`–`tier9`, `mongo*`, `apps`, `php-core`, `post-php`, `php-l1`–`l4`) |
 | `/etc/ld.so.conf.d/` entries for `/opt/lib` | **0** *(clean)* |
 | `DT_RPATH` vs `DT_RUNPATH` tags in `/opt/lib` | **767 `DT_RPATH`** / **2 `DT_RUNPATH`** *(2 leaks to remediate — see Section 9)* |
 | `php86-cs*` RPMs installed | **85** |
@@ -288,7 +292,7 @@ Even when a library's own ELF is clean, stale build metadata can leak OS librari
 
 - **Trust store:** `/opt/lib/curl` uses `--with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt`. Verify equivalent wiring for `aws-lc`, Python (`SSL_CERT_FILE` / `certifi`), and PHP (`openssl.cafile` / `curl.cainfo`).
 - **Crypto policies:** `/etc/crypto-policies/` does **not** govern `aws-lc`; manage TLS versions and ciphers explicitly in `nginx`, `haproxy`, `httpd`, and runtime configs.
-- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**212 steps / 19 tiers**).
+- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**284 steps / 19 tiers**).
 
 ```mermaid
 flowchart LR
@@ -299,11 +303,108 @@ flowchart LR
     T4 --> T5["Runtimes & Apps\nperl5 (5.44), python313+,\nphp-core + php-l1..l4 (85 RPMs),\nnginx, haproxy, freeradius, httpd"]
 ```
 
-*(Note: `rebuild-stack.sh` orders the full 212 steps across `tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
+*(Note: `rebuild-stack.sh` orders the full 284 steps across `tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
 
 ---
 
-## 8. `aws-lc` Compatibility Watch-Outs & Escape Hatches
+## 8. Host Bootstrap, Rebuild Orchestration & Integrity Auditing
+
+Three operational tools under `TEMPLATE/SOURCES/` manage build-host setup, dependency-ordered rebuilds, and post-build/fleet verification.
+
+### 8.1 `bootstrap/install.sh` (One-Time Host Setup)
+
+Path: [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh)
+
+Installs `macros.cs-template` to `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, and `%{_xg_tpl_spec}`), removes any stale `/etc/rpm/includes/macros-cs.inc`, and warns if files under `/etc/rpm/includes/` still reference it. Default mode makes **no network calls** (safe for offline hosts).
+
+| Option | Behavior |
+| :--- | :--- |
+| *(none)* | Installs `/etc/rpm/macros.cs-template` and checks whether `sccache` is present (prints a `NOTE` if absent). |
+| `--with-sccache` | Downloads the latest `mozilla/sccache` static musl binary (`x86_64` or `aarch64`) into `/usr/local/bin/sccache` (skipped if already installed). |
+| `-h`, `--help` | Prints usage and exits. |
+
+```bash
+# Offline-safe host prerequisite setup
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+
+# Host setup + install latest static musl sccache into /usr/local/bin/sccache
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh --with-sccache
+```
+
+### 8.2 `bootstrap/rebuild-stack.sh` (Dependency-Ordered Rebuilds)
+
+Path: [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh)
+
+Orchestrates **284 ordered steps** across 19 tiers (`tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, `php-l1`–`php-l4`). Uses timestamp markers to install only the RPMs built by each step, logs per-spec output to `${LOG_DIR:-/tmp/xg-rebuild-logs}`, and automatically runs `build_integrity_checks.py --module <srpm> --fail-on high` after each install by default (skipping `mongo-boot` and OS `--without isolated` PHP passes).
+
+| Option | Behavior |
+| :--- | :--- |
+| `--list` | Print ordered steps and exit. |
+| `--dry-run` | Print exact `rpmbuild`, `sudo rpm -Uvh`, and integrity-check commands without building. |
+| `--scope <name>` | Limit to `all` (default), `libs`, `php`, `perl`, or `modified`. |
+| `--only <spec>` | Build, install, and verify a single spec (e.g. `sequoia-xg.spec`). |
+| `--from <spec>` | Resume the ordered plan starting at `<spec>` (printed automatically on failure). |
+| `--no-install` | Build RPMs only; skip `sudo rpm -Uvh` and post-install integrity checks. |
+| `--no-check` | Skip the automatic post-install `build_integrity_checks.py` run. |
+| `--check-fail-on <sev>` | Override post-install check failure threshold: `critical`, `high` (default), `medium`, `low`, or `none`. |
+
+```bash
+# Inspect full plan or step count
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --list
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --dry-run
+
+# Build, install, and audit a single spec
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --only sequoia-xg.spec
+
+# Build-only without installing (useful for dry testing specs)
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --only redis-xg.spec --no-install
+
+# Resume after fixing a failure at a specific spec with stricter checks
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --from curl-xg.spec --check-fail-on medium
+
+# Rebuild only one ecosystem
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --scope perl
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh --scope php
+```
+
+### 8.3 `control/build_integrity_checks.py` (Fleet & Module Auditing)
+
+Path: [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py)  
+Allowlist: [`SOURCES/control/allowlist.json`](./SOURCES/control/allowlist.json)
+
+Read-only Python 3.13+ auditor verifying `/opt/lib` ELFs (immutable `DT_RPATH`, absent `DT_RUNPATH`, zero OS leaks, zero unresolved libs), RPM specs, `rebuild-stack.sh` DAG coverage, and `TEMPLATE` hygiene (no obsolete helper copies in `TOPDIR/SOURCES`). `$JAVA_HOME` and `$ORACLE_HOME` are automatically whitelisted as immutable `DT_RPATH` prefixes when set.
+
+| Option | Behavior |
+| :--- | :--- |
+| `--scope <scope>` | `all` (default), `live`, `specs`, `dag`, `template`, or `module` (auto-selected when `--module` is passed). |
+| `--module <name>` | Focused post-build audit on a single module/SRPM (e.g. `redis`, `uwsgi`, `freeradius`). |
+| `--show-deps` | In `--module` mode, list non-base `DT_NEEDED` resolved paths and `RPATH`/`RUNPATH` per ELF. |
+| `--only-pkg <substr>` | Filter `live`/`specs` checks to targets matching a substring. |
+| `--format <fmt>` | Output format: `text` (default), `json`, or `markdown`. |
+| `--fail-on <sev>` | Minimum active severity triggering exit code `1`: `critical`, `high` (default), `medium`, `low`, or `none`. |
+| `--no-allowlist` / `--show-allowlisted` | Ignore `allowlist.json` or print allowlisted entries in text mode. |
+| `--allow-rpath-prefix <dir>` | Add an extra whitelisted immutable `DT_RPATH` prefix (repeatable). |
+| `--workers <N>` | Override worker parallelism. |
+
+```bash
+# Audit template hygiene and rebuild-stack.sh DAG coverage
+python3.13 /usr/src/packages/TEMPLATE/SOURCES/control/build_integrity_checks.py --scope template --scope dag
+
+# Focused post-build check on one module with full DT_NEEDED / RPATH resolution
+python3.13 /usr/src/packages/TEMPLATE/SOURCES/control/build_integrity_checks.py --module redis --show-deps
+
+# Check live /opt/lib binaries matching a substring (ignoring allowlist)
+python3.13 /usr/src/packages/TEMPLATE/SOURCES/control/build_integrity_checks.py --scope live --only-pkg curl --no-allowlist
+
+# Full fleet audit exported as JSON (fail on medium or higher)
+python3.13 /usr/src/packages/TEMPLATE/SOURCES/control/build_integrity_checks.py --scope all --format json --fail-on medium
+```
+
+> **Allowlist discipline:** keep [`allowlist.json`](./SOURCES/control/allowlist.json) minimal and documented with a concrete `reason` on each entry. Remove entries immediately once the underlying spec/binary is fixed or retired.
+
+---
+
+## 9. `aws-lc` Compatibility Watch-Outs & Escape Hatches
 
 | Ecosystem | Smooth on `aws-lc` | Watch-Outs / Escape Hatch |
 | :--- | :--- | :--- |
@@ -316,7 +417,7 @@ General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish,
 
 ---
 
-## 9. Open Items & Cleanup Backlog
+## 10. Open Items & Cleanup Backlog
 
 | # | Item | Verified Evidence & Action |
 | :-: | :--- | :--- |
@@ -328,13 +429,13 @@ General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish,
 
 ---
 
-## 10. Related Helpers & Documentation
+## 11. Related Helpers & Documentation
 
 | File | Role |
 | :--- | :--- |
-| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`macros.cs-template` → `/etc/rpm/macros.cs-template`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references) |
-| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 212-step / 19-tier rebuild & install orchestrator |
-| [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py) | Read-only Python 3.13+ fleet auditor (`--scope live\|specs\|dag\|template\|all`, `--format text\|json\|markdown`, `--fail-on`) |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`macros.cs-template` → `/etc/rpm/macros.cs-template`; optional `--with-sccache`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references) |
+| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 284-step / 19-tier rebuild & install orchestrator with automatic post-install integrity checks (`--no-check` to skip) |
+| [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py) | Read-only Python 3.13+ fleet auditor (`--scope live\|specs\|dag\|template\|module\|all`, `--module --show-deps`, `--format text\|json\|markdown`, `--fail-on`) |
 | [`SOURCES/control/allowlist.json`](./SOURCES/control/allowlist.json) | Explicit documented exception list for `build_integrity_checks.py` |
 | [`SOURCES/macros-cs.inc`](./SOURCES/macros-cs.inc) | Base isolation macros (`_suffix`, `srcbase`, `with_symlink`, `iso_ld_hardening`) and shared deferred `%{xg_enable_dts}` helper |
 | [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Shared C/C++ isolation directives, `QA_RPATHS=0x0002`, `__os_install_post`, and `%iso_*` lifecycle macros |

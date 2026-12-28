@@ -151,12 +151,16 @@ export GOPROXY="%{go_proxy}"
 
 %if %{with update_deps}
 %if %{with testsuite}
+%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
 (export GOOS=linux; %{go_update_tree_tests})
+%endif
 %if %{enable_windows} && %{with windows}
 (export GOOS=windows; %{go_update_tree_tests})
 %endif
 %else
+%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
 (export GOOS=linux; %{go_update_tree})
+%endif
 %if %{enable_windows} && %{with windows}
 (export GOOS=windows; %{go_update_tree})
 %endif
@@ -167,8 +171,10 @@ export GOPROXY="%{go_proxy}"
 %go_security_audit
 %endif
 
+%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
 %go_build_target linux
 %pkg_stage_completions
+%endif
 
 %if %{enable_windows} && %{with windows}
 %go_build_target windows

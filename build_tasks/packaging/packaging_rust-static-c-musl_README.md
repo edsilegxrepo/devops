@@ -33,11 +33,13 @@ This guide documents the battle-tested methodology used by [`sequoia-xg.spec`](.
 |                                     RPM BUILD ROOT                                      |
 |                                                                                         |
 |  1. Host Prerequisites (once per build host):                                           |
-|     +-- SOURCES/bootstrap/install.sh -> /etc/rpm/macros.cs-template                     |
+|     +-- SOURCES/bootstrap/install.sh [--with-sccache] -> /etc/rpm/macros.cs-template      |
+|     |     (optional --with-sccache installs static sccache to /usr/local/bin/sccache)   |
 |     +-- rustc + x86_64-unknown-linux-musl stdlib (+ x86_64-pc-windows-gnu for Windows)  |
 |     +-- zig 0.17+ (Linux musl cc/ar/ranlib/linker + Windows SQLite amalgamation)        |
 |     +-- x86_64-w64-mingw32-* (MinGW GCC 15+ for Windows OpenSSL & Rust linking)         |
-|     +-- Optional tools: capnproto, dpkg, lintian, zip, unix2dos                         |
+|     +-- Isolated build tools: perl-cs (/opt/lib/perl5/bin/perl), xz-cs, file-cs         |
+|     +-- Optional tools: capnproto, dpkg, lintian, zip, unix2dos, sccache                |
 |                                                                                         |
 |  2. Linux Target Pass (gated by rpm || archive || deb):                                 |
 |     +-- OpenSSL -> zig-musl.sh build-openssl %{_arch}-linux-musl <src> <prefix>         |
@@ -104,7 +106,7 @@ Use the shared [`rust-toolchain.inc`](./SOURCES/rust-toolchain.inc) macro (invok
 ### 3.4 Use `zig-musl.sh build-openssl` (Isolated Source Trees)
 OpenSSL's `./Configure` generates in-tree headers (`crypto/buildinf.h`, `include/openssl/configuration.h`) and `configdata.pm`. Running `./Configure mingw64` after a Linux build in the same directory contaminates headers or fails.
 
-Use [`zig-musl.sh build-openssl`](./SOURCES/zig-musl.sh), which automatically copies a clean/unconfigured `<openssl_src_dir>` into a temporary directory (cleaned via `trap`), guards Windows targets to `x86_64` (`mingw64`), and builds static `libcrypto.a`/`libssl.a`:
+Use [`zig-musl.sh build-openssl`](./SOURCES/zig-musl.sh), which automatically copies a clean/unconfigured `<openssl_src_dir>` into a temporary directory (cleaned via `trap`), prefers isolated `perl-cs` (`/opt/lib/perl5/bin/perl`, honoring `$PERL`), guards Windows targets to `x86_64` (`mingw64`), and builds static `libcrypto.a`/`libssl.a`:
 
 ```bash
 bash %{_xg_tpl_src}/zig-musl.sh build-openssl "${_target_triple}" "${_ossl_src}" "${_ossl_prefix}"
@@ -154,7 +156,8 @@ Measured on `sequoia-xg.spec` (OpenSSL 4.1.1 + SQLite 3.55.0 + 5 Rust crates / 7
 | **Gate Linux pass on output flags** | Saves ~7–8 min on Windows-only builds | Built into `pkg-rust-template-xg.spec`, `pkg-common.inc` (`%pkg_check_bins`), and `sequoia-xg.spec` via `%if %{with rpm} \|\| (%{enable_archive} && %{with archive}) \|\| (%{enable_deb} && %{with deb})`. |
 | **`--without update_deps`** | Reproducibility / offline safety | In local-cache environments, `cargo update` took only ~3s; not the main bottleneck. |
 | **`ccache`** | Minor (~1.5–2 min on repeat builds) | Caches C/ASM only (`OpenSSL`, `SQLite`) — **cannot cache `rustc`**. |
-| **`sccache`** (`RUSTC_WRAPPER=sccache`) | Major on repeat builds | Caches both `rustc` and C/C++ across clean `rpmbuild` runs (when installed). |
+| **`sccache`** (`RUSTC_WRAPPER=sccache`) | Major on repeat builds | Auto-enabled by `%rust_enable_sccache` in `rust-toolchain.inc` using `%{xg_cache_base}/rust/sccache` (`${TEMP:-${TMPDIR:-/tmp}}/cache` from `macros-cs.inc`, 5G cap). Install via `bootstrap/install.sh --with-sccache`. Unsets stale `RUSTC_WRAPPER=sccache` if absent. |
+| **`XZ_OPT="-T0"`** | Faster `.tar.xz` staging | Parallelizes `xz` compression across all CPU cores (paired with isolated `xz-cs` in `sequoia-xg.spec`). |
 
 ---
 
