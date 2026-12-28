@@ -965,6 +965,7 @@ done
 mkdir -p "$(dirname "$OUTPUT")"
 _deb_tmp="$(mktemp "${OUTPUT}.tmp.XXXXXX")"
 dpkg-deb --build --root-owner-group "${STAGING_DIR}" "$_deb_tmp"
+chmod 0644 "$_deb_tmp"
 mv -f -- "$_deb_tmp" "$OUTPUT"
 echo "==> Successfully created Debian package: $OUTPUT"
 
