@@ -7,8 +7,8 @@
 #
 # Usage (at top of spec, BEFORE Name/BuildRequires/Requires):
 #   # Optional (if XS module links /opt/lib C libraries):
-#   %%include %%{_sourcedir}/iso-common.inc
-#   %%include %%{_sourcedir}/perl-common.inc
+#   %%include %%{_xg_tpl_src}/iso-common.inc
+#   %%include %%{_xg_tpl_src}/perl-common.inc
 #
 # Exports:
 #   perl_pkg_prefix    'perl%%{_suffix}' ('perl-cs')
@@ -28,22 +28,19 @@
 #   %%perl_clean_buildroot     Safely removes %%{buildroot} (refuses critical system paths)
 #   %%perl_makefile_build ...  Runs Makefile.PL (INSTALLDIRS=vendor NO_PACKLIST=1) + %%make_build
 #   %%perl_makefile_install    Installs via pure_install DESTDIR=%%{buildroot} (redirecting vendor bin/script/man dirs) + pins Perl shebangs + symlinks CLIs to %%{_prefix_local}/bin (symlinks.files) + gzip mans + cleanup + _fixperms
-#   %%perl_strip_xs            Strips XS .so (and optional bin) + removes .la/.a via SOURCE98
+#   %%perl_strip_xs            Strips XS .so (and optional bin) + removes .la/.a via pkg-isostrip.sh
 #   %%perl_check_load Mod      Smoke-loads Perl module against %%{buildroot} vendor dirs
 # ==============================================================================
 
 %global _build_id_links none
 %global debug_package %{nil}
-%global __channel xg
-
-# iso-common.inc defines with_tests/with_docs as 0 when unset, which makes RPM's
-# %%{with tests}/%%{with docs} evaluate TRUE (definedness test); clear unless passed.
-%{!?_with_tests:%undefine with_tests}
-%{!?_with_docs:%undefine with_docs}
 
 # Ensure isolation base macros exist even for pure-Perl modules that do not
 # include iso-common.inc directly.
-%{!?srcbase:%include %{_sysconfdir}/rpm/includes/macros-cs.inc}
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
+%{xg_enable_dts}
 %include %{_sysconfdir}/rpm/includes/macros.perl%{_suffix}.inc
 
 # Fail fast if macros.perl-cs.inc did not populate perl_prefix/perl_bin
@@ -61,9 +58,10 @@
 %if %{!?iso_strip_elf:1}%{?iso_strip_elf:0}
 %global __brp_check_rpaths if [ -x /usr/lib/rpm/check-rpaths ]; then _rpath_log=$(mktemp); _rc=0; QA_RPATHS=0x0002 /usr/lib/rpm/check-rpaths 2>"$_rpath_log" || _rc=$?; grep -Ev "^WARNING 0002: .* contains an invalid rpath '%{srcbase}/" "$_rpath_log" >&2 || :; rm -f "$_rpath_log"; [ "$_rc" -eq 0 ]; fi
 %global __os_install_post \
-    /usr/lib/rpm/brp-compress %{perl_prefix}\
+    if [ -d "%{buildroot}%{perl_prefix}/share/man" ] || [ -d "%{buildroot}%{perl_prefix}/man" ]; then /usr/lib/rpm/brp-compress "%{perl_prefix}"; fi\
     /usr/lib/rpm/brp-strip /usr/bin/strip\
     /usr/lib/rpm/brp-strip-comment-note /usr/bin/strip /usr/bin/objdump\
+    %{?__brp_mangle_shebangs}\
     %{?__brp_check_rpaths}\
     %{nil}
 %global __libsymlink_exclude_path %{?__libsymlink_exclude_path:%{__libsymlink_exclude_path}|}^%{srcbase}/.*$
@@ -71,17 +69,23 @@
 %endif
 
 # Keep isolated Perl module provides/requires out of the global OS Perl namespace
-# while preserving any C-dep SONAME exclusions already in %%__requires_exclude.
-%if "%{?__provides_exclude_from}" != ""
-%global __provides_exclude_from %{__provides_exclude_from}|^%{perl_prefix}/.*$
-%else
-%global __provides_exclude_from ^%{perl_prefix}/.*$
-%endif
-%if "%{?__requires_exclude}" != ""
-%global __requires_exclude %{__requires_exclude}|^(perl|libperl).*
-%else
-%global __requires_exclude ^(perl|libperl).*
-%endif
+# while preserving any C-dep SONAME exclusions already in %%__requires_exclude
+# and avoiding duplicate entries on re-include.
+%{lua:
+  local bs = string.char(92)
+  local b2 = bs .. bs
+  local nl = string.char(10)
+  local function append_unique(macro_name, pat)
+    local cur = rpm.expand("%{?" .. macro_name .. "}")
+    if cur == "" then
+      print("%global " .. macro_name .. " " .. pat:gsub(bs, b2) .. nl)
+    elseif not cur:find(pat, 1, true) then
+      print("%global " .. macro_name .. " " .. cur:gsub(bs, b2) .. "|" .. pat:gsub(bs, b2) .. nl)
+    end
+  end
+  append_unique("__provides_exclude_from", "^" .. rpm.expand("%{perl_prefix}") .. "/.*$")
+  append_unique("__requires_exclude", "^(perl|libperl).*")
+}
 
 %define perl_buildrequires \
 BuildRequires: coreutils \
@@ -163,7 +167,7 @@ fi \
 %{nil}
 
 %define perl_strip_xs \
-bash %{SOURCE98} \\\
+bash %{_xg_tpl_src}/pkg-isostrip.sh \\\
   --extra-dir "%{buildroot}%{perl_vendorarch}/auto" \\\
 %if 0%{?has_bins} \
   --bindir "%{buildroot}%{perl_bin_dir}" \\\

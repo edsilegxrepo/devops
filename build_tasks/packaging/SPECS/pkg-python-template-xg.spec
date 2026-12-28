@@ -2,15 +2,17 @@
 # RPM Spec Template for EL8+ Python Packages (PEP 517 + Auto-Dependencies)
 # ==============================================================================
 #
+# PREREQUISITE (once per build host):
+#   /usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+#   (installs /etc/rpm/macros.cs-template defining %%{_xg_tpl_root} / %%{_xg_tpl_src})
+#
 # INSTRUCTIONS FOR CREATING A NEW PYTHON PACKAGE:
 #   TIP: To automate scaffolding, use TEMPLATE/SOURCES/pkg-make.sh:
 #        /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh --platform python --name <name> --version <ver> [options]
 #
 #   Manual Steps:
-#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#   1. Copy this template into SPECS/ (shared helpers load directly from /usr/src/packages/TEMPLATE/SOURCES/):
 #        cp /usr/src/packages/TEMPLATE/SPECS/pkg-python-template-xg.spec SPECS/python-<name>-xg.spec
-#        cp /usr/src/packages/TEMPLATE/SOURCES/{python-common.inc,pkg-pydeps.py,pkg-pybuild.sh,pkg-pyverify.sh} SOURCES/
-#        # (When using /opt/lib C isolation: also copy iso-common.inc, pkg-isostrip.sh, pkg-checkiso.sh)
 #   2. Set feature toggles below:
 #        py_isolated:          0 = /usr Python stack (pythonXXX, default);
 #                              1 = isolated /opt/lib/pythonXXX (pythonXXX-cs)
@@ -34,7 +36,7 @@
 #        rpmbuild --with isolated --define "pyver 3.15" -ba SPECS/python-<name>-xg.spec
 #        (Legacy single-prefix override if needed: --with isolated --define "pyver 3.15" --define "py_prefix /opt/lib/python3" --define "py_devel_pkg python-cs-devel")
 #   3. Multi-version sequential build:
-#        SOURCES/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.14
+#        %%{_xg_tpl_src}/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.14
 #   4. Crypto backend (when use_crypto = 1 and is_pure_python = 0):
 #        rpmbuild -ba SPECS/python-<name>-xg.spec                                           # aws-lc (default)
 #        rpmbuild -ba --define 'crypto_lib openssl' SPECS/python-<name>-xg.spec             # OS OpenSSL 3.5.x
@@ -50,22 +52,22 @@
 %bcond_without  auto_br
 %bcond_without  auto_req
 
-%include %{_sourcedir}/python-common.inc
+%include %{_xg_tpl_src}/python-common.inc
 
 # Feature toggles (overriding defaults in python-common.inc; preserve CLI --define overrides)
 %{!?py_owner:%global py_owner                root}
 %{!?py_group:%global py_group                root}
-%global is_pure_python       <is_pure_python>
-%global is_bundled_app       0
-%global use_cffi             <use_cffi>
-%global use_cython           <use_cython>
-%global use_rust             <use_rust>
-%global allow_isolated_build <allow_isolated_build>
-%global use_iso_deps         0
-%global use_crypto           0
-%global clean_c_sources      1
-%global is_global_default    0
-%global is_daemon            0
+%{!?is_pure_python:%global is_pure_python       <is_pure_python>}
+%{!?is_bundled_app:%global is_bundled_app       0}
+%{!?use_cffi:%global use_cffi                   <use_cffi>}
+%{!?use_cython:%global use_cython               <use_cython>}
+%{!?use_rust:%global use_rust                   <use_rust>}
+%{!?allow_isolated_build:%global allow_isolated_build <allow_isolated_build>}
+%{!?use_iso_deps:%global use_iso_deps           0}
+%{!?use_crypto:%global use_crypto               0}
+%{!?clean_c_sources:%global clean_c_sources     1}
+%{!?is_global_default:%global is_global_default 0}
+%{!?is_daemon:%global is_daemon                 0}
 
 # Package Identity & Upstream Source Root
 %global srcname              <name>
@@ -82,7 +84,7 @@
 %{error:use_crypto=1 is only valid for archful packages (set is_pure_python 0)}
 %endif
 %if %{use_crypto} && ! %{is_pure_python}
-%include %{_sourcedir}/crypto-common.inc
+%include %{_xg_tpl_src}/crypto-common.inc
 %if %{crypto_is_iso}
 %global use_iso_deps         1
 %global iso_extra_deps       %{?iso_extra_deps} %{crypto_dep}
@@ -106,9 +108,9 @@
 # Append crypto SONAME exclusion after %%py_init (which sets __requires_exclude)
 %if %{use_crypto} && ! %{is_pure_python} && "%{?crypto_soname_regex}" != ""
 %if "%{?__requires_exclude}" != ""
-%global __requires_exclude %{__requires_exclude}|^%{crypto_soname_regex}
+%global __requires_exclude %{__requires_exclude}|^%{crypto_soname_regex}\\.so.*
 %else
-%global __requires_exclude ^%{crypto_soname_regex}
+%global __requires_exclude ^%{crypto_soname_regex}\\.so.*
 %endif
 %endif
 
@@ -129,17 +131,6 @@ Source20:       %{srcname}.service
 Source21:       %{srcname}.sysusers.conf
 Source22:       %{srcname}.tmpfiles.conf
 Source23:       %{srcname}.env
-%endif
-
-Source90:       pkg-pydeps.py
-Source91:       pkg-pybuild.sh
-Source92:       pkg-pyverify.sh
-%if %{use_crypto} && ! %{is_pure_python}
-Source93:       crypto-common.inc
-%endif
-%if %{use_iso_deps} && ! %{is_pure_python}
-Source98:       pkg-isostrip.sh
-Source99:       pkg-checkiso.sh
 %endif
 
 %if %{is_pure_python} && ! %{is_bundled_app}

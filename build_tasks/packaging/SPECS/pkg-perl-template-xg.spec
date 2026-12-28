@@ -2,14 +2,13 @@
 # RPM Spec Template for Mandatory-Isolated Perl Module Packages (EL8+)
 # ==============================================================================
 #
+# PREREQUISITE (once per build host):
+#   /usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+#   (installs /etc/rpm/macros.cs-template defining %%{_xg_tpl_root} / %%{_xg_tpl_src})
+#
 # INSTRUCTIONS FOR CREATING A NEW PERL MODULE PACKAGE:
-#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#   1. Copy this template into SPECS/ (shared helpers are loaded directly from /usr/src/packages/TEMPLATE/SOURCES/):
 #        cp /usr/src/packages/TEMPLATE/SPECS/pkg-perl-template-xg.spec SPECS/perl-<Dist>-xg.spec
-#        cp /usr/src/packages/TEMPLATE/SOURCES/perl-common.inc SOURCES/
-#        # When an XS module links isolated /opt/lib C libraries (use_iso_deps=1 or use_crypto=1):
-#        cp /usr/src/packages/TEMPLATE/SOURCES/{iso-common.inc,pkg-isostrip.sh,pkg-checkiso.sh} SOURCES/
-#        # When using the multi-backend crypto selector (use_crypto=1):
-#        cp /usr/src/packages/TEMPLATE/SOURCES/crypto-common.inc SOURCES/
 #   2. Set feature toggles below:
 #        is_pure_perl:     1 = pure-Perl noarch (%%{perl_vendorlib})
 #                          0 = XS archful module (%%{perl_vendorarch} + gcc)
@@ -48,7 +47,6 @@
 # ==============================================================================
 
 %bcond_with tests
-%bcond_with docs
 
 # Feature toggles (set BEFORE includes; %%{!?...} allows both in-file edits and --define)
 %{!?is_pure_perl:%global is_pure_perl     0}
@@ -64,7 +62,7 @@
 
 # Load iso-common.inc BEFORE perl-common.inc when linking isolated /opt/lib C libraries
 %if %{use_iso_deps} || %{use_crypto}
-%include %{_sourcedir}/iso-common.inc
+%include %{_xg_tpl_src}/iso-common.inc
 %global is_library        0
 %global with_static       0
 # Scan %%{buildroot} (XS extensions live in %%{perl_vendorarch}/auto, not %%{_libdir})
@@ -72,7 +70,7 @@
 %endif
 
 # Mandatory-isolated Perl macro layer (targets /opt/lib/perl5 as perl-cs-*)
-%include %{_sourcedir}/perl-common.inc
+%include %{_xg_tpl_src}/perl-common.inc
 
 # Dependent isolated C libraries (active when use_iso_deps = 1)
 %global libdep1              %{nil}
@@ -87,7 +85,7 @@
 
 # Opt-in multi-backend crypto selector (aws-lc default, openssl OS 3.5.x, openssl-cs soname 41)
 %if %{use_crypto}
-%include %{_sourcedir}/crypto-common.inc
+%include %{_xg_tpl_src}/crypto-common.inc
 %if %{crypto_is_iso}
 %global use_iso_deps         1
 %global iso_extra_deps       %{?iso_extra_deps} %{crypto_dep}
@@ -110,7 +108,7 @@
 %global __requires_exclude %{?__requires_exclude:%{__requires_exclude}|}^%{libsoname_regex}
 %endif
 %if %{use_crypto} && "%{?crypto_soname_regex}" != ""
-%global __requires_exclude %{?__requires_exclude:%{__requires_exclude}|}^%{crypto_soname_regex}
+%global __requires_exclude %{?__requires_exclude:%{__requires_exclude}|}^%{crypto_soname_regex}\\.so.*
 %endif
 
 # Module identity (never derive Source/Patch filenames from %%{name})
@@ -126,15 +124,6 @@ Summary:        <summary>
 License:        <license>
 URL:            https://metacpan.org/dist/%{dist_name}
 Source0:        https://cpan.metacpan.org/authors/id/<X>/<XY>/<AUTHOR>/%{dist_name}-%{version}.tar.gz
-Source96:       perl-common.inc
-%if %{use_crypto}
-Source95:       crypto-common.inc
-%endif
-%if %{use_iso_deps} || %{use_crypto}
-Source97:       iso-common.inc
-Source98:       pkg-isostrip.sh
-Source99:       pkg-checkiso.sh
-%endif
 
 %if %{is_pure_perl}
 BuildArch:      noarch
@@ -186,13 +175,13 @@ Requires:       %{libdep2}%{_suffix}-libs%{?_isa}
 
 %install
 %perl_makefile_install
-%if %{use_iso_deps} && ! %{is_pure_perl}
+%if (%{use_iso_deps} || %{use_crypto}) && ! %{is_pure_perl}
 %perl_strip_xs
 %endif
 
 
 %check
-%if %{use_iso_deps} && ! %{is_pure_perl} && %{with_iso_check}
+%if (%{use_iso_deps} || %{use_crypto}) && ! %{is_pure_perl} && %{with_iso_check}
 %iso_check_elf
 %endif
 %perl_check_load %{mod_name}
@@ -207,7 +196,7 @@ make test
 %else
 %files
 %endif
-# Adjust doc filenames if upstream uses ChangeLog or omits README/Changes
+# Add %%license <file> if upstream ships a separate LICENSE/COPYING file; adjust %%doc as needed
 %doc README Changes
 %if %{has_bins}
 %{perl_bin_dir}/*
@@ -219,7 +208,9 @@ make test
 %{perl_vendorarch}/auto/%{mod_topdir}/
 %endif
 %if %{has_mans}
+%if %{has_bins}
 %{perl_man_dir}/man1/*.1*
+%endif
 %{perl_man_dir}/man3/*.3*
 %endif
 

@@ -1,7 +1,7 @@
 # ==============================================================================
 # File:        /usr/src/packages/TEMPLATE/SOURCES/go-toolchain.inc
 # Purpose:     Common toolchain validation, build, test, and QA macros for Go packages
-# Usage:       %%include %%{_sourcedir}/go-toolchain.inc
+# Usage:       %%include %%{_xg_tpl_src}/go-toolchain.inc
 #
 # Objectives:
 #   Standardize Go cross-compilation with enforced stripping (-s -w / -extldflags),
@@ -20,11 +20,13 @@
 #   2. %%go_build_target inspects use_cgo, _go_target_os, and go_cgo_pie:
 #      - Linux use_cgo=0 strips -buildmode=pie (avoids PT_INTERP dynamic ELF).
 #      - Windows use_cgo=0/1 and Linux use_cgo=1 (go_cgo_pie=1) enforce PIE.
-#      - use_cgo=1 invokes SOURCE10 (zig-musl.sh) for musl/windows-gnu + static libs.
+#      - use_cgo=1 invokes zig-musl.sh in /usr/src/packages/TEMPLATE/SOURCES/ for musl/windows-gnu + static libs.
 #   3. Emits bin/<bin_name> (or bin/windows/<bin_name>.exe) for %%pkg_install_* / staging.
 # ==============================================================================
 
-%include %{_sourcedir}/pkg-common.inc
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%include %{_xg_tpl_src}/pkg-common.inc
 
 # ------------------------------------------------------------------------------
 # 1. Toolchain & Optional QA Binary Detection
@@ -99,7 +101,7 @@
 # ------------------------------------------------------------------------------
 # Copy a Go module from the Go module cache to a local writable directory and register go.mod replace
 %define go_vendor_local_mod() \
-[ -n "%{2}" ] && [ "%{2}" != "." ] && [ "%{2}" != ".." ] && [[ "%{2}" != /* ]] || { echo "ERROR: Invalid local vendor directory '%{2}'" >&2; exit 1; } \
+case "%{2}" in ""|"."|".."|/*|../*|*/..|*/../*) echo "ERROR: Invalid local vendor directory '%{2}'" >&2; exit 1 ;; esac \
 go mod download "%{1}" >/dev/null 2>&1 || : \
 _go_mod_dir="$(go list -m -f '{{.Dir}}' "%{1}" 2>/dev/null || true)" \
 [ -n "${_go_mod_dir}" ] && [ -d "${_go_mod_dir}" ] || { echo "ERROR: Module '%{1}' directory not found in GOMODCACHE" >&2; exit 1; } \
@@ -137,7 +139,7 @@ CGO_ENABLED=0 GOOS="${_go_target_os}" go build ${_go_tags:+-tags "${_go_tags}"} 
     -ldflags "${_go_final_ldflags}" \\\
     -o "bin/%{bin_name}${_go_ext}" %{go_cmd_path} \
 %else \
-chmod +x %{SOURCE10} 2>/dev/null || : \
+[ -x "%{_xg_tpl_src}/zig-musl.sh" ] || { echo "ERROR: %{_xg_tpl_src}/zig-musl.sh is not executable (+x)" >&2; exit 1; } \
 if [ "${_go_target_os}" = "windows" ]; then \
   _go_cc_target="%{_arch}-windows-gnu" \
   _go_extra_ldflags="%{go_cgo_ldflags_win}" \
@@ -159,8 +161,9 @@ _go_libdir="$(pwd)/.clibs_${_go_target_os}" \
 mkdir -p "${_go_libdir}" \
 %if %{use_sqlite} \
 _go_sqlite_src="$(cd ../%{sqlitedir}/sqlite-amalgamation-* 2>/dev/null && pwd)" \
+[ -n "${_go_sqlite_src}" ] && [ -f "${_go_sqlite_src}/sqlite3.c" ] || { echo "ERROR: SQLite amalgamation sqlite3.c not found under ../%{sqlitedir}/sqlite-amalgamation-*" >&2; exit 1; } \
 echo "==> [${_go_target_os}] Compiling static SQLite %{sqlitedotver} via Zig (target: ${_go_cc_target})..." \
-bash %{SOURCE10} build-sqlite "${_go_cc_target}" "${_go_sqlite_src}" "${_go_libdir}" %{sqlite_amalgamation_cflags} \
+bash %{_xg_tpl_src}/zig-musl.sh build-sqlite "${_go_cc_target}" "${_go_sqlite_src}" "${_go_libdir}" %{sqlite_amalgamation_cflags} \
 _go_cgo_cflags="${_go_cgo_cflags} -I${_go_sqlite_src}" \
 _go_cgo_ldflags="${_go_cgo_ldflags} -L${_go_libdir} -lsqlite3" \
 _go_tags="${_go_tags:+${_go_tags} }libsqlite3" \
@@ -170,7 +173,7 @@ if [ "%{clib_linux_only}" = "0" ] || [ "${_go_target_os}" = "linux" ]; then \
   _go_clib_src="$(cd ../%{clib_dir} 2>/dev/null && pwd)" \
   _go_clib_inst="$(pwd)/.clib_install_${_go_target_os}" \
   echo "==> [${_go_target_os}] Compiling static %{clib_name} %{clib_ver} via Zig (target: ${_go_cc_target})..." \
-  bash %{SOURCE10} build-autotools "${_go_cc_target}" "${_go_clib_src}" "${_go_clib_inst}" %{clib_configure_args} \
+  bash %{_xg_tpl_src}/zig-musl.sh build-autotools "${_go_cc_target}" "${_go_clib_src}" "${_go_clib_inst}" %{clib_configure_args} \
   _go_cgo_cflags="${_go_cgo_cflags} -I${_go_clib_inst}/include" \
   _go_cgo_ldflags="${_go_cgo_ldflags} -L${_go_clib_inst}/lib %{clib_link_libs}" \
 fi \
@@ -180,8 +183,8 @@ CGO_ENABLED=1 \\\
 GOOS="${_go_target_os}" \\\
 CGO_CFLAGS="${_go_cgo_cflags}" \\\
 CGO_LDFLAGS="${_go_cgo_ldflags}" \\\
-CC="%{SOURCE10} cc -target ${_go_cc_target}" \\\
-CXX="%{SOURCE10} c++ -target ${_go_cc_target}" \\\
+CC="%{_xg_tpl_src}/zig-musl.sh cc -target ${_go_cc_target}" \\\
+CXX="%{_xg_tpl_src}/zig-musl.sh c++ -target ${_go_cc_target}" \\\
 go build ${_go_tags:+-tags "${_go_tags}"} ${_go_final_opts} \\\
     -ldflags "${_go_extra_ldflags} ${_go_final_ldflags}" \\\
     -o "bin/%{bin_name}${_go_ext}" %{go_cmd_path} \
@@ -201,7 +204,7 @@ _go_tags="%{?go_build_tags}" \
 %if ! %{use_cgo} \
 CGO_ENABLED=0 go test -trimpath -buildvcs=false -short ${_go_tags:+-tags "${_go_tags}"} %{go_test_pkgs} \
 %else \
-chmod +x %{SOURCE10} 2>/dev/null || : \
+[ -x "%{_xg_tpl_src}/zig-musl.sh" ] || { echo "ERROR: %{_xg_tpl_src}/zig-musl.sh is not executable (+x)" >&2; exit 1; } \
 _go_cc_target="%{_arch}-linux-musl" \
 if [ "%{go_cgo_pie}" = "1" ]; then \
   _go_test_ldflags="%{go_cgo_ldflags_linux}" \
@@ -214,8 +217,9 @@ _go_libdir="$(pwd)/.clibs_linux" \
 mkdir -p "${_go_libdir}" \
 %if %{use_sqlite} \
 _go_sqlite_src="$(cd ../%{sqlitedir}/sqlite-amalgamation-* 2>/dev/null && pwd)" \
+[ -n "${_go_sqlite_src}" ] && [ -f "${_go_sqlite_src}/sqlite3.c" ] || { echo "ERROR: SQLite amalgamation sqlite3.c not found under ../%{sqlitedir}/sqlite-amalgamation-*" >&2; exit 1; } \
 if [ ! -f "${_go_libdir}/libsqlite3.a" ]; then \
-  bash %{SOURCE10} build-sqlite "${_go_cc_target}" "${_go_sqlite_src}" "${_go_libdir}" %{sqlite_amalgamation_cflags} \
+  bash %{_xg_tpl_src}/zig-musl.sh build-sqlite "${_go_cc_target}" "${_go_sqlite_src}" "${_go_libdir}" %{sqlite_amalgamation_cflags} \
 fi \
 _go_cgo_cflags="${_go_cgo_cflags} -I${_go_sqlite_src}" \
 _go_cgo_ldflags="${_go_cgo_ldflags} -L${_go_libdir} -lsqlite3" \
@@ -223,14 +227,19 @@ _go_tags="${_go_tags:+${_go_tags} }libsqlite3" \
 %endif \
 %if %{use_bundled_c_lib} \
 _go_clib_inst="$(pwd)/.clib_install_linux" \
+if [ ! -d "${_go_clib_inst}/lib" ]; then \
+  _go_clib_src="$(cd ../%{clib_dir} 2>/dev/null && pwd)" \
+  [ -n "${_go_clib_src}" ] && [ -f "${_go_clib_src}/configure" ] || { echo "ERROR: Bundled C library source not found under ../%{clib_dir}" >&2; exit 1; } \
+  bash %{_xg_tpl_src}/zig-musl.sh build-autotools "${_go_cc_target}" "${_go_clib_src}" "${_go_clib_inst}" %{clib_configure_args} \
+fi \
 _go_cgo_cflags="${_go_cgo_cflags} -I${_go_clib_inst}/include" \
 _go_cgo_ldflags="${_go_cgo_ldflags} -L${_go_clib_inst}/lib %{clib_link_libs}" \
 %endif \
 CGO_ENABLED=1 \
 CGO_CFLAGS="${_go_cgo_cflags}" \
 CGO_LDFLAGS="${_go_cgo_ldflags}" \
-CC="%{SOURCE10} cc -target ${_go_cc_target}" \
-CXX="%{SOURCE10} c++ -target ${_go_cc_target}" \
+CC="%{_xg_tpl_src}/zig-musl.sh cc -target ${_go_cc_target}" \
+CXX="%{_xg_tpl_src}/zig-musl.sh c++ -target ${_go_cc_target}" \
 go test -trimpath -buildvcs=false -short ${_go_tags:+-tags "${_go_tags}"} -ldflags "${_go_test_ldflags}" %{go_test_pkgs} \
 %endif
 

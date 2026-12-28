@@ -13,11 +13,19 @@
 set -eo pipefail
 
 usage() {
+  local rc="${1:-1}"
   cat >&2 << 'EOF'
 Usage:
   pkg-pyverify.sh --python <bin> --buildroot <dir> --prefix <prefix> [--pure 0|1] [--bundled 0|1] [--import-modules <csv>] [--exclude-imports <csv>]
 EOF
-  exit 1
+  exit "$rc"
+}
+
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
 }
 
 PYTHON_BIN=""
@@ -30,20 +38,25 @@ EXCLUDE_IMPORTS=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --python)          PYTHON_BIN="$2"; shift 2 ;;
-    --buildroot)       BUILDROOT="$2"; shift 2 ;;
-    --prefix)          PREFIX="$2"; shift 2 ;;
-    --pure)            IS_PURE="$2"; shift 2 ;;
-    --bundled)         IS_BUNDLED="$2"; shift 2 ;;
-    --import-modules)  IMPORT_MODULES="$2"; shift 2 ;;
-    --exclude-imports) EXCLUDE_IMPORTS="$2"; shift 2 ;;
-    *) echo "ERROR: Unknown option: $1" >&2; usage ;;
+    --python)          _require_arg "$1" "$#"; PYTHON_BIN="$2"; shift 2 ;;
+    --buildroot)       _require_arg "$1" "$#"; BUILDROOT="$2"; shift 2 ;;
+    --prefix)          _require_arg "$1" "$#"; PREFIX="$2"; shift 2 ;;
+    --pure)            _require_arg "$1" "$#"; IS_PURE="$2"; shift 2 ;;
+    --bundled)         _require_arg "$1" "$#"; IS_BUNDLED="$2"; shift 2 ;;
+    --import-modules)  _require_arg "$1" "$#"; IMPORT_MODULES="$2"; shift 2 ;;
+    --exclude-imports) _require_arg "$1" "$#"; EXCLUDE_IMPORTS="$2"; shift 2 ;;
+    -h|--help)         usage 0 ;;
+    *) echo "ERROR: Unknown option: $1" >&2; usage 1 ;;
   esac
 done
 
 [ -n "$PYTHON_BIN" ] && [ -n "$BUILDROOT" ] || usage
 if [ ! -x "$PYTHON_BIN" ]; then
   echo "ERROR: Python interpreter '$PYTHON_BIN' not found or executable." >&2
+  exit 1
+fi
+if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)' >/dev/null 2>&1; then
+  echo "ERROR: Python 3.13+ is required (got '$PYTHON_BIN': $("$PYTHON_BIN" --version 2>&1 || echo unknown))." >&2
   exit 1
 fi
 
@@ -62,8 +75,17 @@ if [ "${#DISTINFOS[@]}" -eq 0 ]; then
   exit 1
 fi
 
-if grep -rnF -- "$BUILDROOT" "${DISTINFOS[@]}" 2>/dev/null; then
-  echo "ERROR: Buildroot path leaked into .dist-info metadata!" >&2
+set +e
+_leak_out="$(grep -rnF -- "$BUILDROOT" "${DISTINFOS[@]}" 2>&1)"
+_grep_rc=$?
+set -e
+if [ "$_grep_rc" -eq 0 ]; then
+  echo "ERROR: Buildroot path leaked into .dist-info metadata:" >&2
+  printf '%s\n' "$_leak_out" >&2
+  exit 1
+elif [ "$_grep_rc" -ne 1 ]; then
+  echo "ERROR: grep failed while scanning .dist-info (exit $_grep_rc):" >&2
+  printf '%s\n' "$_leak_out" >&2
   exit 1
 fi
 
@@ -85,7 +107,9 @@ for root, _, files in os.walk(br):
             continue
         p = Path(root) / fn
         with p.open("rb") as fh:
-            fh.read(16)
+            hdr = fh.read(16)
+            if len(hdr) != 16:
+                sys.exit(f"ERROR: Truncated bytecode header in '{p}' ({len(hdr)} bytes)")
             co = marshal.load(fh)
         _scan_code(co, p)
 PYCLEANPYC
@@ -120,7 +144,7 @@ if [ "$IS_BUNDLED" = "1" ]; then
   STAGE_ALT=""
 fi
 
-export PYTHONPATH="${STAGE_SITE}${STAGE_ALT:+:${STAGE_ALT}}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${STAGE_SITE}${STAGE_ALT:+:${STAGE_ALT}}"
 export PYTHONDONTWRITEBYTECODE=1
 
 (

@@ -1,7 +1,7 @@
 # ==============================================================================
 # File:        /usr/src/packages/TEMPLATE/SOURCES/rust-toolchain.inc
 # Purpose:     Common toolchain validation and definitions for static Rust/musl packages
-# Usage:       %%include %%{_sourcedir}/rust-toolchain.inc
+# Usage:       %%include %%{_xg_tpl_src}/rust-toolchain.inc
 #
 # Objectives:
 #   Enforce bit-for-bit reproducible static Rust compilation via Zig musl and
@@ -19,12 +19,14 @@
 # Functionality & Data Flows:
 #   1. Includes pkg-common.inc and validates cargo, rustc, zig >= 0.17, and
 #      musl/windows target sysroots at spec parse time.
-#   2. %%rust_build_target optionally compiles static SQLite via SOURCE10 (zig-musl.sh
-#      build-sqlite), exports SQLITE3_* / RUSTFLAGS, and invokes zig-musl.sh cargo.
+#   2. %%rust_build_target optionally compiles static SQLite via zig-musl.sh in
+#      /usr/src/packages/TEMPLATE/SOURCES/, exports SQLITE3_* / RUSTFLAGS, and invokes zig-musl.sh cargo.
 #   3. Copies release artifacts to bin/<bin_name> or bin/windows/<bin_name>.exe.
 # ==============================================================================
 
-%include %{_sourcedir}/pkg-common.inc
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%include %{_xg_tpl_src}/pkg-common.inc
 
 # ------------------------------------------------------------------------------
 # 1. Toolchain, Target Stdlib & Optional QA Tool Detection
@@ -71,7 +73,7 @@
 %{error:Rust standard library for %{_arch}-unknown-linux-musl is not installed. Please run /opt/scripts/rust_upgrade.sh to install it.}
 %endif
 
-%if 0%{?_with_windows:1} && ! %{has_win_std}
+%if 0%{?with_windows} && ! %{has_win_std}
 %{error:Rust standard library for %{rust_target_win} is not installed. Please run /opt/scripts/rust_upgrade.sh to install it.}
 %endif
 
@@ -82,7 +84,6 @@
 %define rust_build_target() \
 _rs_target_os="%{1}" \
 mkdir -p bin \
-chmod +x %{SOURCE10} 2>/dev/null || : \
 export RUSTFLAGS="%{rustflags_core}" \
 if [ "${_rs_target_os}" = "windows" ]; then \
   _rs_triple="%{rust_target_win}" \
@@ -94,18 +95,25 @@ else \
   _rs_zig_triple="%{_arch}-linux-musl" \
   _rs_ext="" \
 fi \
+_rs_cargo_cflags="" \
 %if %{use_sqlite} \
 _rs_sqlite_src="$(cd ../%{sqlitedir}/sqlite-amalgamation-* 2>/dev/null && pwd)" \
+[ -n "${_rs_sqlite_src}" ] && [ -f "${_rs_sqlite_src}/sqlite3.c" ] || { echo "ERROR: SQLite amalgamation sqlite3.c not found under ../%{sqlitedir}/sqlite-amalgamation-*" >&2; exit 1; } \
 _rs_sqlite_lib="$(pwd)/.sqlite_lib_${_rs_target_os}" \
 echo "==> [${_rs_target_os}] Compiling static SQLite %{sqlitedotver} via Zig (target: ${_rs_zig_triple})..." \
-bash %{SOURCE10} build-sqlite "${_rs_zig_triple}" "${_rs_sqlite_src}" "${_rs_sqlite_lib}" %{sqlite_amalgamation_cflags} \
+bash %{_xg_tpl_src}/zig-musl.sh build-sqlite "${_rs_zig_triple}" "${_rs_sqlite_src}" "${_rs_sqlite_lib}" %{sqlite_amalgamation_cflags} \
 export SQLITE3_LIB_DIR="${_rs_sqlite_lib}" \
 export SQLITE3_INCLUDE_DIR="${_rs_sqlite_src}" \
 export SQLITE3_STATIC=1 \
-if [ "${_rs_target_os}" = "linux" ]; then export CFLAGS="%{sqlite_amalgamation_cflags}"; fi \
+export SQLITE3_NO_PKG_CONFIG=1 \
+if [ "${_rs_target_os}" = "linux" ]; then _rs_cargo_cflags="%{sqlite_amalgamation_cflags}"; fi \
 %endif \
 echo "==> [${_rs_target_os}] Compiling static %{bin_name} binary with Zig + cargo (${_rs_triple})..." \
-%{SOURCE10} cargo build --release --target "${_rs_triple}" %{?cargo_features:%{cargo_features}} \
+if [ -n "${_rs_cargo_cflags}" ]; then \
+  CFLAGS="${_rs_cargo_cflags}" bash %{_xg_tpl_src}/zig-musl.sh cargo build --release --target "${_rs_triple}" %{?cargo_features:%{cargo_features}} \
+else \
+  bash %{_xg_tpl_src}/zig-musl.sh cargo build --release --target "${_rs_triple}" %{?cargo_features:%{cargo_features}} \
+fi \
 if [ "${_rs_target_os}" = "windows" ]; then \
   mkdir -p bin/windows \
   cp -af "target/${_rs_triple}/release/%{bin_name}.exe" "bin/windows/" \
@@ -129,16 +137,49 @@ if [ "%{has_cargo_deny}" = "1" ]; then \
   fi \
 fi
 
+# Export target-scoped static C lib environment for Rust -sys crates (keeps host build.rs on glibc).
+# Invoke from the build root so ${PWD} in %%{rustflags_core} stays consistent across %%build and %%check.
+# Usage: %%rust_export_static_c_env <rust_triple> <openssl_prefix_or_empty> <sqlite_lib_or_empty> <sqlite_src_or_empty>
+%define rust_export_static_c_env() \
+_rec_triple="%{1}" \
+_rec_ossl="%{?2}" \
+_rec_sqlib="%{?3}" \
+_rec_sqsrc="%{?4}" \
+_rec_key="$(echo "${_rec_triple}" | tr '[:lower:]-' '[:upper:]_')" \
+_rec_snake="$(echo "${_rec_triple}" | tr '-' '_')" \
+_rec_rf="%{rustflags_core}" \
+if [ -n "${_rec_ossl}" ]; then \
+  export "${_rec_key}_OPENSSL_DIR=${_rec_ossl}" \
+  export "${_rec_key}_OPENSSL_LIB_DIR=${_rec_ossl}/lib" \
+  export "${_rec_key}_OPENSSL_INCLUDE_DIR=${_rec_ossl}/include" \
+  export "${_rec_key}_OPENSSL_STATIC=1" \
+  export "${_rec_key}_OPENSSL_NO_VENDOR=1" \
+  export "PKG_CONFIG_PATH_${_rec_snake}=${_rec_ossl}/lib/pkgconfig" \
+  export "PKG_CONFIG_LIBDIR_${_rec_snake}=${_rec_ossl}/lib/pkgconfig" \
+  export PKG_CONFIG_ALLOW_CROSS=1 \
+  case "${_rec_triple}" in \
+    *windows*) _rec_rf="${_rec_rf} -l dylib=bcrypt" ;; \
+  esac \
+fi \
+if [ -n "${_rec_sqlib}" ]; then \
+  export SQLITE3_LIB_DIR="${_rec_sqlib}" \
+  export SQLITE3_INCLUDE_DIR="${_rec_sqsrc}" \
+  export SQLITE3_STATIC=1 \
+  export SQLITE3_NO_PKG_CONFIG=1 \
+fi \
+export RUSTFLAGS="${_rec_rf}"
+
 # Static code, unused dependency, and binary footprint checks (opt-in via --with lint)
+# Override per-crate features via CARGO_FEATURES env var (defaults to %%{cargo_features}).
 %define rust_lint_checks \
-chmod +x %{SOURCE10} 2>/dev/null || : \
+_rlc_feats="${CARGO_FEATURES:-%{?cargo_features:%{cargo_features}}}" \
 if [ "%{has_cargo_fmt}" = "1" ]; then \
   echo "==> Running cargo fmt --check..." \
   cargo fmt --check || echo "NOTICE: upstream formatting differs from rustfmt defaults" \
 fi \
 if [ "%{has_cargo_clippy}" = "1" ]; then \
   echo "==> Running cargo clippy (target: %{rust_target_linux})..." \
-  %{SOURCE10} cargo clippy --target "%{rust_target_linux}" %{?cargo_features:%{cargo_features}} -- -W clippy::all || : \
+  bash %{_xg_tpl_src}/zig-musl.sh cargo clippy --target "%{rust_target_linux}" ${_rlc_feats} -- -W clippy::all || : \
 fi \
 if [ "%{has_cargo_machete}" = "1" ]; then \
   echo "==> Running cargo machete..." \
@@ -146,14 +187,15 @@ if [ "%{has_cargo_machete}" = "1" ]; then \
 fi \
 if [ "%{has_cargo_bloat}" = "1" ]; then \
   echo "==> Running cargo bloat (top 10 symbols)..." \
-  %{SOURCE10} cargo bloat --release --target "%{rust_target_linux}" %{?cargo_features:%{cargo_features}} -n 10 || : \
+  bash %{_xg_tpl_src}/zig-musl.sh cargo bloat --release --target "%{rust_target_linux}" ${_rlc_feats} -n 10 || : \
 fi
 
 # Testsuite runner (prefers cargo-nextest when available, falls back to cargo test)
+# Override per-crate features via CARGO_FEATURES env var (defaults to %%{cargo_features}).
 %define rust_run_tests \
-chmod +x %{SOURCE10} 2>/dev/null || : \
+_rrt_feats="${CARGO_FEATURES:-%{?cargo_features:%{cargo_features}}}" \
 if [ "%{has_cargo_nextest}" = "1" ]; then \
-  %{SOURCE10} cargo nextest run --target "%{rust_target_linux}" %{?cargo_features:%{cargo_features}} \
+  bash %{_xg_tpl_src}/zig-musl.sh cargo nextest run --release --target "%{rust_target_linux}" ${_rrt_feats} \
 else \
-  %{SOURCE10} cargo test --release --target "%{rust_target_linux}" %{?cargo_features:%{cargo_features}} \
+  bash %{_xg_tpl_src}/zig-musl.sh cargo test --release --target "%{rust_target_linux}" ${_rrt_feats} \
 fi

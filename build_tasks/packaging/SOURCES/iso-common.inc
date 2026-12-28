@@ -4,7 +4,7 @@
 #                C/C++ packages installed under /opt/lib/<name> (-cs suffix).
 # Applicability: Native EL C/C++ isolation specs (pkg-c-isolation-template-xg.spec)
 #                and Apache modules linking /opt/lib dependencies.
-# Usage:         %%include %%{_sourcedir}/iso-common.inc
+# Usage:         %%include %%{_xg_tpl_src}/iso-common.inc
 #
 # Objectives:
 #   Eliminate duplicated QA_RPATHS, buildroot cleanup, PKG_CONFIG_PATH/RPATH
@@ -13,21 +13,21 @@
 #
 # Core Components:
 #   - RPM directives: _build_id_links, __brp_check_rpaths (QA_RPATHS=0x0002),
-#     debug_package, __strip, __os_install_post, /etc/rpm/includes/macros-cs.inc.
+#     debug_package, __strip, __os_install_post, macros-cs.inc.
 #   - Default feature/dep toggles: is_library, has_bins, has_mans, use_iso_deps,
-#     use_bsymbolic, use_ldflags_strip, with_static, with_docs, with_iso_check,
-#     with_tests, libdep{1..3}, libpkg{1..3}, iso_extra_deps, iso_extra_pkgs,
+#     use_bsymbolic, use_ldflags_strip, with_static, with_iso_check,
+#     libdep{1..3}, libpkg{1..3}, iso_extra_deps, iso_extra_pkgs,
 #     iso_forbidden_needed, iso_check_stems.
-#   - Lifecycle macros: %%iso_clean_buildroot, %%iso_setup_env, %%iso_strip_elf,
-#     %%iso_check_elf, %%iso_test_ldpath.
+#   - Lifecycle macros: %%iso_clean_buildroot, %%iso_set_paths, %%iso_setup_env,
+#     %%iso_strip_elf, %%iso_check_elf, %%iso_test_ldpath.
 #
 # Functionality & Data Flows:
-#   1. Included at the top of a spec; loads /etc/rpm/includes/macros-cs.inc and
+#   1. Included at the top of a spec; loads macros-cs.inc from TEMPLATE/SOURCES and
 #      establishes lazy defaults (%%{!?var:...}) that specs override per package.
 #   2. %%iso_setup_env constructs PKG_CONFIG_PATH, ISO_*, and DT_RPATH LDFLAGS
 #      in %%build from libdep{1..3}/iso_extra_deps and libpkg{1..3}/iso_extra_pkgs.
-#   3. %%iso_strip_elf (%%install) delegates to SOURCE98 (pkg-isostrip.sh) and
-#      %%iso_check_elf (%%check) delegates to SOURCE99 (pkg-checkiso.sh).
+#   3. %%iso_strip_elf (%%install) delegates to pkg-isostrip.sh and
+#      %%iso_check_elf (%%check) delegates to pkg-checkiso.sh in TEMPLATE/SOURCES.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -35,20 +35,29 @@
 # ------------------------------------------------------------------------------
 %global _build_id_links none
 %global debug_package %{nil}
-%global __channel xg
 
 # Disable RPM automatic brp-strip (ELF binaries/libs are stripped explicitly via %%iso_strip_elf)
 %global __strip /bin/true
 %{!?__brp_remove_la_files:%global __brp_remove_la_files %{nil}}
 
+# Shared template helpers directory (loaded directly so old SRPMs never overwrite helpers)
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+
 # Package isolation macros (_suffix, srcbase, _prefix_sys, _prefix_local, with_symlink)
-%include %{_sysconfdir}/rpm/includes/macros-cs.inc
+%include %{_xg_tpl_src}/macros-cs.inc
+%{xg_enable_dts}
 
 # Allow 0x0002 (non-standard %%{srcbase}/* prefix) while suppressing noisy WARNING 0002 lines
 # for valid %%{srcbase}/* RPATHs and keeping 0x0001/0x0004/0x0008/0x0010/0x0020 fatal
 %global __brp_check_rpaths if [ -x /usr/lib/rpm/check-rpaths ]; then _rpath_log=$(mktemp); _rc=0; QA_RPATHS=0x0002 /usr/lib/rpm/check-rpaths 2>"$_rpath_log" || _rc=$?; grep -Ev "^WARNING 0002: .* contains an invalid rpath '%{srcbase}/" "$_rpath_log" >&2 || :; rm -f "$_rpath_log"; [ "$_rc" -eq 0 ]; fi
 %global __os_install_post \
-    /usr/lib/rpm/brp-compress %%{?_prefix} \
+    for _mp in "%{buildroot}/usr" "%{buildroot}%{srcbase}"/*; do if [ -d "$_mp" ]; then _rel="${_mp#%{buildroot}}"; _rel="/${_rel#/}"; if [ -d "${_mp}/share/man" ] || [ -d "${_mp}/man" ] || [ -d "${_mp}/share/info" ] || [ -d "${_mp}/lib/perl5/man" ]; then /usr/lib/rpm/brp-compress "$_rel"; fi; fi; done \
+    %{?__brp_strip_lto} \
+    %{?__brp_strip_static_archive} \
+    %{?__brp_python_bytecompile} \
+    %{?__brp_python_hardlink} \
+    %{?__brp_mangle_shebangs} \
     %{?__brp_check_rpaths} \
 %{nil}
 
@@ -69,9 +78,7 @@
 %{!?use_bsymbolic:%global use_bsymbolic     0}
 %{!?use_ldflags_strip:%global use_ldflags_strip 0}
 %{!?with_static:%global with_static         0}
-%{!?with_docs:%global with_docs             0}
 %{!?with_iso_check:%global with_iso_check   1}
-%{!?with_tests:%global with_tests           0}
 %{!?iso_keep_la:%global iso_keep_la         0}
 
 %{!?libdep1:%global libdep1                 %{nil}}
@@ -99,10 +106,45 @@ case "%{buildroot}" in \
     [ -d "%{buildroot}" ] && rm -rf -- "%{buildroot}" || : ;; \
 esac
 
+# Set standard isolated /opt/lib/<srcname> directory macros and exclude its
+# private provides from the global RPM namespace.
+# Flags: -b (_bindir), -m (_mandir), -d (_docdir), -e (_sysconfdir).
+%define iso_set_paths(bmde) \
+%global srcprefix               %{srcbase}/%{srcname} \
+%global _prefix                 %{srcprefix} \
+%global _libdir                 %{srcprefix}/%{_lib} \
+%global _includedir             %{srcprefix}/include \
+%global _datadir                %{srcprefix}/share \
+%{-b:%global _bindir            %{srcprefix}/bin} \
+%{-m:%global _mandir            %{srcprefix}/share/man} \
+%{-d:%global _docdir            %{srcprefix}/share/doc} \
+%{-e:%global _sysconfdir        %{srcprefix}/etc} \
+%if "%{?__provides_exclude_from}" != "" \
+%global __provides_exclude_from %{__provides_exclude_from}|^%{srcprefix}/.*$ \
+%else \
+%global __provides_exclude_from ^%{srcprefix}/.*$ \
+%endif \
+%{nil}
+
+# Prepare guarded optional ccache args in make_cc_args for %%make_build / make.
+# Pass -n to also export CCACHE_NOHASHDIR=1 when sharing hits across sibling
+# build directories (safe when debug_package is %%{nil} and -g is stripped).
+%define iso_setup_fastbuild(n) \
+%{-n:export CCACHE_NOHASHDIR=1} \
+make_cc_args=() \
+if command -v ccache >/dev/null 2>&1; then \
+  _cc_base="${CC:-gcc}" \
+  _cxx_base="${CXX:-g++}" \
+  case " ${_cc_base} " in *ccache*) _make_cc="${_cc_base}" ;; *) _make_cc="ccache ${_cc_base}" ;; esac \
+  case " ${_cxx_base} " in *ccache*) _make_cxx="${_cxx_base}" ;; *) _make_cxx="ccache ${_cxx_base}" ;; esac \
+  make_cc_args=("CC=${_make_cc}" "CXX=${_make_cxx}") \
+fi \
+%{nil}
+
 # Aggregate PKG_CONFIG_PATH, ISO_* flags, DT_RPATHs, and hardening LDFLAGS in %%build
 %define iso_setup_env \
 CFLAGS_OPTS="" \
-LDFLAGS_OPTS="-Wl,-z,relro -Wl,-z,now -Wl,--disable-new-dtags" \
+LDFLAGS_OPTS="%{iso_ld_hardening}" \
 %if %{use_ldflags_strip} \
 LDFLAGS_OPTS="-Wl,-s ${LDFLAGS_OPTS}" \
 %endif \
@@ -137,22 +179,27 @@ ISO_CFLAGS="$(pkg-config --cflags ${_iso_pkgs})" \
 ISO_INCS="$(pkg-config --cflags-only-I ${_iso_pkgs})" \
 ISO_LIBS="$(pkg-config --libs-only-l ${_iso_pkgs})" \
 ISO_LDPATH="$(pkg-config --libs-only-L ${_iso_pkgs})" \
-export CFLAGS="$ISO_CFLAGS ${CFLAGS:-} $CFLAGS_OPTS %{optflags}" \
-export CXXFLAGS="$ISO_CFLAGS ${CXXFLAGS:-} $CFLAGS_OPTS %{optflags}" \
+export CFLAGS="$ISO_CFLAGS $CFLAGS_OPTS %{optflags} ${CFLAGS:-}" \
+export CXXFLAGS="$ISO_CFLAGS $CFLAGS_OPTS %{optflags} ${CXXFLAGS:-}" \
 export CPPFLAGS="$ISO_INCS ${CPPFLAGS:-}" \
 export LIBS="$ISO_LIBS ${LIBS:-}" \
-export LDFLAGS="$ISO_LDPATH ${_iso_rpaths} ${_self_rpath} $LDFLAGS_OPTS ${LDFLAGS:-} %{build_ldflags}" \
+export LDFLAGS="$ISO_LDPATH ${_iso_rpaths} ${_self_rpath} $LDFLAGS_OPTS %{build_ldflags} ${LDFLAGS:-}" \
 %else \
 export CFLAGS="%{optflags} $CFLAGS_OPTS ${CFLAGS:-}" \
 export CXXFLAGS="%{optflags} $CFLAGS_OPTS ${CXXFLAGS:-}" \
-export LDFLAGS="${_self_rpath} $LDFLAGS_OPTS ${LDFLAGS:-} %{build_ldflags}" \
+export LDFLAGS="${_self_rpath} $LDFLAGS_OPTS %{build_ldflags} ${LDFLAGS:-}" \
+%endif \
+%if "%{?debug_package}" == "" && ! 0%{?with_debug} \
+CFLAGS=$(printf ' %s ' "${CFLAGS}" | sed -E ':a; s/[[:space:]]-g([0-9]*|gdb[0-9]*|dwarf-[0-9]+|record-gcc-switches)[[:space:]]/ /g; ta; s/^ +| +$//g') \
+CXXFLAGS=$(printf ' %s ' "${CXXFLAGS}" | sed -E ':a; s/[[:space:]]-g([0-9]*|gdb[0-9]*|dwarf-[0-9]+|record-gcc-switches)[[:space:]]/ /g; ta; s/^ +| +$//g') \
+export CFLAGS CXXFLAGS \
 %endif \
 export CC="${CC:-gcc}" \
 export CXX="${CXX:-g++}"
 
-# Strip ELF binaries/libs cleanly and remove .la (plus .a when with_static=0) via SOURCE98 (pkg-isostrip.sh)
+# Strip ELF binaries/libs cleanly and remove .la (plus .a when with_static=0) via pkg-isostrip.sh
 %define iso_strip_elf \
-bash %{SOURCE98} \\\
+bash %{_xg_tpl_src}/pkg-isostrip.sh \\\
   --libdir "%{buildroot}%{_libdir}" \\\
   --bindir "%{buildroot}%{_bindir}" \\\
   --sbindir "%{buildroot}%{_sbindir}" \\\
@@ -165,9 +212,26 @@ bash %{SOURCE98} \\\
 %endif \
   %{nil}
 
-# Verify ELF DT_NEEDED, DT_SONAME, RPATH/RUNPATH allowlist, and ldd isolation via SOURCE99 (pkg-checkiso.sh)
+# Create convenience symlinks in %%{_prefix_local}/bin for installed binaries
+# and record them in symlinks.files when has_bins=1 and with_symlink=1.
+%define iso_symlink_bins \
+%if %{has_bins} && %{with_symlink} \
+: > symlinks.files \
+if [ -d "%{buildroot}%{_bindir}" ]; then \
+  install -d -m0755 "%{buildroot}%{_prefix_local}/bin" \
+  for _bin in "%{buildroot}%{_bindir}"/*; do \
+    [ -e "$_bin" ] || continue \
+    _bname="$(basename "$_bin")" \
+    ln -sf "%{_bindir}/${_bname}" "%{buildroot}%{_prefix_local}/bin/${_bname}" \
+    echo "%{_prefix_local}/bin/${_bname}" >> symlinks.files \
+  done \
+fi \
+%endif \
+%{nil}
+
+# Verify ELF DT_NEEDED, DT_SONAME, RPATH/RUNPATH allowlist, and ldd isolation via pkg-checkiso.sh
 %define iso_check_elf \
-bash %{SOURCE99} \\\
+bash %{_xg_tpl_src}/pkg-checkiso.sh \\\
   --buildroot "%{buildroot}" \\\
   --srcbase "%{srcbase}" \\\
 %if "%{?iso_check_libdir}" != "" \

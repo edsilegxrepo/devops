@@ -9,9 +9,11 @@
 #      /etc/sysconfig/<name> (RHEL/CentOS) with leading '-' to safely ignore missing files.
 #   2. Dynamic Directory Management (systemd v235+):
 #      StateDirectory=, LogsDirectory=, and RuntimeDirectory= automatically
-#      provision /var/lib/<name>, /var/log/<name>, and /run/<name> with <name>:<name>
-#      ownership on service start; /etc/<name> is packaged 0750 root:<name> via
-#      RPM/DEB/tmpfiles.d and remains read-only under ProtectSystem=strict.
+#      provision /var/lib/<name>, /var/log/<name>, and /run/<name> (mode 0750,
+#      <name>:<name>) on service start; /etc/<name> is packaged 0750 root:<name>
+#      via RPM/DEB/tmpfiles.d and remains read-only under ProtectSystem=strict.
+#      Note: For multi-version Python daemons, override these with versioned names
+#      (e.g. <name>-py313) so co-installed versions do not share mutable state.
 #   3. Security Sandboxing:
 #      Hardened baseline adhering to CIS benchmarks for both RHEL and Debian.
 #   4. Process Lifecycle:
@@ -66,7 +68,8 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictRealtime=true
-RestrictSUIDSGID=true
+# RestrictSUIDSGID=true requires systemd v242+ (EL9+/Debian 11+); leave commented for EL8 (v239) compatibility:
+# RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 # Allow binding to privileged ports (< 1024) without running as root (if needed):

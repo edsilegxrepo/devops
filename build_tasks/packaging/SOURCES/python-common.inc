@@ -3,7 +3,7 @@
 # Purpose:       Shared RPM directives, toggles, dependency macros, and build
 #                lifecycle helpers for EL8+ Python RPMs (non-isolated /usr,
 #                isolated /opt/lib/python*, and bundled /opt/<app> venvs).
-# Usage:         %%include %%{_sourcedir}/python-common.inc
+# Usage:         %%include %%{_xg_tpl_src}/python-common.inc
 #                (Define package toggles and srcname, then invoke %%py_init)
 #
 # Core Components:
@@ -23,9 +23,12 @@
 # ------------------------------------------------------------------------------
 # 1. Baseline RPM Build Engine Directives
 # ------------------------------------------------------------------------------
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
 %global _build_id_links none
 %global debug_package %{nil}
-%global __channel xg
+%{!?__pathfix313:%global __pathfix313 /usr/bin/pathfix3.13.py}
 
 %{!?_unitdir:%global _unitdir %{_prefix}/lib/systemd/system}
 %{!?_sysusersdir:%global _sysusersdir %{_prefix}/lib/sysusers.d}
@@ -97,6 +100,11 @@
   print("%global _py_with_iso_check " .. resolve_bcond("iso_check", nil, "1") .. "\\n")
 }}%{expand:%{lua:
   local pyver = rpm.expand("%{pyver}")
+  local maj_s, min_s = pyver:match("^(%d+)%.(%d+)$")
+  local maj, min = tonumber(maj_s) or 0, tonumber(min_s) or 0
+  if maj < 3 or (maj == 3 and min < 13) then
+    print("%{error:pyver '" .. pyver .. "' is unsupported; Python 3.13+ is required}\\n")
+  end
   local py_pkgver = pyver:gsub("%.", "")
   local py_isolated = rpm.expand("%{py_isolated}")
   local is_bundled = rpm.expand("%{is_bundled_app}")
@@ -219,10 +227,18 @@
     if not replaced then
       table.insert(lines, "    %{?__brp_check_rpaths}")
     end
-    print([=[%global __brp_check_rpaths if [ -x /usr/lib/rpm/check-rpaths ]; then _rpath_log=$(mktemp); _rc=0; QA_RPATHS=0x0002 /usr/lib/rpm/check-rpaths 2>"$_rpath_log" || _rc=$?; grep -Ev "^WARNING 0002: .* contains an invalid rpath '(]=] .. srcbase .. "|" .. py_target_prefix .. [=[)/" "$_rpath_log" >&2 || :; rm -f "$_rpath_log"; [ "$_rc" -eq 0 ]; fi]=] .. "\\n")
+    -- Only suppress/exclude py_target_prefix when it is not /usr (C1 fix)
+    local rpath_re = srcbase .. "/"
+    local sym_re = "^" .. srcbase .. "/.*$"
+    if py_target_prefix ~= "/usr" then
+      rpath_re = "(" .. srcbase .. "|" .. py_target_prefix .. ")/"
+      sym_re = "^(" .. srcbase .. "|" .. py_target_prefix .. ")/.*$"
+      append_unique_regex("__perlcompat_exclude_path", "^" .. py_target_prefix .. "/.*$")
+    end
+    append_unique_regex("__perlcompat_exclude_path", "^" .. srcbase .. "/.*$")
+    print([=[%global __brp_check_rpaths if [ -x /usr/lib/rpm/check-rpaths ]; then _rpath_log=$(mktemp); _rc=0; QA_RPATHS=0x0002 /usr/lib/rpm/check-rpaths 2>"$_rpath_log" || _rc=$?; grep -Ev "^WARNING 0002: .* contains an invalid rpath ']=] .. rpath_re .. [=['" "$_rpath_log" >&2 || :; rm -f "$_rpath_log"; [ "$_rc" -eq 0 ]; fi]=] .. "\\n")
     print("%global __os_install_post \\\\\\n" .. table.concat(lines, " \\\\\\n") .. " \\\\\\n%{nil}\\n")
-    local new_sym = "^(" .. srcbase .. "|" .. py_target_prefix .. ")/.*$"
-    append_unique_regex("__libsymlink_exclude_path", new_sym)
+    append_unique_regex("__libsymlink_exclude_path", sym_re)
   end
 
   local add_prov = ""
@@ -235,12 +251,12 @@
     append_unique_regex("__provides_exclude_from", add_prov)
   end
 
+  -- C2 fix: double-escape perl(:MODULE_COMPAT_.*) and append without clobbering existing __requires_exclude
   local soname_re = rpm.expand("%{?libsoname_regex}")
   if soname_re ~= "" then
-    print("%global __requires_exclude ^(" .. soname_re .. [=[|perl\\(:MODULE_COMPAT_.*\\))$]=] .. "\\n")
-  else
-    print([=[%global __requires_exclude ^perl\\(:MODULE_COMPAT_.*\\)$]=] .. "\\n")
+    append_unique_regex("__requires_exclude", "^(" .. soname_re .. ")$")
   end
+  append_unique_regex("__requires_exclude", "^perl" .. bs .. "(:MODULE_COMPAT_.*" .. bs .. ")$")
   if rpm.expand("%{_py_with_auto_req}") == "0" then
     print("%global __pythondist_requires %{nil}\\n")
   end
@@ -280,12 +296,7 @@
     print("BuildRequires:  python" .. pkgver .. "-Cython\\n")
   end
   if use_rust == "1" then
-    local p = io.popen("command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 && echo OK")
-    local has_rust = p and p:read("*l") or ""
-    if p then p:close() end
-    if has_rust ~= "OK" then
-      print("BuildRequires:  rust cargo\\n")
-    end
+    print("BuildRequires:  rust cargo\\n")
   end
   if is_daemon == "1" then
     local s21 = rpm.expand("%{?SOURCE21}")
@@ -313,7 +324,7 @@ _pydeps_args="--src-dir . --pyver %{pyver} --mode rpm-br" \
 if [ -n "%{_pydeps_extras}" ]; then _pydeps_args="${_pydeps_args} --extras %{_pydeps_extras}"; fi \
 if [ "%{allow_isolated_build}" = "1" ]; then _pydeps_args="${_pydeps_args} --isolated-build"; fi \
 if [ "%{is_bundled_app}" = "1" ]; then _pydeps_args="${_pydeps_args} --skip-runtime"; fi \
-%{__python3} %{SOURCE90} ${_pydeps_args} \
+%{__python3} %{_xg_tpl_src}/pkg-pydeps.py ${_pydeps_args} \
 if [ -n "%{?extra_br}" ]; then for _ebr in %{extra_br}; do echo "${_ebr}"; done; fi
 
 %define py_check_buildrequires \
@@ -322,7 +333,7 @@ if [ "0%{?rhel}" -eq 8 ] && [ "%{_py_with_auto_br}" = "1" ]; then \
   if [ -n "%{_pydeps_extras}" ]; then _pydeps_args="${_pydeps_args} --extras %{_pydeps_extras}"; fi \
   if [ "%{allow_isolated_build}" = "1" ]; then _pydeps_args="${_pydeps_args} --isolated-build"; fi \
   if [ "%{is_bundled_app}" = "1" ]; then _pydeps_args="${_pydeps_args} --skip-runtime"; fi \
-  %{__python3} %{SOURCE90} ${_pydeps_args} \
+  %{__python3} %{_xg_tpl_src}/pkg-pydeps.py ${_pydeps_args} \
 fi
 
 # ------------------------------------------------------------------------------
@@ -347,25 +358,31 @@ if [ "%{use_iso_deps}" = "1" ]; then \
   _iso_pc_path="" \
   _iso_rpaths="" \
   _iso_pkgs="" \
-  for _dep in %{?libdep1} %{?libdep2} %{?iso_extra_deps}; do \
+  for _dep in %{?libdep1} %{?libdep2} %{?libdep3} %{?iso_extra_deps}; do \
     [ -n "$_dep" ] || continue \
     _dep_libdir="%{srcbase}/${_dep}/%{_lib}" \
     _iso_pc_path="${_iso_pc_path:+${_iso_pc_path}:}${_dep_libdir}/pkgconfig" \
     _iso_rpaths="${_iso_rpaths} -Wl,-rpath,${_dep_libdir} -Wl,-rpath-link,${_dep_libdir}" \
   done \
-  for _pkg in %{?libpkg1} %{?libpkg2} %{?iso_extra_pkgs}; do \
-    [ -n "$_pkg" ] && _iso_pkgs="${_iso_pkgs} ${_pkg}" || : \
+  for _pkg in %{?libpkg1} %{?libpkg2} %{?libpkg3} %{?iso_extra_pkgs}; do \
+    [ -n "$_pkg" ] && _iso_pkgs="${_iso_pkgs:+${_iso_pkgs} }${_pkg}" || : \
   done \
+  if [ -z "$_iso_pkgs" ]; then \
+    echo "ERROR: use_iso_deps=1 requires at least one non-empty libpkgN/iso_extra_pkgs" >&2 \
+    exit 1 \
+  fi \
   export PKG_CONFIG_PATH="${_iso_pc_path}${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}" \
-  _ld_opts="-Wl,-z,relro -Wl,-z,now -Wl,--disable-new-dtags" \
+  pkg-config --exists ${_iso_pkgs} \
+  _iso_cflags="$(pkg-config --cflags ${_iso_pkgs})" \
+  _iso_incs="$(pkg-config --cflags-only-I ${_iso_pkgs})" \
+  _iso_libs="$(pkg-config --libs ${_iso_pkgs})" \
+  _ld_opts="%{iso_ld_hardening}" \
   if [ "%{use_ldflags_strip}" = "1" ]; then _ld_opts="-Wl,-s ${_ld_opts}"; fi \
   if [ "%{use_bsymbolic}" = "1" ]; then _ld_opts="-Wl,-Bsymbolic ${_ld_opts}"; fi \
-  if [ -n "$_iso_pkgs" ]; then \
-    export CFLAGS="${CFLAGS} $(pkg-config --cflags ${_iso_pkgs})" \
-    export LDFLAGS="${LDFLAGS} $(pkg-config --libs ${_iso_pkgs}) ${_iso_rpaths} ${_ld_opts}" \
-  else \
-    export LDFLAGS="${LDFLAGS} ${_iso_rpaths} ${_ld_opts}" \
-  fi \
+  export CFLAGS="${_iso_cflags} ${CFLAGS}" \
+  export CXXFLAGS="${_iso_cflags} ${CXXFLAGS:-%{optflags}}" \
+  export CPPFLAGS="${_iso_incs} ${CPPFLAGS:-}" \
+  export LDFLAGS="${LDFLAGS} ${_iso_libs} ${_iso_rpaths} ${_ld_opts}" \
 fi \
 if [ "%{use_rust}" = "1" ]; then \
   command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found in PATH" >&2; exit 1; } \
@@ -379,14 +396,14 @@ fi
 
 %define py_pep517_build \
 %py_setup_env \
-bash %{SOURCE91} build --python "%{__python3}" --pyver "%{pyver}" --wheel-dir "%{_builddir}/%{buildsubdir}/.rpm-wheels" --src-dir "." --isolated-build "%{allow_isolated_build}" %{?py_wheelhouse:--wheelhouse "%{py_wheelhouse}"}
+bash %{_xg_tpl_src}/pkg-pybuild.sh build --python "%{__python3}" --pyver "%{pyver}" --wheel-dir "%{_builddir}/%{buildsubdir}/.rpm-wheels" --src-dir "." --isolated-build "%{allow_isolated_build}" %{?py_wheelhouse:--wheelhouse "%{py_wheelhouse}"}
 
 %define py_pep517_install \
-bash %{SOURCE91} install --python "%{__python3}" --pyver "%{pyver}" --buildroot "%{buildroot}" --prefix "%{py_target_prefix}" --wheel-dir "%{_builddir}/%{buildsubdir}/.rpm-wheels" --src-dir "." --files-out "%{_builddir}/%{buildsubdir}/python_pkg.files" --pure "%{is_pure_python}" --bundled "%{is_bundled_app}" --isolated "%{py_isolated}" --owner "%{py_owner}" --group "%{py_group}" --modname "%{?modname}" --binary-name "%{srcname}" --global-default "%{is_global_default}" --clean-c-sources "%{clean_c_sources}" %{?py_wheelhouse:--wheelhouse "%{py_wheelhouse}"} %{?py_allow_binary:--allow-binary "%{py_allow_binary}"} \
-if [ "%{use_iso_deps}" = "1" ] && [ "%{is_pure_python}" = "0" ]; then \
+bash %{_xg_tpl_src}/pkg-pybuild.sh install --python "%{__python3}" --pyver "%{pyver}" --buildroot "%{buildroot}" --prefix "%{py_target_prefix}" --wheel-dir "%{_builddir}/%{buildsubdir}/.rpm-wheels" --src-dir "." --files-out "%{_builddir}/%{buildsubdir}/python_pkg.files" --pure "%{is_pure_python}" --bundled "%{is_bundled_app}" --isolated "%{py_isolated}" --owner "%{py_owner}" --group "%{py_group}" --modname "%{?modname}" --binary-name "%{srcname}" --global-default "%{is_global_default}" --clean-c-sources "%{clean_c_sources}" %{?py_wheelhouse:--wheelhouse "%{py_wheelhouse}"} %{?py_allow_binary:--allow-binary "%{py_allow_binary}"} \
+if { [ "%{use_iso_deps}" = "1" ] || [ "%{__strip}" = "/bin/true" ]; } && [ "%{is_pure_python}" = "0" ]; then \
   _iso_strip_dir="%{buildroot}%{python3_sitearch}" \
   if [ "%{is_bundled_app}" = "1" ]; then _iso_strip_dir="%{buildroot}%{py_target_prefix}"; fi \
-  bash %{SOURCE98} --extra-dir "${_iso_strip_dir}" \
+  bash %{_xg_tpl_src}/pkg-isostrip.sh --extra-dir "${_iso_strip_dir}" \
 fi
 
 %define py_install_daemon \
@@ -406,9 +423,9 @@ if [ "%{is_daemon}" = "1" ]; then \
 fi
 
 %define py_verify_install \
-bash %{SOURCE92} --python "%{__python3}" --buildroot "%{buildroot}" --prefix "%{py_target_prefix}" --pure "%{is_pure_python}" --bundled "%{is_bundled_app}" %{?py_import_modules:--import-modules "%{py_import_modules}"} %{?py_exclude_imports:--exclude-imports "%{py_exclude_imports}"} \
+bash %{_xg_tpl_src}/pkg-pyverify.sh --python "%{__python3}" --buildroot "%{buildroot}" --prefix "%{py_target_prefix}" --pure "%{is_pure_python}" --bundled "%{is_bundled_app}" %{?py_import_modules:--import-modules "%{py_import_modules}"} %{?py_exclude_imports:--exclude-imports "%{py_exclude_imports}"} \
 if [ "%{use_iso_deps}" = "1" ] && [ "%{_py_with_iso_check}" = "1" ] && [ "%{is_pure_python}" = "0" ]; then \
-  bash %{SOURCE99} --buildroot "%{buildroot}" --srcbase "%{srcbase}" --libsubdir "%{_lib}" --deps "%{?libdep1} %{?libdep2} %{?iso_extra_deps}" %{?iso_forbidden_needed:--forbidden "%{iso_forbidden_needed}"} %{?iso_check_stems:--stems "%{iso_check_stems}"} \
+  bash %{_xg_tpl_src}/pkg-checkiso.sh --buildroot "%{buildroot}" --srcbase "%{srcbase}" --libsubdir "%{_lib}" --deps "%{?libdep1} %{?libdep2} %{?libdep3} %{?iso_extra_deps}" %{?iso_forbidden_needed:--forbidden "%{iso_forbidden_needed}"} %{?iso_check_stems:--stems "%{iso_check_stems}"} \
 fi
 
 %define py_run_tests \

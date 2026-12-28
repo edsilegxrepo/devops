@@ -2,14 +2,17 @@
 # RPM Spec Template for Go Projects (Static Musl + Pure Go or CGO + Bundled C Libs)
 # ==============================================================================
 #
+# PREREQUISITE (once per build host):
+#   /usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+#   (installs /etc/rpm/macros.cs-template defining %%{_xg_tpl_root} / %%{_xg_tpl_src})
+#
 # INSTRUCTIONS FOR CREATING A NEW GO PACKAGE:
 #   TIP: To automate scaffolding, use TEMPLATE/SOURCES/pkg-make.sh:
 #        /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh --platform go --name <name> --version <ver> [options]
 #
 #   Manual Steps:
-#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#   1. Copy this template into SPECS/ (shared helpers load directly from /usr/src/packages/TEMPLATE/SOURCES/):
 #        cp /usr/src/packages/TEMPLATE/SPECS/pkg-go-template-xg.spec SPECS/<name>-xg.spec
-#        cp /usr/src/packages/TEMPLATE/SOURCES/{pkg-common.inc,go-toolchain.inc,pkg-verify.sh,pkg-deb.sh} SOURCES/
 #   2. Set feature toggles below:
 #        use_cgo:            0 = pure Go (CGO_ENABLED=0, Zig NOT used/required)
 #                            1 = static CGO musl via Zig (e.g. SQLite / C libs)
@@ -47,19 +50,19 @@
 %global debug_package %{nil}
 
 # Common Go toolchain validation, completion paths, and package definitions
-%include %{_sourcedir}/go-toolchain.inc
+%include %{_xg_tpl_src}/go-toolchain.inc
 
-# Feature toggles & build target gates (overriding defaults in pkg-common.inc / go-toolchain.inc)
-%global is_daemon          0
+# Feature toggles & build target gates (preserve CLI --define overrides)
+%{!?is_daemon:%global is_daemon                 0}
 # 0 = Pure Go (CGO_ENABLED=0, no Zig, no -buildmode=pie on Linux); 1 = Static CGO via Zig (musl static-pie on Linux)
-%global use_cgo            0
+%{!?use_cgo:%global use_cgo                     0}
 # Enable static-pie on Linux CGO by default; set 0 only if non-PIC C/asm archives fail linking
-%global go_cgo_pie         1
-%global use_sqlite         0
-%global use_bundled_c_lib  0
-%global enable_archive     1
-%global enable_deb         1
-%global enable_windows     1
+%{!?go_cgo_pie:%global go_cgo_pie               1}
+%{!?use_sqlite:%global use_sqlite               0}
+%{!?use_bundled_c_lib:%global use_bundled_c_lib 0}
+%{!?enable_archive:%global enable_archive       1}
+%{!?enable_deb:%global enable_deb               1}
+%{!?enable_windows:%global enable_windows       1}
 
 %if %{use_cgo} && ! %{has_zig}
 %{error:Zig compiler (0.17+) not found in PATH for static CGO musl linking}
@@ -114,16 +117,6 @@ Source1:        sqlite-amalgamation-%{sqlitever}.zip
 %if %{use_bundled_c_lib}
 Source2:        %{clib_archive}
 %endif
-
-%if %{use_cgo}
-Source10:       zig-musl.sh
-%endif
-%if %{enable_deb}
-Source11:       pkg-deb.sh
-%endif
-Source12:       go-toolchain.inc
-Source13:       pkg-common.inc
-Source14:       pkg-verify.sh
 
 %if %{is_daemon}
 Source20:       %{name}.service
@@ -204,9 +197,11 @@ export GOPROXY="%{go_proxy}"
 %endif
 
 
-%if %{with check}
+%if %{with check} || %{with testsuite} || %{with lint}
 %check
+%if %{with check}
 %pkg_check_bins
+%endif
 
 %if %{with lint}
 %go_lint_checks

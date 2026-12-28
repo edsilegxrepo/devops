@@ -2,7 +2,7 @@
 # File:          /usr/src/packages/TEMPLATE/SOURCES/pkg-common.inc
 # Purpose:       Universal RPM package definitions, defaults, and lifecycle macros.
 # Applicability: Shared across all language toolchains (Go, Rust, C/C++).
-# Usage:         %%include %%{_sourcedir}/pkg-common.inc
+# Usage:         %%include %%{_xg_tpl_src}/pkg-common.inc
 #
 # Objectives:
 #   Provide a single source of truth for distro-neutral static packaging rules,
@@ -24,13 +24,17 @@
 #      RPM behavior before package metadata is parsed.
 #   2. Defines lazy overrides (%%{!?var:...}) evaluated when %%build/%%install/%%check
 #      macros expand after Name, Version, gh_tag, and feature toggles are set.
-#   3. Delegates heavy verification and .deb assembly out to SOURCE14 (pkg-verify.sh)
-#      and SOURCE11 (pkg-deb.sh), passing CLI flags derived from spec toggles.
+#   3. Delegates heavy verification and .deb assembly out to pkg-verify.sh and
+#      pkg-deb.sh in /usr/src/packages/TEMPLATE/SOURCES/.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
 # 1. RPM Build Engine Behavior Directives
 # ------------------------------------------------------------------------------
+# Shared template helpers directory (single source of truth)
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+
 # Disable build-id symlinks in /usr/lib/.build-id to prevent conflict errors
 # when packaging multiple standalone static binaries.
 %global _build_id_links none
@@ -42,8 +46,8 @@
 # Disable automatic debuginfo package extraction for statically linked binaries
 %global debug_package   %{nil}
 
-# Packaging channel identifier suffix (e.g. 'xg')
-%global __channel       xg
+# Packaging channel identifier suffix (e.g. 'xg') from macros-cs.inc
+%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
 
 # Helper suffix for standard Release tag (e.g. Release: 1%%{pkg_rel_suffix})
 %global pkg_rel_suffix  %{__os_nodigits}.%{__channel}
@@ -282,7 +286,7 @@ set -- "$@" --no-lintian \
 set -- "$@" --lintian \
 %endif \
 %endif \
-bash %{SOURCE11} "$@"
+bash %{_xg_tpl_src}/pkg-deb.sh "$@"
 
 # Install compiled Linux binary into %%{buildroot}%%{_bindir}/%%{bin_name}
 %define pkg_install_bin \
@@ -317,17 +321,23 @@ fi
 %{?SOURCE23:install -D -p -m 0640 %{SOURCE23} %{buildroot}%{_sysconfdir}/%{name}/%{name}.env} \
 %endif
 
-# Verify static ELF (no PT_INTERP), optional Windows PE32+, and optional .deb via pkg-verify.sh
+# Verify static ELF (no PT_INTERP), optional archives, Windows PE32+, and optional .deb via pkg-verify.sh
 %define pkg_check_bins \
-bash %{SOURCE14} check "bin/%{bin_name}" "%{check_version}" "%{version_flag}" \
+%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb}) \
+bash %{_xg_tpl_src}/pkg-verify.sh check "bin/%{bin_name}" "%{check_version}" "%{version_flag}" \
+%endif \
+%if %{enable_archive} && %{with archive} \
+tar -tJf "%{dist_archive}" >/dev/null \
+%endif \
 %if %{enable_windows} && %{with windows} \
-bash %{SOURCE14} check-win "bin/windows/%{bin_name}.exe" \
+bash %{_xg_tpl_src}/pkg-verify.sh check-win "bin/windows/%{bin_name}.exe" \
+unzip -tq "%{dist_zip}" >/dev/null \
 %endif \
 %if %{enable_deb} && %{with deb} \
 %if %{with lint} \
-bash %{SOURCE14} check-deb "%{dist_deb}" 1 "%{?deb_lintian_suppress}" \
+bash %{_xg_tpl_src}/pkg-verify.sh check-deb "%{dist_deb}" 1 "%{?deb_lintian_suppress}" \
 %else \
-bash %{SOURCE14} check-deb "%{dist_deb}" 0 "%{?deb_lintian_suppress}" \
+bash %{_xg_tpl_src}/pkg-verify.sh check-deb "%{dist_deb}" 0 "%{?deb_lintian_suppress}" \
 %endif \
 %endif
 
@@ -357,8 +367,10 @@ bash %{SOURCE14} check-deb "%{dist_deb}" 0 "%{?deb_lintian_suppress}" \
 #   - %%postun runs %%systemd_postun_with_restart (try-restart only on upgrade $1 -ge 1)
 %define pkg_systemd_scriptlets \
 %if %{with rpm} && %{is_daemon} \
+%if 0%{?rhel} < 10 && 0%{?fedora} == 0 \
 %pre \
 %{?SOURCE21:%{?sysusers_create_compat:%sysusers_create_compat %{SOURCE21}}} \
+%endif \
 \
 %post \
 %systemd_post %{name}.service \

@@ -28,7 +28,7 @@
 #
 # Synopsis:
 #   pkg-apxs.sh <apxs-args...>
-#   ./configure --with-apxs=%{SOURCE96} ...   # or APXS=%{SOURCE96}
+#   ./configure --with-apxs=/usr/src/packages/TEMPLATE/SOURCES/pkg-apxs.sh ...
 #
 # Environment Variables:
 #   APXS_BIN           : Path to apxs binary (default: /usr/bin/apxs)

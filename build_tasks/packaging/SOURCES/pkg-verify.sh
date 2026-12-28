@@ -41,11 +41,16 @@ set -eo pipefail
 
 # Print brief usage synopsis and exit with error status
 usage() {
+  local rc="${1:-1}"
   echo "Usage: $(basename "$0") <check|check-win|check-deb> <artifact_path> [args...]" >&2
-  exit 1
+  exit "$rc"
 }
 
-[ $# -lt 2 ] && usage
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage 0
+fi
+
+[ $# -lt 2 ] && usage 1
 
 SUBCMD="$1"
 shift
@@ -67,7 +72,7 @@ case "$SUBCMD" in
 
     echo "==> Verifying Linux binary structure ($BIN)..."
     # Match both pure static ("statically linked") and Zig static-pie ("static-pie linked")
-    FILE_OUT="$(file "$BIN")"
+    FILE_OUT="$(file -L "$BIN")"
     grep -E -q "ELF (64|32)-bit.*static(ally|-pie)? linked" <<< "$FILE_OUT" || {
       echo "ERROR: $BIN is not a statically linked ELF binary!" >&2
       echo "$FILE_OUT" >&2
@@ -75,7 +80,11 @@ case "$SUBCMD" in
     }
 
     # Reject any binary requesting a dynamic ELF interpreter (e.g., glibc/musl ld.so)
-    INTERP_OUT="$(readelf -l "$BIN" 2> /dev/null || true)"
+    if ! INTERP_OUT="$(readelf -l "$BIN" 2>&1)"; then
+      echo "ERROR: readelf -l failed for $BIN:" >&2
+      echo "$INTERP_OUT" >&2
+      exit 1
+    fi
     if grep -q "INTERP" <<< "$INTERP_OUT"; then
       echo "ERROR: $BIN contains a dynamic linker (PT_INTERP) segment!" >&2
       grep "INTERP" <<< "$INTERP_OUT" >&2
@@ -86,7 +95,15 @@ case "$SUBCMD" in
     if [ -n "$EXP_VER" ] && [ "$VER_FLAG" != "none" ]; then
       echo "==> Verifying binary execution ($BIN $VER_FLAG)..."
       read -r -a FLAG_ARGS <<< "$VER_FLAG"
-      OUT="$("$BIN" "${FLAG_ARGS[@]}" 2>&1 || true)"
+      set +e
+      OUT="$("$BIN" "${FLAG_ARGS[@]}" 2>&1)"
+      _ver_rc=$?
+      set -e
+      if [ "$_ver_rc" -ne 0 ]; then
+        echo "ERROR: $BIN $VER_FLAG exited with status $_ver_rc:" >&2
+        echo "$OUT" >&2
+        exit 1
+      fi
       if [[ "$OUT" != *"$EXP_VER"* ]]; then
         echo "ERROR: $BIN $VER_FLAG output does not contain expected version '$EXP_VER'!" >&2
         echo "$OUT" >&2
@@ -106,12 +123,21 @@ case "$SUBCMD" in
     fi
 
     echo "==> Verifying Windows binary structure ($BIN)..."
-    FILE_OUT="$(file "$BIN")"
+    FILE_OUT="$(file -L "$BIN")"
     grep -E -q "PE32\+ executable.*for MS Windows" <<< "$FILE_OUT" || {
       echo "ERROR: $BIN is not a valid 64-bit Windows PE executable!" >&2
       echo "$FILE_OUT" >&2
       exit 1
     }
+
+    if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then
+      _bad_dlls="$(x86_64-w64-mingw32-objdump -p "$BIN" | awk '/DLL Name:/ {print $3}' | grep -iE '^(libgcc|libwinpthread|libstdc\+\+|libcrypto|libssl|libsqlite|sqlite3|msys|cygwin)' || true)"
+      if [ -n "$_bad_dlls" ]; then
+        echo "ERROR: $BIN imports non-system runtime DLL(s):" >&2
+        printf '  %s\n' "${_bad_dlls//$'\n'/$'\n  '}" >&2
+        exit 1
+      fi
+    fi
 
     echo "==> Windows binary verification passed for $BIN"
     ;;

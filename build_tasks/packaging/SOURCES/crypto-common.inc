@@ -4,7 +4,7 @@
 #                specs (C/C++ isolated stacks and archful Python extensions).
 # Usage:         Included when a spec sets %%global use_crypto 1:
 #                  %%if %%{use_crypto}
-#                  %%include %%{_sourcedir}/crypto-common.inc
+#                  %%include %%{_xg_tpl_src}/crypto-common.inc
 #                  %%endif
 #
 # Profiles (override via rpmbuild --define 'crypto_lib <profile>'):
@@ -23,9 +23,11 @@
 # ==============================================================================
 
 # Ensure base isolation macros (_suffix, srcbase, _prefix_sys) are available
-%{!?srcbase:%include %{_sysconfdir}/rpm/includes/macros-cs.inc}
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
 
-%{!?crypto_lib:%global crypto_lib aws-lc}
+%{!?crypto_lib:%global crypto_lib %{iso_default_crypto}}
 
 %if "%{crypto_lib}" == "aws-lc"
 %global crypto_dep              aws-lc
@@ -36,7 +38,7 @@
 %global crypto_alias            bssl
 %global crypto_type             boringssl
 %global crypto_is_iso           1
-%global crypto_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+
+%global crypto_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+|libssl41\\.so.*|libcrypto41\\.so.*
 %global crypto_check_stems      libssl libcrypto
 %global crypto_soname_regex     %{nil}
 %else
@@ -49,7 +51,7 @@
 %global crypto_alias            ossl
 %global crypto_type             ossl
 %global crypto_is_iso           0
-%global crypto_forbidden_needed %{nil}
+%global crypto_forbidden_needed libssl-awslc\\.so.*|libcrypto-awslc\\.so.*|libssl41\\.so.*|libcrypto41\\.so.*
 %global crypto_check_stems      %{nil}
 %global crypto_soname_regex     %{nil}
 %else
@@ -62,7 +64,7 @@
 %global crypto_alias            ossl
 %global crypto_type             ossl
 %global crypto_is_iso           1
-%global crypto_forbidden_needed %{nil}
+%global crypto_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+|libssl-awslc\\.so.*|libcrypto-awslc\\.so.*
 %global crypto_check_stems      libssl libcrypto
 %global crypto_soname_regex     lib(ssl|crypto)%{crypto_soname}
 %else
@@ -79,4 +81,8 @@ BuildRequires:  %{crypto_pkg}-devel \
 %endif
 
 %define crypto_requires \
-Requires:       %{crypto_pkg}-libs%{?_isa}
+%if "%{crypto_lib}" == "openssl" \
+Requires:       %{crypto_pkg}-libs%{?_isa} >= 3.5 \
+%else \
+Requires:       %{crypto_pkg}-libs%{?_isa} \
+%endif

@@ -31,10 +31,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib  # Python 3.11+ stdlib
-except ImportError:  # pragma: no cover - EL8 / Python < 3.11 fallback
-    from pip._vendor import tomli as tomllib  # type: ignore[no-redef]
+if sys.version_info < (3, 13):
+    sys.exit(
+        f"ERROR: pkg-pydeps.py requires Python 3.13+, got {sys.version.split()[0]}."
+    )
+
+import tomllib  # Python 3.13+ required (stdlib since 3.11)
 
 try:
     from packaging.markers import Marker
@@ -336,13 +338,22 @@ def _split_cfg_list(raw: str) -> list[str]:
     return items
 
 
+def _is_within_src(cand: Path, src_root: Path) -> bool:
+    """Return True only when resolved candidate path lies inside src_root."""
+    resolved_root = src_root.resolve()
+    try:
+        return cand.is_relative_to(resolved_root)
+    except AttributeError:  # Python < 3.9
+        return cand == resolved_root or resolved_root in cand.parents
+
+
 def parse_setup_cfg(src_dir: Path, meta: PackageMetadata) -> None:
     """Populate PackageMetadata from setup.cfg when present."""
     cfg_path = src_dir / "setup.cfg"
     if not cfg_path.is_file():
         return
 
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(cfg_path, encoding="utf-8")
 
     if parser.has_section("metadata"):
@@ -444,10 +455,10 @@ class _SetupAstResolver:
                     req_file = self.eval_node(target.args[0])
                     if isinstance(req_file, str):
                         cand = (self.src_dir / req_file).resolve()
-                        if cand.is_file() and str(cand).startswith(str(self.src_dir.resolve())):
+                        if cand.is_file() and _is_within_src(cand, self.src_dir):
                             return [
                                 ln.split("#", 1)[0].strip()
-                                for ln in cand.read_text(encoding="utf-8").splitlines()
+                                for ln in cand.read_text(encoding="utf-8", errors="replace").splitlines()
                                 if ln.split("#", 1)[0].strip()
                             ]
         # Static Path("requirements.txt").read_text(...).splitlines()
@@ -459,10 +470,10 @@ class _SetupAstResolver:
                     req_file = self.eval_node(target.args[0])
                     if isinstance(req_file, str):
                         cand = (self.src_dir / req_file).resolve()
-                        if cand.is_file() and str(cand).startswith(str(self.src_dir.resolve())):
+                        if cand.is_file() and _is_within_src(cand, self.src_dir):
                             return [
                                 ln.split("#", 1)[0].strip()
-                                for ln in cand.read_text(encoding="utf-8").splitlines()
+                                for ln in cand.read_text(encoding="utf-8", errors="replace").splitlines()
                                 if ln.split("#", 1)[0].strip()
                             ]
         # Static open("file").read() and Path("file").read_text()
@@ -472,7 +483,7 @@ class _SetupAstResolver:
                 f_arg = self.eval_node(target.args[0])
                 if isinstance(f_arg, str):
                     cand = (self.src_dir / f_arg).resolve()
-                    if cand.is_file() and str(cand).startswith(str(self.src_dir.resolve())):
+                    if cand.is_file() and _is_within_src(cand, self.src_dir):
                         return cand.read_text(encoding="utf-8", errors="replace")
             elif isinstance(target, ast.Name) and isinstance(self.env.get(target.id), str):
                 return self.env[target.id]
@@ -482,7 +493,7 @@ class _SetupAstResolver:
                 f_arg = self.eval_node(target.args[0])
                 if isinstance(f_arg, str):
                     cand = (self.src_dir / f_arg).resolve()
-                    if cand.is_file() and str(cand).startswith(str(self.src_dir.resolve())):
+                    if cand.is_file() and _is_within_src(cand, self.src_dir):
                         return cand.read_text(encoding="utf-8", errors="replace")
         # Static string .splitlines() / .strip() / os.path.join(...)
         if func_name in ("splitlines", "strip") and isinstance(call.func, ast.Attribute):
@@ -549,7 +560,7 @@ class _SetupAstResolver:
                             f_arg = self.eval_node(item.context_expr.args[0])
                             if isinstance(f_arg, str):
                                 cand = (self.src_dir / f_arg).resolve()
-                                if cand.is_file() and str(cand).startswith(str(self.src_dir.resolve())):
+                                if cand.is_file() and _is_within_src(cand, self.src_dir):
                                     self.env[item.optional_vars.id] = cand.read_text(encoding="utf-8", errors="replace")
                 self._walk_stmts(stmt.body)
             elif isinstance(stmt, ast.If):
@@ -744,7 +755,7 @@ def parse_setup_py(src_dir: Path, meta: PackageMetadata) -> None:
                         if isinstance(ep, str) and "=" in ep:
                             meta.console_scripts.append(ep.split("=", 1)[0].strip())
                 elif isinstance(val, str) and val.strip():
-                    ep_parser = configparser.ConfigParser()
+                    ep_parser = configparser.ConfigParser(interpolation=None)
                     try:
                         ep_parser.read_string(val)
                         if ep_parser.has_section("console_scripts"):
@@ -842,7 +853,12 @@ def _pythondistdeps_supports_pep503() -> bool:
 
 def _bump_rpm_upper(ver_str: str) -> str:
     """Compute exclusive upper bound for PEP 440 ~= compatible release operator."""
-    parts = [int(p) for p in ver_str.split(".") if p.isdigit()]
+    parts: list[int] = []
+    for p in ver_str.split("."):
+        m = re.match(r"^(\d+)", p)
+        if not m:
+            break
+        parts.append(int(m.group(1)))
     if len(parts) <= 1:
         return str((parts[0] + 1) if parts else 1)
     parts = parts[:-1]
@@ -869,8 +885,11 @@ def _format_rpm_dep_fallback(req: Requirement, pyver: str) -> str:
             else:
                 clauses.append(f"{dist_tok} = {ver}")
         elif op == "!=":
-            clean_v = ver[:-2] if ver.endswith(".*") else ver
-            clauses.append(f"({dist_tok} < {clean_v} or {dist_tok} > {clean_v})")
+            if ver.endswith(".*"):
+                base = ver[:-2]
+                clauses.append(f"({dist_tok} < {base} or {dist_tok} >= {_bump_rpm_upper(base + '.0')})")
+            else:
+                clauses.append(f"({dist_tok} < {ver} or {dist_tok} > {ver})")
         elif op == "~=":
             clauses.append(f"({dist_tok} >= {ver} with {dist_tok} < {_bump_rpm_upper(ver)})")
         elif op in (">=", "<=", ">", "<"):
@@ -1051,6 +1070,14 @@ def main() -> int:
         help="Emit JSON output in --mode spec-preview",
     )
     args = parser.parse_args()
+
+    pyver_match = re.fullmatch(r"3\.(\d+)", args.pyver)
+    if not pyver_match or int(pyver_match.group(1)) < 13:
+        print(
+            f"ERROR: Target --pyver '{args.pyver}' is unsupported; Python 3.13+ is required.",
+            file=sys.stderr,
+        )
+        return 2
 
     src_dir = Path(args.src_dir)
     if not src_dir.is_dir():

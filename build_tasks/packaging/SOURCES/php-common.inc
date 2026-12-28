@@ -10,8 +10,8 @@
 # Usage (at top of spec, BEFORE Name/BuildRequires/Requires):
 #   %%bcond_with isolated
 #   # Optional (if extension links /opt/lib C libraries):
-#   %%include %%{_sourcedir}/iso-common.inc
-#   %%include %%{_sourcedir}/php-common.inc
+#   %%include %%{_xg_tpl_src}/iso-common.inc
+#   %%include %%{_xg_tpl_src}/php-common.inc
 #   # Optional override for non-8.6 PHP (e.g. --define 'php_vertag 85'):
 #   # defaults to php_vertag=86
 #
@@ -35,44 +35,30 @@
 #   %%php_iso_setup_env          Runs %%iso_setup_env, unsets LIBS, appends system PKG_CONFIG_PATH
 #   %%php_prep_makefile          Rewrites INSTALL_ROOT -> DESTDIR in Makefile.global
 #   %%php_clean_buildroot        Safely removes %%{buildroot} (refuses critical system paths)
-#   %%php_strip_ext              Strips NTS/ZTS extension DSOs & removes .la/.a via SOURCE98
+#   %%php_strip_ext              Strips NTS/ZTS extension DSOs & removes .la/.a via pkg-isostrip.sh
 #   %%php_check_load [mod]       Minimal --no-php-ini load smoke test (NTS + ZTS)
 #   %%php_check_version hdr mac  Verifies upstream #define macro matches %%{version}
 #   %%php_install_pecl_docs [d]  Installs role="doc" files from package.xml
 #   %%php_install_pecl_tests [d] Installs role="test" files from package.xml
 # ==============================================================================
 
+%{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
+%{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
+%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
+
 %global _build_id_links none
 %global debug_package %{nil}
-%global __channel xg
 # PHP extensions ship no Perl modules; prevent EL10 perlcompat.attr from emitting
 # empty perl(:MODULE_COMPAT_) Requires when perl macros are undefined.
 %global __perlcompat_exclude_path .*
 
 # Build PHP extensions with GCC 14+ across all EL releases
-# (gcc-toolset-14 on EL8/EL9; native GCC 14+ on EL10+).
-%if 0%{?rhel} >= 10 || 0%{?__osid} >= 10
-%global dtsprefix        %{nil}
-%global dtsenable        %{nil}
-%else
-%global dtsprefix        gcc-toolset-14-
-%global dtsenable        source scl_source enable gcc-toolset-14 || :
-%global ___build_pre     %{___build_pre}; source scl_source enable gcc-toolset-14 || :
-%endif
+# (gcc-toolset-14 on EL8/EL9 via deferred __spec_build_pre; native GCC 14+ on EL10+).
+%{xg_enable_dts}
 
-# iso-common.inc defines with_tests/with_docs as 0 when unset, which makes RPM's
-# %%{with tests}/%%{with docs} evaluate TRUE (definedness test); clear unless passed.
-%{!?_with_tests:%undefine with_tests}
-%{!?_with_docs:%undefine with_docs}
-
-%{!?php_vertag:%global php_vertag 86}
+%{!?php_vertag:%global php_vertag %{iso_php_vertag}}
 
 %if %{with isolated}
-# Ensure isolation base macros exist even for pure PECL extensions that do not
-# include iso-common.inc directly (extensions with C deps should still include
-# iso-common.inc BEFORE php-common.inc to get iso_setup_env / iso_check_elf).
-%{!?srcbase:%include %{_sysconfdir}/rpm/includes/macros-cs.inc}
-
 # Target isolated PHP tree (macros supplied by php%%{php_vertag}%%{_suffix}-devel)
 %global php_prefix_dir   %{srcbase}/php%{php_vertag}
 %global php_pkg_prefix   php%{php_vertag}%{_suffix}
@@ -88,9 +74,10 @@
 %if %{!?iso_strip_elf:1}%{?iso_strip_elf:0}
 %global __brp_check_rpaths if [ -x /usr/lib/rpm/check-rpaths ]; then _rpath_log=$(mktemp); _rc=0; QA_RPATHS=0x0002 /usr/lib/rpm/check-rpaths 2>"$_rpath_log" || _rc=$?; grep -Ev "^WARNING 0002: .* contains an invalid rpath '%{srcbase}/" "$_rpath_log" >&2 || :; rm -f "$_rpath_log"; [ "$_rc" -eq 0 ]; fi
 %global __os_install_post \
-    /usr/lib/rpm/brp-compress %{php_prefix_dir}\
+    if [ -d "%{buildroot}%{php_prefix_dir}/share/man" ] || [ -d "%{buildroot}%{php_prefix_dir}/man" ]; then /usr/lib/rpm/brp-compress "%{php_prefix_dir}"; fi\
     /usr/lib/rpm/brp-strip /usr/bin/strip\
     /usr/lib/rpm/brp-strip-comment-note /usr/bin/strip /usr/bin/objdump\
+    %{?__brp_mangle_shebangs}\
     %{?__brp_check_rpaths}\
     %{nil}
 %global __libsymlink_exclude_path %{?__libsymlink_exclude_path:%{__libsymlink_exclude_path}|}^%{srcbase}/.*$
@@ -166,7 +153,7 @@ export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}%{_prefix_sys}/%{
 
 %define php_prep_makefile \
 if [ -f Makefile.global ]; then _mkglobal=Makefile.global; else _mkglobal=build/Makefile.global; fi \
-sed -e 's/INSTALL_ROOT/DESTDIR/' -i "${_mkglobal}" \
+sed -e 's/INSTALL_ROOT/DESTDIR/g' -i "${_mkglobal}" \
 %{nil}
 
 %define php_clean_buildroot \
@@ -179,7 +166,7 @@ esac \
 %{nil}
 
 %define php_strip_ext \
-bash %{SOURCE98} \\\
+bash %{_xg_tpl_src}/pkg-isostrip.sh \\\
   --extra-dir "%{buildroot}%{php_extdir}" \\\
 %if %{with_zts} \
   --extra-dir "%{buildroot}%{php_ztsextdir}" \\\
@@ -203,8 +190,10 @@ bash %{SOURCE98} \\\
 
 %define php_check_version() \
 if [ -f "%1" ]; then \
-  _extver=$(sed -n '/#define %2/{s/.*[[:space:]]\\+"//;s/".*$//;p}' "%1") \
-  if [ -n "${_extver}" ] && [ "x${_extver}" != "x%{version}" ]; then \
+  _extver=$(sed -En '/#define[[:space:]]+%2[[:space:]]+"/{s/^[^"]*"//;s/".*$//;p;q}' "%1") \
+  if [ -z "${_extver}" ]; then \
+    echo "WARNING: Macro '%2' not found in '%1'; skipping version check" >&2 \
+  elif [ "x${_extver}" != "x%{version}" ]; then \
     echo "ERROR: Upstream version is ${_extver}, expecting %{version}" >&2 \
     exit 1 \
   fi \
@@ -212,13 +201,14 @@ fi \
 %{nil}
 
 %define php_install_pecl_docs() \
-for _f in $(grep 'role="doc"' package.xml | sed -e 's/^.*name="//;s/".*$//'); do \
-  [ -f "%{?1:%{1}/}${_f}" ] && install -D -p -m 0644 "%{?1:%{1}/}${_f}" "%{buildroot}%{pecl_docdir}/%{pecl_name}/${_f}" || : \
+grep 'role="doc"' package.xml | sed -nE 's/.*name="([^"]+)".*/\1/p' | while IFS= read -r _f; do \
+  [ -n "${_f}" ] && [ -f "%{?1:%{1}/}${_f}" ] && install -D -p -m 0644 "%{?1:%{1}/}${_f}" "%{buildroot}%{pecl_docdir}/%{pecl_name}/${_f}" || : \
 done \
 %{nil}
 
 %define php_install_pecl_tests() \
-for _f in $(grep 'role="test"' package.xml | sed -e 's/^.*name="//;s/".*$//'); do \
+grep 'role="test"' package.xml | sed -nE 's/.*name="([^"]+)".*/\1/p' | while IFS= read -r _f; do \
+  [ -n "${_f}" ] || continue \
   [ -f "%{?1:%{1}/}tests/${_f}" ] && install -D -p -m 0644 "%{?1:%{1}/}tests/${_f}" "%{buildroot}%{pecl_testdir}/%{pecl_name}/tests/${_f}" || : \
   [ -f "%{?1:%{1}/}${_f}" ]       && install -D -p -m 0644 "%{?1:%{1}/}${_f}"       "%{buildroot}%{pecl_testdir}/%{pecl_name}/${_f}" || : \
 done \

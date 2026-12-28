@@ -14,6 +14,7 @@
 #   - find_zig()      : Locates zig across $PATH and standard enterprise paths.
 #   - cargo           : Exports CARGO_TARGET_* / CC_* / CXX_* / AR_* and runs cargo.
 #   - build-sqlite    : Compiles static `libsqlite3.a` from amalgamation source.
+#   - build-openssl   : Static cross-compile + install for OpenSSL (musl via Zig / Windows mingw64).
 #   - build-autotools : Static cross-compile + install for autotools C libraries.
 #   - check/check-win : Legacy verification aliases delegating to `pkg-verify.sh`.
 #   - ar/ranlib/cc/c++: Multi-call compiler/linker dispatcher normalizing targets.
@@ -35,6 +36,11 @@
 #   2. Static SQLite Amalgamation Helper:
 #        zig-musl.sh build-sqlite <target_triple> <sqlite_src_dir> <out_libdir> [cflags...]
 #        -> Compiles sqlite3.c and archives libsqlite3.a via Zig for the target.
+#
+#   2a. Static OpenSSL Cross-Compile Helper:
+#        zig-musl.sh build-openssl <target_triple> <openssl_src_dir> <install_dir> [configure_args...]
+#        -> Builds static libcrypto.a/libssl.a in an isolated temp copy of a clean/unconfigured
+#           <openssl_src_dir> (Linux musl via Zig, Windows x86_64 via mingw64) and installs into <install_dir>.
 #
 #   3. Static Autotools C Library Helper:
 #        zig-musl.sh build-autotools <target_triple> <src_dir> <install_dir> [configure_args...]
@@ -107,6 +113,10 @@ if [ "$1" = "cargo" ]; then
   CARGO_TARGET_KEY=$(echo "${TARGET_TRIPLE}" | tr '[:lower:]-' '[:upper:]_')
 
   SELF="$(readlink -f "$0")"
+  if [ ! -x "${SELF}" ]; then
+    echo "ERROR: ${SELF} must be executable (+x) for cargo wrapper mode!" >&2
+    exit 1
+  fi
   export TARGET_TRIPLE
 
   if [[ "$TARGET_TRIPLE" == *windows* ]]; then
@@ -119,6 +129,8 @@ if [ "$1" = "cargo" ]; then
     fi
   else
     export "CARGO_TARGET_${CARGO_TARGET_KEY}_RUSTFLAGS=-C linker=${SELF} -C link-self-contained=no${RUSTFLAGS:+ ${RUSTFLAGS}}"
+    # Cargo ignores CARGO_TARGET_<KEY>_RUSTFLAGS whenever RUSTFLAGS is set in env.
+    unset RUSTFLAGS
     export "CC_${TARGET_SNAKE}=${SELF}"
     export "TARGET_CC=${SELF}"
     export "CXX_${TARGET_SNAKE}=${SELF} c++"
@@ -151,8 +163,111 @@ if [ "$1" = "build-sqlite" ]; then
     exit 1
   fi
   mkdir -p "${OUT_LIBDIR}"
+  rm -f -- "${OUT_LIBDIR}/libsqlite3.a" "${OUT_LIBDIR}/sqlite3.o"
   "$ZIG_BIN" cc -target "${CC_TARGET}" "$@" -c "${SQLITE_SRC}/sqlite3.c" -o "${OUT_LIBDIR}/sqlite3.o"
   "$ZIG_BIN" ar rcs "${OUT_LIBDIR}/libsqlite3.a" "${OUT_LIBDIR}/sqlite3.o"
+  exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# 2a. Static OpenSSL Cross-Compile Helper (Linux musl via Zig / Windows mingw64)
+# ------------------------------------------------------------------------------
+if [ "$1" = "build-openssl" ]; then
+  shift
+  OSSL_TARGET="$1"
+  OSSL_SRC="$2"
+  INSTALL_DIR="$3"
+  shift 3 || {
+    echo "Usage: $(basename "$0") build-openssl <target_triple> <openssl_src_dir> <install_dir> [configure_args...]" >&2
+    exit 1
+  }
+  if [ -z "$OSSL_TARGET" ] || [ -z "$INSTALL_DIR" ]; then
+    echo "ERROR: build-openssl requires non-empty <target_triple> and <install_dir>!" >&2
+    exit 1
+  fi
+  if [ ! -f "${OSSL_SRC}/Configure" ]; then
+    echo "ERROR: OpenSSL Configure script not found in '${OSSL_SRC}'!" >&2
+    exit 1
+  fi
+  _inst_real="$(realpath -m -- "$INSTALL_DIR")"
+  _src_real="$(realpath -m -- "$OSSL_SRC")"
+  case "$_inst_real" in
+    ""|"/"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/u01"|"/usr"|"/var")
+      echo "ERROR: Refusing unsafe INSTALL_DIR '${INSTALL_DIR}' (resolved: '${_inst_real}')!" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$_inst_real" = "$_src_real" ]; then
+    echo "ERROR: INSTALL_DIR must not equal OSSL_SRC ('${_src_real}')!" >&2
+    exit 1
+  fi
+  rm -rf -- "${_inst_real}"
+  mkdir -p "${_inst_real}"
+  # Build inside an isolated copy so Linux and Windows targets never share generated headers.
+  _ossl_work="$(mktemp -d)"
+  trap 'rm -rf -- "${_ossl_work}"' EXIT
+  cp -a "${_src_real}" "${_ossl_work}/src"
+  SELF="$(readlink -f "$0")"
+  if [[ "$OSSL_TARGET" == *windows* ]] || [[ "$OSSL_TARGET" == *mingw* ]]; then
+    _win_arch="${OSSL_TARGET%%-*}"
+    case "$_win_arch" in
+      x86_64) _ossl_cfg_target="mingw64" ;;
+      *) echo "ERROR: Unsupported Windows OpenSSL architecture '${_win_arch}' (expected x86_64)!" >&2; exit 1 ;;
+    esac
+    _win_prefix="${_win_arch}-w64-mingw32"
+    command -v "${_win_prefix}-gcc" >/dev/null 2>&1 || {
+      echo "ERROR: ${_win_prefix}-gcc not found in PATH for build-openssl!" >&2
+      exit 1
+    }
+    (
+      cd "${_ossl_work}/src"
+      unset CC AR RANLIB CFLAGS LDFLAGS
+      ./Configure "${_ossl_cfg_target}" \
+        --cross-compile-prefix="${_win_prefix}-" \
+        --prefix="${_inst_real}" \
+        --libdir=lib \
+        no-shared no-tests no-dso no-engine no-async no-zlib \
+        "$@"
+      make -j"$(nproc)" build_libs
+      make install_dev
+    )
+  else
+    if [ -z "$ZIG_BIN" ]; then
+      echo "ERROR: zig compiler not found in PATH for build-openssl!" >&2
+      exit 1
+    fi
+    _o_arch="${OSSL_TARGET%%-*}"
+    _wrap="${_ossl_work}/wrap"
+    mkdir -p "${_wrap}"
+    cat > "${_wrap}/cc" <<EOF_CC
+#!/bin/sh
+exec bash "${SELF}" cc -target "${OSSL_TARGET}" "\$@"
+EOF_CC
+    cat > "${_wrap}/ar" <<EOF_AR
+#!/bin/sh
+exec bash "${SELF}" ar "\$@"
+EOF_AR
+    cat > "${_wrap}/ranlib" <<EOF_RL
+#!/bin/sh
+exec bash "${SELF}" ranlib "\$@"
+EOF_RL
+    chmod 0755 "${_wrap}/cc" "${_wrap}/ar" "${_wrap}/ranlib"
+    (
+      cd "${_ossl_work}/src"
+      CC="${_wrap}/cc" \
+      AR="${_wrap}/ar" \
+      RANLIB="${_wrap}/ranlib" \
+      CFLAGS="${CFLAGS:--O2 -fPIC}" \
+      ./Configure "linux-${_o_arch}" \
+        --prefix="${_inst_real}" \
+        --openssldir=/etc/pki/tls \
+        --libdir=lib \
+        no-shared no-tests no-dso no-engine no-async no-zlib \
+        "$@"
+      make -j"$(nproc)" build_libs
+      make install_dev
+    )
+  fi
   exit 0
 fi
 
@@ -176,18 +291,32 @@ if [ "$1" = "build-autotools" ]; then
     echo "ERROR: build-autotools requires non-empty <target_triple> and <install_dir>!" >&2
     exit 1
   fi
-  # Guard against destructive rm -rf on empty or system-critical paths
-  case "$INSTALL_DIR" in
-    "/"|"."|".."|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/u01"|"/usr"|"/var")
-      echo "ERROR: Refusing unsafe INSTALL_DIR '${INSTALL_DIR}'!" >&2
+  # Reject path traversal or separators in CC_TARGET before constructing CLIB_BUILD
+  case "$CC_TARGET" in
+    */*|*..*|-*)
+      echo "ERROR: Unsafe CC_TARGET '${CC_TARGET}'!" >&2
       exit 1
       ;;
   esac
+  # Canonicalize and guard against destructive rm -rf on shallow/system paths or CLIB_SRC
+  _inst_real="$(realpath -m -- "$INSTALL_DIR")"
+  _src_real="$(realpath -m -- "$CLIB_SRC")"
+  case "$_inst_real" in
+    ""|"/"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/u01"|"/usr"|"/var")
+      echo "ERROR: Refusing unsafe INSTALL_DIR '${INSTALL_DIR}' (resolved: '${_inst_real}')!" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$_inst_real" = "$_src_real" ]; then
+    echo "ERROR: INSTALL_DIR must not equal CLIB_SRC ('${_src_real}')!" >&2
+    exit 1
+  fi
   if [ ! -f "${CLIB_SRC}/configure" ]; then
     echo "ERROR: configure script not found in '${CLIB_SRC}'!" >&2
     exit 1
   fi
-  CLIB_BUILD="${CLIB_SRC}/build-${CC_TARGET}"
+  CLIB_BUILD="${_src_real}/build-${CC_TARGET}"
+  INSTALL_DIR="${_inst_real}"
   rm -rf -- "${CLIB_BUILD}" "${INSTALL_DIR}"
   mkdir -p "${CLIB_BUILD}" "${INSTALL_DIR}"
   pushd "${CLIB_BUILD}" >/dev/null

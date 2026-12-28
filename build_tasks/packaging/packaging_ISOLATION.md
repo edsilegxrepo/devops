@@ -1,43 +1,54 @@
-# `/opt/lib` Isolation Architecture & Design Flow
+# `/opt/lib` Isolation Architecture & Reference Design
 
 ## Contents
 - [1. Goals & Core Principles](#1-goals--core-principles)
 - [2. Why This Design (EL8 Lessons Learned)](#2-why-this-design-el8-lessons-learned)
 - [3. Architecture & Dependency Flow](#3-architecture--dependency-flow)
-- [4. Verified Current State of `/opt/lib`](#4-verified-current-state-of-optlib)
-- [5. Path, Linking & Naming Conventions](#5-path-linking--naming-conventions)
-- [6. Operational Considerations](#6-operational-considerations)
-- [7. `aws-lc` Compatibility Watch-Outs](#7-aws-lc-compatibility-watch-outs)
-- [8. Design & Migration Flow](#8-design--migration-flow)
-- [9. Open Decisions](#9-open-decisions)
+- [4. Abstracted Architectural Categories](#4-abstracted-architectural-categories)
+  - [4.1 Package Placement Buckets](#41-package-placement-buckets)
+  - [4.2 TLS / Crypto Backend Categories](#42-tls--crypto-backend-categories)
+  - [4.3 CLI & Symlink Exposure Policy (`/usr/local/bin`)](#43-cli--symlink-exposure-policy-usrlocalbin)
+  - [4.4 Data-Format & ABI Compatibility Boundaries](#44-data-format--abi-compatibility-boundaries)
+- [5. Verified Current State (AlmaLinux 9.9 Host)](#5-verified-current-state-almalinux-99-host)
+- [6. Build, Linking & Metadata Hygiene Contracts](#6-build-linking--metadata-hygiene-contracts)
+  - [6.1 Runtime Resolution (`DT_RPATH`)](#61-runtime-resolution-dt_rpath)
+  - [6.2 Single-Source-of-Truth `TEMPLATE` & Host Bootstrap](#62-single-source-of-truth-template--host-bootstrap)
+  - [6.3 Transitive Metadata Hygiene (`.la`, `.pc`, `*-config`, `libtool`)](#63-transitive-metadata-hygiene-la-pc--config-libtool)
+  - [6.4 Toolchain & Runtime Invariants (`gcc-toolset-14`, Python 3.13+, `pathfix3.13.py`)](#64-toolchain--runtime-invariants-gcc-toolset-14-python-313-pathfix313py)
+  - [6.5 RPM Metadata & `%check` Isolation Guard (`pkg-checkiso.sh`)](#65-rpm-metadata--check-isolation-guard-pkg-checkisosh)
+  - [6.6 `pip` Binary Module Isolation Design](#66-pip-binary-module-isolation-design)
+- [7. Operational Considerations & Rebuild DAG](#7-operational-considerations--rebuild-dag)
+- [8. `aws-lc` Compatibility Watch-Outs & Escape Hatches](#8-aws-lc-compatibility-watch-outs--escape-hatches)
+- [9. Open Items & Cleanup Backlog](#9-open-items--cleanup-backlog)
 - [10. Related Helpers & Documentation](#10-related-helpers--documentation)
 
 ---
 
 ## 1. Goals & Core Principles
 
-1. **Leave stock OS libraries stock** — never replace OS packages that share system SONAMEs (`openssl`, `openldap`, `libcurl`, `krb5`, `libssh`, `platform-python`, `platform-python-pip`). System tools (`dnf`, `rpm`, `sudo`, `sssd`) must stay on the distribution ABI.
+1. **Leave stock OS libraries stock** — never replace OS packages that share system SONAMEs (`openssl`, `openldap`, `libcurl`, `krb5`, `libssh`, `lmdb`, `platform-python`, `platform-python-pip`). System tools (`dnf`, `rpm`, `sudo`, `sssd`) must stay on the distribution ABI.
 2. **All custom `.xg` packages consume the isolated `/opt/lib` C stack** — including custom runtimes (`perl`, `python`, `php`), CLI tools (`git`, `nghttp2`, `ngtcp2`), and proxies/`httpd` modules (`mod_perl`, `mod_php`, `mod_wsgi`), whether the package's own install prefix is `/usr` or `/opt/lib`.
-3. **One cohesive `/opt/lib` tree (default `aws-lc`, opt-in `openssl-cs`)** — keep `curl`, `openldap`, `libpq`, `krb5`, etc. on one isolated TLS stack (`aws-lc` default). `openssl-cs` 4.1.1 is available via `crypto-common.inc` for standalone/separate stacks only — never mix it in-process with `aws-lc` consumers (such as `libcurl-cs` or `httpd`).
-4. **Per-process TLS consistency** — every binary and dynamically loaded `.so` module inside a single process (especially `httpd` hosting `mod_perl`, `mod_php`, and `mod_wsgi`) must link against the **same** TLS and OpenLDAP stack (no mixing `libcrypto-awslc.so.1`, `libcrypto.so.3`, and `libcrypto.so.1.1`, and no mixing `libldap.so.2` and `libldap-2.4.so.2`).
-5. **Dual-mode runtime prefixes for `httpd` interoperability** — Perl 5.44.x resides at `/opt/lib/perl5`, while Python (`3.13`, `3.14`, `3.15`) and PHP (`8.6`) provide conditional `--with isolated` / `--without isolated` builds (`/opt/lib/{python313,314,315,php86}` vs `/usr`), always linking against the isolated `/opt/lib` C libraries so `mod_perl`, `mod_php`, and `mod_wsgi` work safely in-process.
-6. **Identical behavior across EL8, EL9, and EL10** — isolating shared C libraries eliminates OS-version drift.
-7. **`DT_RPATH` isolation and opt-in runtime prefixes** — all custom `.xg` packages link `/opt/lib` via `DT_RPATH` (no `/etc/ld.so.conf.d/` entries, no global `LD_LIBRARY_PATH`, no shell wrapper stubs, and no shadowing of unversioned OS binary names); only the Python/PHP **install prefix** (`/usr` vs `/opt/lib`) is opt-in via `--with isolated`.
+3. **One cohesive default TLS stack (`aws-lc`), with explicit escape hatches** — keep `curl`, `openldap`, `libpq`, `krb5`, `php86`, etc. on `aws-lc`. Use **`gnutls-cs`** when an upstream strictly needs OpenSSL 3.0+ APIs missing in `aws-lc` and shares a process with `aws-lc` consumers (e.g., `libjwt` with `curl-cs`). Reserve **`openssl-cs` 4.1.1** for standalone stacks that do not mix in-process with `aws-lc`.
+4. **Per-process TLS & ABI consistency** — every binary and dynamically loaded `.so` module inside a single process (especially `httpd` hosting `mod_perl`, `mod_php`, `mod_wsgi`, and `liboauth2_apache`) must link against the **same** OpenSSL/AWS-LC and OpenLDAP ABI (never mix `libcrypto-awslc.so.1`, `libcrypto41.so`, `libcrypto.so.3`, and `libcrypto.so.1.1`, or `libldap.so.2` and `libldap-2.4.so.2`).
+5. **Dual-mode runtime prefixes only where side-by-side is required** — Perl 5.44.x is mandatory-isolated at `/opt/lib/perl5`. Python (`3.13+`) and PHP (`8.6`) support `--with isolated` (`/opt/lib/{python313,314,315,php86}`) and `--without isolated` (`/usr`), always linking against `/opt/lib` C libraries.
+6. **Identical behavior across EL8, EL9, and EL10** — isolating shared C libraries, activating `gcc-toolset-14` via `%{xg_enable_dts}`, and requiring **Python 3.13+** across all EL targets removes OS-version drift and dead compatibility shims.
+7. **Immutable `DT_RPATH` only — NEVER `DT_RUNPATH` or `ld.so.conf.d`** — all custom `.xg` dynamic ELFs link via immutable **`DT_RPATH`** (`-Wl,--disable-new-dtags`). **`DT_RUNPATH` is forbidden** because `LD_LIBRARY_PATH` overrides `DT_RUNPATH`, creating a library-injection / hijacking security risk (and breaking transitive resolution). **NEVER** add `/etc/ld.so.conf.d/` entries, global `LD_LIBRARY_PATH`, or shell wrapper stubs. The only external RPATH prefixes permitted alongside `/opt/lib/` and `$ORIGIN` are **`$JAVA_HOME`** and **`$ORACLE_HOME`** (still using immutable `DT_RPATH`, never `DT_RUNPATH` or `ld.so.conf.d`).
 
 ---
 
 ## 2. Why This Design (EL8 Lessons Learned)
 
-Mixing upgraded `.xg` packages into the OS prefix caused repeated EL8-only failures while EL9/EL10 passed:
+Mixing upgraded `.xg` packages into `/usr` caused repeated EL8-only failures while EL9/EL10 passed:
 
-| Symptom on EL8 | Root Cause |
-| --- | --- |
-| `node-gyp` `SyntaxError` on `:=` (`unit-xg.spec`) | EL8 `%{__python3}` is Python 3.6.8 (PEP 572 `:=` requires 3.8+) |
-| `pkg-pyverify.sh` buildroot leak in `.pyc` (`python-cryptography-xg.spec`) | EL8 RPM 4.14 `brp-python-bytecompile` checks `os.path.realpath(path).startswith(build_root)`, skipping all files when `/home/users/builder/rpmbuild` is a symlink to `/usr/src/redhat` and leaving `pip`'s dirty `.pyc` files |
-| `python313-pip` conflict with `python3-pip` | Leftover EL8-only `Provides`/`Obsoletes: platform-python-pip` from RHEL 8's base spec |
-| `php -m` / `pecl` abort: `munmap_chunk(): invalid pointer` | Upgraded OS `openldap-2.7.2` (`libldap.so.2`, OpenSSL 3.5) loaded alongside stock EL8 `libcurl-7.61.1` (`libldap-2.4.so.2`, OpenSSL 1.1) when `curl.so`/`http.so`/`oauth.so` ran with `ldap.so`/`pq.so` |
-| `curl.so` loading both `libcrypto.so.1.1` and `libcrypto.so.3` | Stock EL8 `libcurl-7.61.1` links `libcrypto.so.1.1`, while upgraded `.xg` transitive deps (`libssh`, `krb5-libs`, `libfido2`) link `libcrypto.so.3` |
-| `perl-cs` `ExtUtils::Embed` leaking `aws-lc` rpath | `unit-xg.spec` had to `sed` out `-Wl,-rpath,/opt/lib/aws-lc/lib64` from `build/Makefile` |
+| Symptom on EL8 | Root Cause | Architectural Fix |
+| --- | --- | --- |
+| `node-gyp` `SyntaxError` on `:=` (`unit-xg.spec`) | EL8 `%{__python3}` is Python 3.6.8 (PEP 572 `:=` requires 3.8+) | Strictly require **Python 3.13+** across all Python builds & TEMPLATE tooling |
+| `pkg-pyverify.sh` buildroot leak in `.pyc` | EL8 RPM 4.14 `brp-python-bytecompile` checks `os.path.realpath(path).startswith(build_root)`, skipping all files when `rpmbuild` is a symlink | `pkg-pybuild.sh` runs `--no-compile` + explicit `compileall -q -f -s "$BUILDROOT" -o 0 -o 1` |
+| `python313-pip` conflict with `python3-pip` | Leftover EL8-only `Provides`/`Obsoletes: platform-python-pip` | Drop legacy `platform-python-*` tags; keep all Python binaries strictly versioned |
+| `php -m` / `pecl` abort: `munmap_chunk(): invalid pointer` | Upgraded OS `openldap-2.7.2` (`libldap.so.2`, OpenSSL 3.5) loaded alongside stock EL8 `libcurl-7.61.1` (`libldap-2.4.so.2`, OpenSSL 1.1) | Isolate both `openldap-cs` and `curl-cs` on `aws-lc` under `/opt/lib` |
+| `curl.so` loading both `libcrypto.so.1.1` and `libcrypto.so.3` | Stock EL8 `libcurl-7.61.1` links OpenSSL 1.1 while upgraded `.xg` deps link OpenSSL 3 | Move entire C dependency graph onto `/opt/lib` + `DT_RPATH` |
+| `liboauth2_apache.so` leaking OS `libcrypto.so.3` / `libldap.so.2` | `apr-util-cs` exported `-lldap -llber -lexpat` in `.la`, `.pc`, and `apu-1-config` | Clean transitive metadata in `apr-util-cs` + scoped `libtool -shared -Wl,--as-needed` |
+| `libjwt 3.8.0` failing against `aws-lc` | Requires OpenSSL 3.0+ `EVP_PKEY_fromdata` / `OSSL_PARAM` APIs unavailable in `aws-lc` | Use **`gnutls-cs`** backend (avoids `openssl-cs`/`aws-lc` symbol collision with `curl-cs`) |
 
 ---
 
@@ -46,130 +57,214 @@ Mixing upgraded `.xg` packages into the OS prefix caused repeated EL8-only failu
 ```mermaid
 flowchart TD
     subgraph OS["Base OS Prefix (/usr) — Stock Only"]
-        OSLIBS["Stock EL8/9/10 libs\n(openssl, openldap, libcurl, krb5, libssh, python3)"]
+        OSLIBS["Stock EL8/9/10 libs\n(openssl, openldap, libcurl, krb5, libssh, lmdb 0.9, python3.6/3.9)"]
         OSTOOLS["OS tools\n(dnf, rpm, sudo, sssd, system python3/pip3)"]
         OSTOOLS --> OSLIBS
     end
 
-    subgraph OPT["Custom .xg Stack (All Link /opt/lib C Libs; aws-lc default, opt-in openssl-cs 4.1.1)"]
-        AWSLC["/opt/lib/aws-lc\n(libcrypto-awslc.so.1, libssl-awslc.so.1)"]
+    subgraph OPT["Custom .xg Dynamic Stack (All Link /opt/lib C Libs via DT_RPATH)"]
+        subgraph TLS["3 Isolated Crypto Stacks (Never Mix OpenSSL ABIs In-Process)"]
+            AWSLC["aws-lc (DEFAULT)\nlibcrypto-awslc.so.1 / libssl-awslc.so.1"]
+            GNUTLS["gnutls-cs (ESCAPE HATCH)\nlibgnutls.so.30"]
+            OSSLCS["openssl-cs 4.1.1 (STANDALONE OPT-IN)\nlibcrypto41.so / libssl41.so"]
+        end
 
-        subgraph CLIBS["Shared C Libraries (DT_RPATH to /opt/lib)"]
-            BASE["expat, sqlite, libxml2, libxslt"]
+        subgraph CLIBS["Isolated C Libraries (137 specs, /opt/lib/<pkg>)"]
+            BASE["expat, sqlite, libxml2, libxslt,\nzlib-ng, zstd, jansson, apr"]
+            SAMBA["libtalloc -> libtevent -> libtdb\n+ lmdb 1.0.2 -> libldb"]
             AUTHLIB["krb5, cyrus-sasl, openldap"]
-            NETDB["libssh2, curl, libpq, mariadb-connector-c"]
-            APRU["apr, apr-util, cjose, lasso, xmlsec1"]
+            NETDB["libssh2, curl, libpq, mariadb-connector-c,\napr-util, cjose, xmlsec1, lasso, liboauth2"]
+            GNULIBS["gnupg2, gsasl, libjwt, libmicrohttpd, libsecret"]
         end
 
-        subgraph RUNTIMES["Custom Language Runtimes (All Link /opt/lib C Libs)"]
-            PERL["/opt/lib/perl5 (Perl 5.44.x)"]
-            PY["Python 3.13 / 3.14 / 3.15\n--without isolated: /usr\n--with isolated: /opt/lib/python313|314|315"]
-            PHP["PHP 8.6 + PECL\n--without isolated: /usr\n--with isolated: /opt/lib/php86"]
+        subgraph RUNTIMES["Language Runtimes"]
+            PERL["/opt/lib/perl5 (perl-cs 5.44.x, mandatory isolated)"]
+            PY["Python 3.13+ (dual-mode)\n--without isolated: /usr\n--with isolated: /opt/lib/python313|314|315"]
+            PHP["PHP 8.6 + 85 php86-cs* RPMs (dual-mode)\n--without isolated: /usr\n--with isolated: /opt/lib/php86"]
         end
 
-        subgraph PROXIES["Proxies & In-Process Modules (Shared /opt/lib Stack)"]
-            NGINX["nginx + modules"]
-            HAPROXY["haproxy"]
-            HTTPD["httpd + mod_ssl, mod_ldap, mod_auth_*,\nmod_perl, mod_php, mod_wsgi"]
+        subgraph CONSUMERS["/usr Consumers & Split-Lib Daemons (18 specs)"]
+            PROXIES["nginx, haproxy, keepalived, memcached, git,\ncreaterepo_c, mod_perl, unit, uwsgi"]
+            SPLIT["freeradius (/usr daemon + /opt/lib/freeradius libs)"]
         end
 
-        BASE --> AUTHLIB
-        AUTHLIB --> AWSLC
-        NETDB --> AWSLC
+        BASE --> AUTHLIB --> AWSLC
+        BASE --> NETDB --> AWSLC
         NETDB --> AUTHLIB
-        APRU --> AWSLC
-        APRU --> BASE
+        SAMBA --> BASE
+        GNULIBS --> GNUTLS
         RUNTIMES --> CLIBS
         RUNTIMES --> AWSLC
-        PROXIES --> CLIBS
-        PROXIES --> AWSLC
+        CONSUMERS --> CLIBS
     end
 
-    subgraph BIN["Public Entrypoints (/usr/local/bin)"]
-        LINKS["Versioned symlinks only (when --with isolated)\n(python3.13/3.14/3.15, pip3.13/3.14/3.15, php86, perl5.44)\nNever bare python, python3, pip, pip3, php, perl, curl, openssl"]
+    subgraph STATIC["Static Multi-Target CLIs/Daemons (Go / Rust + Zig musl)"]
+        MUSL["Zero dynamic deps (no PT_INTERP, no /opt/lib)"]
     end
 
-    LINKS -.->|"symlink (no wrapper)"| RUNTIMES
+    subgraph TPL["Single Source of Truth (/usr/src/packages/TEMPLATE)"]
+        BOOT["/etc/rpm/macros.cs-template\n(via SOURCES/bootstrap/install.sh)"]
+        HELP["SOURCES/*.inc + *.sh + *.py\n(referenced via %%{_xg_tpl_src})"]
+    end
+
+    TPL -.-> OPT
+    TPL -.-> STATIC
 ```
 
-> **Boundary rule:** Nothing in `/opt/lib` is registered in `/etc/ld.so.conf.d/`. Stock OS packages stay strictly on stock OS libraries. Custom `.xg` packages — whether installed under `/usr` (e.g. `git`, `nghttp2`, `ngtcp2`, `httpd`, or `--without isolated` Python/PHP) or under `/opt/lib` (`perl5`, `--with isolated` Python/PHP) — link consistently against the isolated `/opt/lib` C library stack via `DT_RPATH`, keeping in-process modules (`mod_perl`, `mod_php`, `mod_wsgi`) ABI- and TLS-consistent inside `httpd`.
+---
+
+## 4. Abstracted Architectural Categories
+
+Every custom `.xg` package in this repository is classified along **four orthogonal axes**:
+
+1. **Placement bucket** (where files live and how RPM tracks Provides/Requires)
+2. **TLS/crypto backend** (which crypto SONAME family it links)
+3. **CLI/symlink exposure** (whether binaries appear in `/usr/local/bin`)
+4. **Data-format / ABI boundary** (whether it can coexist safely with OS data files or plugins)
+
+### 4.1 Package Placement Buckets
+
+> **Core rule (`1 spec = 1 .src.rpm`):**
+> - **C/C++ shared libraries and core runtimes** → **mandatory isolated** under `/opt/lib/<pkg>` (`-cs` suffix, no `%bcond_with isolated`).
+> - **Daemons and CLIs** → **replace OS paths** (`/usr`, `/etc`, systemd) while linking `/opt/lib` strictly via `DT_RPATH` (no `/etc/ld.so.conf.d`).
+> - **Split daemons** → `/usr` + `/etc` for daemon/config/plugins, `/opt/lib/<pkg>/{lib64,include}` for `-cs-libs`/`-cs-devel`.
+> - **Language ecosystems** → **dual-mode** for PHP and Python (build OS pass with `-ba --without isolated`, isolated pass with `-bb --with isolated`); **mandatory isolated** for Perl (`perl-cs`).
+
+| # | Bucket | Install Prefix | Links `/opt/lib` via `DT_RPATH`? | RPM Guard / Metadata Rules | Spec Template / Count | Concrete Verified Examples |
+| :-: | :--- | :--- | :-: | :--- | :--- | :--- |
+| **1** | **Mandatory-isolated C/C++ shared library** | `/opt/lib/<pkg>` (`-cs`) | Yes (when consuming `-cs` deps) | `is_library 1`, `iso_check_libdir %{buildroot}%{_libdir}`, `__provides_exclude_from ^%{srcprefix}/.*$`, exclude own + dep SONAMEs in `__requires_exclude`, no `ldconfig` | `pkg-c-isolation-template-xg.spec` (`137` `iso_lib` specs) | `expat-cs`, `sqlite-cs`, `libxml2-cs`, `libxslt-cs`, `zlib-ng-cs`, `libzstd-cs`, `jansson-cs`, `cjose-cs`, `liboauth2-cs`, `libjwt-cs`, `libtalloc-cs`, `libtevent-cs`, `libtdb-cs`, `libldb-cs`, `lmdb-cs`, `gpgme-cs`, `poppler-cs`, `freetds-cs` |
+| **2** | **Core isolated runtime / foundation lib** | `/opt/lib/<pkg>` (`-cs`) | Yes | Same as Bucket 1; never overwrites OS runtime/crypto/auth stack | `iso-common.inc` / `perl-common.inc` | `aws-lc`, `openssl-cs`, `gnutls-cs`, `krb5-cs`, `cyrus-sasl-cs`, `openldap-cs`, `curl-cs`, `apr-cs`, `apr-util-cs`, `libpq-cs`, `mariadb-connector-c-cs`, `perl-cs` (`5.44.0`) + `perl-cs-<Dist>` modules (`3` specs) |
+| **3** | **Split daemon/CLI + isolated libs** | `/usr` + `/etc` (daemon/CLI/plugins); `/opt/lib/<pkg>/{lib64,include}` (`-cs-libs`/`-cs-devel`) | Yes (pure `DT_RPATH`, zero `ld.so.conf.d`) | `--libdir=%{srcbase}/<pkg>/%{_lib}`, `--includedir=%{srcbase}/<pkg>/include`, `iso_check_libdir %{nil}`, `iso_preload_dir %{buildroot}%{srcbase}/<pkg>/%{_lib}`, exclude private `.so` from `__provides_exclude_from` & `__requires_exclude`, drop `ldconfig` | `iso-common.inc` (`is_library 0`) | `freeradius` (`freeradius-xg.spec` — daemon/config in `/usr` & `/etc`, `freeradius-cs-libs`/`-devel` in `/opt/lib/freeradius`) |
+| **4** | **Pure `/usr` consumer** | `/usr` | Yes (`use_iso_deps 1`) | `is_library 0`, `iso_check_libdir %{nil}`, no `__provides_exclude_from`; exclude **only** `-cs` dep SONAMEs in `__requires_exclude` | `iso-common.inc` (`18` `is_library 0` specs incl. split) | `nginx`, `haproxy`, `keepalived`, `memcached`, `git`, `ccache`, `createrepo_c`, `gnupg2`, `mutt`, `njs`, `pinentry`, `tomcat-native`, `unit`, `uwsgi`, `mod_perl` |
+| **5** | **Dual-mode language ecosystem** | `/usr` (`--without isolated`) or `/opt/lib/<rt>` (`--with isolated`) | Yes (when linking `-cs` deps) | `%bcond_with isolated`; OS pass `-ba`, isolated pass `-bb`; remapped macros (`php_extdir`, `python3_sitearch`); Python strictly versioned (`3.13+`) | `pkg-php-template-xg.spec` (`52` specs, `85` `php86-cs*` RPMs); `pkg-python-template-xg.spec` | `php86` / `php86-cs`, `php-pecl-solr2` (`php-pecl-solr2` + `php86-cs-pecl-solr2`), `python313`–`315` (`python-cs-*`) |
+| **6** | **Hybrid (ships `.so` + CLI)** | Chosen via Decision Test below | Yes | Matches whichever bucket (1 or 4) the decision test selects | Decision Test | `createrepo_c` → Bucket 4 (`/usr` consumer; nothing external links `libcreaterepo_c.so.1`); `gpgme-cs`, `poppler-cs`, `sqlite-cs`, `libxslt-cs` → Bucket 1 (`-cs` isolated) |
+| **7** | **Static multi-target CLI / daemon** | `/usr/bin` (plus optional `.deb`, `.tar.xz`, Windows `.zip`) | No (static musl, zero `PT_INTERP`) | Verified via `pkg-verify.sh check` / `check-win` / `check-deb`; built via Zig musl | `pkg-go-template-xg.spec`, `pkg-rust-template-xg.spec` | Go pure/CGO+SQLite and Rust static musl utilities (e.g., `winrm-cli` in `STAGING`) |
+
+#### Decision Test for Hybrid Packages (Bucket 6)
+Ask one question: **“Does any OS package link this package’s `.so`, or need an older SONAME / ABI to coexist with it?”**
+- **No** (only its own CLI or your `.xg` stack calls it) → **Bucket 4 (`/usr` consumer)** linking `-cs` deps via `DT_RPATH`. Keep `%ldconfig_scriptlets` on `-libs` and leave the package's own `.so` in normal RPM Provides/Requires (exclude **only** `-cs` deps). *Example:* `createrepo_c`.
+- **Yes** (OS packages link it or a version/ABI mismatch exists) → **Bucket 1 (mandatory isolated `-cs`)** so its CLIs use its own `.so` via `DT_RPATH` and never collide with `/usr/lib64/*.so`. *Examples:* `gpgme-cs` (protects OS `gpgme` used by `dnf`/`rpm`), `poppler-cs` (built without X11/glib vs OS `poppler-glib`), `sqlite-cs` (`3.55.0` vs OS SQLite).
+
+#### Split Daemon Pattern Deep-Dive (Bucket 3 — Reference: `freeradius-xg.spec`)
+1. Isolate `--libdir=%{srcbase}/<pkg>/%{_lib}` and `--includedir=%{srcbase}/<pkg>/include` into `<pkg>-cs-libs` / `<pkg>-cs-devel` (zero `/etc` or `/usr` files).
+2. Keep `%{_sbindir}`, `%{_bindir}`, `%{_sysconfdir}`, systemd units, `/var/log/*`, and daemon plugins in the OS-replacing `<pkg>` / `<pkg>-<mod>` subpackages.
+3. Prepend `-Wl,-rpath,%{srcbase}/<pkg>/%{_lib}` to `LDFLAGS`, delete any `/etc/ld.so.conf.d/*.conf`, and omit `ldconfig`.
+4. Contain RPM metadata: `__provides_exclude_from ^%{srcbase}/<pkg>/%{_lib}/.*$` and add private `.so` regex (e.g., `libfreeradius-.*\.so.*`) to `__requires_exclude`.
+5. Verify with `%iso_check_elf` using `iso_check_libdir %{nil}` and `iso_preload_dir %{buildroot}%{srcbase}/<pkg>/%{_lib}`.
+6. **Process-boundary caveat:** Isolating `.so` paths does **not** prevent in-process symbol collision. If `freeradius` (`libcrypto41.so`) loads `rlm_python3` or `rlm_perl` linked to OS OpenSSL (`libcrypto.so.3`), either keep those plugins unloaded, link them to the isolated runtime, or match the TLS stack.
 
 ---
 
-## 4. Verified Current State of `/opt/lib`
+### 4.2 TLS / Crypto Backend Categories
 
-Audit of `/opt/lib` on this **EL9** host (AlmaLinux 9.9; including non-TLS directories):
+Every TLS-using package falls into **one** of four categories. Never mix OpenSSL-ABI-incompatible stacks (`aws-lc`, `openssl-cs`, OS OpenSSL) inside the same process.
 
-| Directory | Observed TLS Linkage / Ownership | Scope / Status |
-| --- | --- | --- |
-| `aws-lc` | `libcrypto-awslc.so.1` | Clean (TLS root) |
-| `apr-util` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `cjose` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `curl` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `cyrus-sasl` | `libcrypto-awslc.so.1` | Clean |
-| `krb5` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `lasso` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `libpq` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `libssh2` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `mariadb-connector-c` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `openldap` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Clean |
-| `xmlsec1` | `libcrypto-awslc.so.1` | Clean |
-| `python3` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` (`python-cs-3.15.3`) | Clean — dual-mode `--with isolated` target: `/opt/lib/python313\|314\|315` (or `/usr` when `--without isolated`) |
-| `perl5` | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` (`perl-cs-5.44.0`) | Permanent prefix `/opt/lib/perl5`; 1 unrelated leak to watch: `AptPkg.so` (`libapt-pkg-perl`) → `/lib64/libapt-pkg.so.7.0` (`apt-libs`) |
-| `openssl` | `openssl-cs-4.1.1-10.el9.xg` (`libcrypto41.so`, `libssl41.so`, `openssl41.pc`, `libcrypto41.pc`, `libssl41.pc`) | Installed & verified — opt-in via `crypto-common.inc` (`--define 'crypto_lib openssl-cs'`, default `crypto_soname=41`) |
-| `apr`, `expat`, `libxml2`, `libxslt`, `sqlite` | No direct `libssl`/`libcrypto` linkage | Clean supporting C libs *(no `/opt/lib/libevent` on this EL9 host)* |
-| `createrepo_c`, `libcomps`, `lintian`, `repoview` | Packaging/repo tooling (non-runtime) | Out of web/runtime scope |
-| `php86` *(planned)* | Not yet in `/opt/lib` | Planned migration target |
-
-### Related Host Observations
-- `/etc/ld.so.conf.d/` on this EL9 host has **no** `/opt/lib` entry (good). It *does* contain `freeradius-x86_64.conf`, `libnsl2-x86_64.conf`, `llvm18-x86_64.conf`, `llvm19-x86_64.conf`, `mysql-x86_64.conf`, `oracleclient-x86_64.conf`, `pipewire-jack-x86_64.conf`, `rust-installer-v1-rustlib.conf`, `tix-x86_64.conf`, and `varnish-x86_64.conf` — keep in mind when auditing unexpected `ldd` hits.
-- Historical EL8 observations (verify per host during migration): `/etc/php.d/40-oci8.ini` warned on missing `libclntsh.so.21.1` (unrelated to `aws-lc`), and leftover `php84` PECL packages (e.g. `php-pecl-rdkafka-6.0.5-10.php84.el8.xg`) were present on EL8.
+| Category | SONAMEs | Selection Mechanism | Verified `/opt/lib` Residents | When to Use |
+| :--- | :--- | :--- | :--- | :--- |
+| **Default isolated (`aws-lc`)** | `libcrypto-awslc.so.1`, `libssl-awslc.so.1` | Default in `crypto-common.inc` (`iso_default_crypto aws-lc`) | **Direct (28):** `aws-lc`, `cjose`, `curl`, `cyrus-sasl`, `freetds`, `hiredis`, `lasso`, `libarchive`, `libevent`, `libfido2`, `libgit2`, `libmemcached`, `libmongocrypt`, `libpq`, `librdkafka`, `libssh2`, `libwebsockets`, `libzip`, `mariadb-connector-c`, `mongo-c-driver`, `mosquitto`, `net-snmp`, `nghttp2`, `ngtcp2`, `njs`, `openldap`, `php86`, `uw-imap`. **Plugins:** `xmlsec1`, `apr-util`, `krb5`, `python3`. **Transitive:** `liboauth2` (via `cjose`/`curl`). | Standard choice for all web/auth/DB/HTTP stacks and `httpd`/`nginx`/`php86` modules. |
+| **Non-OpenSSL escape hatch (`gnutls-cs`)** | `libgnutls.so.30` | Direct `BuildRequires: gnutls-cs-devel` + `use_iso_deps 1` | `gnutls`, `gnupg2`, `gsasl`, `libjwt`, `libmicrohttpd`, `libsecret` (`8` specs total incl. `/usr` consumers `gnupg2`, `mutt`, `glib2`). | When upstream requires OpenSSL 3.0+ APIs absent in `aws-lc` (e.g., `libjwt 3.8.0` needs `EVP_PKEY_fromdata`/`OSSL_PARAM`) **and** shares a process with `aws-lc` consumers (`curl-cs`). Zero OpenSSL/AWS-LC symbol collision! |
+| **Standalone OpenSSL ABI (`openssl-cs` 4.1.1)** | `libcrypto41.so`, `libssl41.so` (`openssl41.pc`) | `crypto-common.inc` with `--define 'crypto_lib openssl-cs'` (`27` specs wired to support it) | `openssl`, `freeradius` (`libcrypto41.so`), `rpm-sequoia` (`libcrypto41.so`), `softhsm` (`libcrypto41.so`). | Standalone daemons/tools that genuinely need OpenSSL 3/4 APIs and do **not** load `aws-lc` consumers in-process. |
+| **OS OpenSSL (`openssl`)** | `libcrypto.so.3` / `libssl.so.3` | `crypto-common.inc` with `--define 'crypto_lib openssl'` (`>= 3.5` BR/Requires) | None in `/opt/lib` (dedicated NSS driver `apr_crypto_nss-1.so` in `apr-util` uses `libssl3.so`). | Opt-in only on EL9+/EL10 OS-bound builds; **not** valid on EL8 (stock OpenSSL 1.1.1). |
 
 ---
 
-## 5. Path, Linking & Naming Conventions
+### 4.3 CLI & Symlink Exposure Policy (`/usr/local/bin`)
 
-### 5.1 Runtime Library Resolution (`DT_RPATH`)
-- Do **not** use `/etc/ld.so.conf.d/`, global `LD_LIBRARY_PATH`, or shell wrapper stubs.
-- Link every custom `.xg` binary and `.so` (whether installed under `/opt/lib` or `/usr`) with explicit `DT_RPATH` flags (matches `%iso_setup_env` in `SOURCES/iso-common.inc` and `%py_setup_env` in `SOURCES/python-common.inc`):
+Binaries inside `/opt/lib/<pkg>/bin/` keep their upstream names. Exposure into `/usr/local/bin/` follows **four explicit categories** (always plain symlinks, never shell wrapper stubs; systemd units, `httpd` configs, and shebangs always point straight to `/opt/lib/<pkg>/bin/...`):
+
+| Category | Flag / Mechanism | Rule | Concrete Examples |
+| :--- | :--- | :--- | :--- |
+| **A. Core interpreters & OS crypto** | Manual / runtime spec | **Never** shadow bare `python`, `python3`, `pip`, `pip3`, `perl`, `php`, `curl`, `openssl`. Use **versioned** names only. | `/usr/local/bin/php86 -> /opt/lib/php86/bin/php` (target pattern: `python3.13`, `pip3.13`, `perl5.44`) |
+| **B. Opt-in isolated CLIs** | `with_symlink 1` (`%iso_symlink_bins`, `29` specs) | Expose standalone utilities or intentionally preferred replacements in `/usr/local/bin` via symlink + `symlinks.files`. | `b3sum`, `botan3`, `certtool`, `certutil`, `fido2-*`, `gnutls-*`, `gpg*`, `gsasl`, `h2load`, `jwe-*`/`jwt-*`, `kinit`/`klist`/`kadmin`, `lemon`, `mosquitto_*`, `nghttp*`, `njs`, `p11-kit`, `qjs`, `rnp`, `secret-tool`, `softhsm2-*`, `sqldiff`, `sqlite3*`, `tdb*`, `tsql`, `xmlwf`, `xsltproc`, `xxh*sum` |
+| **C. Shadow-unsafe / format-sensitive** | `with_symlink 0` (default in `macros-cs.inc`) | **Do not** expose in `/usr/local/bin` when DB formats are incompatible with OS tools or shadowing OS CLIs is undesirable. | `lmdb-cs` (`1.0.2` vs OS `0.9.36`), `libldb-cs` (`ldb-cs-tools`), `mariadb-connector-c-cs`, `liboauth2-cs`, `cyrus-sasl-cs`, `curl-cs` |
+| **D. Isolated Perl module CLIs** | `perl_symlink_bins 1` (default in `perl-common.inc`) | Symlink CLI scripts from `/opt/lib/perl5/bin/` with shebang pinned to `#!/opt/lib/perl5/bin/perl` (disable via `--define 'perl_symlink_bins 0'`). | `/usr/local/bin/exiftool -> /opt/lib/perl5/bin/exiftool` |
+
+#### When to Use vs. Not Use `/usr/local/bin` Symlinks
+
+| Decision | Criteria | Examples |
+| :--- | :--- | :--- |
+| **Use a symlink (`with_symlink 1` or versioned)** | - Pure ergonomic CLI utility with **no** OS name collision, **or** an intentionally selected replacement whose on-disk format is backwards-compatible.<br>- Runtime entrypoint exposed strictly under a **versioned** name (`php86`, `python3.13`, `pip3.13`, `perl5.44`).<br>- Script shebang is pinned to the isolated interpreter (`pathfix3.13.py` for Python, `perl-common.inc` for Perl).<br>- Symlink target is a real binary/script in `/opt/lib/<pkg>/bin/<name>` (never a shell wrapper stub — preserves `argv[0]`, `sys.executable`, `pyvenv.cfg`, signals, and `ps`). | `b3sum`, `xxh*sum`, `jwt-*`/`jwe-*`, `xmlwf`, `sqlite3`, `sqldiff`, `lemon`, `tdb*`, `xsltproc`, `php86`, `exiftool` |
+| **Do NOT symlink (`with_symlink 0`)** | - **Shadows core OS runtime/crypto/tooling** used by `dnf`, `rpm`, `sudo`, `sssd`, or `#!/usr/bin/env` scripts (`python`, `python3`, `pip`, `pip3`, `perl`, `php`, `curl`, `openssl`).<br>- **Incompatible on-disk DB/data format** vs OS tools (risk of corrupting or failing to read OS databases via `PATH`).<br>- **Library-internal / build-time helper** or daemon CLI only meant to be called by absolute `/opt/lib/<pkg>/bin/...` path.<br>- **Systemd units, `httpd` configs, cron jobs, and RPM `%build`/`%check`** (always invoke `/opt/lib/<pkg>/bin/...` directly — never depend on `/usr/local/bin` or `PATH`). | `lmdb-cs` (`1.0.2` vs OS `0.9.36`), `libldb-cs` (`ldb-cs-tools`), `mariadb-connector-c-cs`, `liboauth2-cs`, `cyrus-sasl-cs`, `curl-cs`, `openssl-cs`, `*-config` helpers |
+
+---
+
+### 4.4 Data-Format & ABI Compatibility Boundaries
+
+Isolation covers more than shared library SONAMEs — on-disk database formats and OS tool expectations can break even when `DT_RPATH` is spotless:
+
+- **LMDB 1.0.2 vs OS LMDB 0.9.36:** `lmdb-cs` ships `1.0.2` (on-disk DB format incompatible with OS `0.9.x`). It **must** stay `with_symlink 0` (along with `libldb-cs` / `ldb-cs-tools`), and `lmdb-cs` bundles a `0.9` dump helper (`mdb_dump-0.9`) for explicit conversion rather than silently opening OS LMDB files.
+- **No `ld.so.conf.d`:** Even isolated libraries with distinct SONAMEs (`libcrypto-awslc.so.1`, `libcrypto41.so`) stay out of `/etc/ld.so.conf.d/` so OS `ldconfig` never indexes them.
+
+---
+
+## 5. Verified Current State (AlmaLinux 9.9 Host)
+
+Live audit snapshot from `cs-main-vm110` (`AlmaLinux release 9.9`):
+
+| Metric | Live Value |
+| :--- | :--- |
+| `/opt/lib` directories | **151** |
+| Specs under `/usr/src/redhat/SPECS/` | **231** (**210** migrated to `TEMPLATE` includes via `%{_xg_tpl_src}`; **21** legacy unconverted) |
+| `rebuild-stack.sh` steps | **212** steps across **19 tiers** (`tier0`–`tier9`, `mongo*`, `apps`, `php-core`, `post-php`, `php-l1`–`l4`) |
+| `/etc/ld.so.conf.d/` entries for `/opt/lib` | **0** *(clean)* |
+| `DT_RPATH` vs `DT_RUNPATH` tags in `/opt/lib` | **767 `DT_RPATH`** / **2 `DT_RUNPATH`** *(2 leaks to remediate — see Section 9)* |
+| `php86-cs*` RPMs installed | **85** |
+| `perl-cs` installed | `perl-cs-5.44.0-13.el9.xg` + module RPMs (`BSD-Resource`, `Image-ExifTool`, `Linux-Pid`) |
+| `openssl-cs` installed | `openssl-cs-4.1.1-10.el9.xg` (`libcrypto41.so` / `libssl41.so`) |
+| Recent core/stack upgrades verified | `aws-lc`, `gnutls-cs`, `lmdb-cs-1.0.2-10`, `libldb-cs-2.9.2-21`, `libjwt-cs-3.8.0-10`, `liboauth2-cs-2.4.2-10`, `mariadb-connector-c-cs-3.4.11-11` |
+
+*(Non-runtime packaging tools also present in `/opt/lib`: `createrepo_c`, `libcomps`, `lintian`, `repoview`.)*
+
+---
+
+## 6. Build, Linking & Metadata Hygiene Contracts
+
+### 6.1 Runtime Resolution (Immutable `DT_RPATH` — Never `DT_RUNPATH` or `ld.so.conf.d`)
+- **NEVER use `/etc/ld.so.conf.d/`** for `/opt/lib`, `$JAVA_HOME`, or `$ORACLE_HOME`.
+- **ALWAYS emit immutable `DT_RPATH`, NEVER `DT_RUNPATH`:**
+  - `DT_RUNPATH` is overridable by `LD_LIBRARY_PATH` at runtime — a direct security exposure (library hijacking / ABI substitution) and non-transitive across secondary `.so` dependencies.
+  - Passing `-Wl,--disable-new-dtags` forces immutable **`DT_RPATH`** (which takes precedence over `LD_LIBRARY_PATH` and applies transitively) under `systemd`, `cron`, `httpd`/`nginx`, RPM `%check`, and interactive shells.
+- Standard link flags (from `%{iso_ld_hardening}` in `macros-cs.inc`, used by `%iso_setup_env` and `%py_setup_env`):
   ```bash
   -Wl,-rpath,/opt/lib/<dep>/lib64 \
   -Wl,-rpath-link,/opt/lib/<dep>/lib64 \
-  -Wl,--disable-new-dtags
+  -Wl,-z,relro -Wl,-z,now -Wl,--disable-new-dtags
   ```
-- `--disable-new-dtags` emits `DT_RPATH` (instead of `DT_RUNPATH`) so transitive `/opt/lib` dependencies also resolve cleanly.
-- Works identically under `systemd`, `cron`, `httpd`/`nginx`/`unit`, RPM `%check`, and interactive shells.
+- **Whitelisted RPATH prefixes:**
+  - `/opt/lib/<dep>/lib64` (and `lib`) — all isolated `.xg` libraries.
+  - `$ORIGIN` / `$ORIGIN/...` — sibling libraries inside the same installed tree.
+  - **`$JAVA_HOME`** (e.g., `/u01/java/jdk110/...`) — JVM native libraries (`libjvm.so`, JNI).
+  - **`$ORACLE_HOME`** (e.g., `/u01/oracle/oraclient21c/...`) — Oracle Instant Client (`libclntsh.so`, `oci8`, `pdo_oci`).
+  - *(Both `$JAVA_HOME` and `$ORACLE_HOME` must still be embedded via immutable `DT_RPATH` with `-Wl,--disable-new-dtags` — never `DT_RUNPATH` and never via `/etc/ld.so.conf.d/`.)*
 
-### 5.2 Build-Time Resolution (RPM `%build` Only)
-- Never export `/opt/lib` globally in `/etc/profile` or system `PKG_CONFIG_PATH`.
-- Configure paths inside shared RPM macro files (`iso-common.inc`, `crypto-common.inc`, `python-common.inc`, `/etc/rpm/includes/macros.perl-cs.inc`):
-  - Prepend `/opt/lib/<dep>/lib64/pkgconfig` (and `lib/pkgconfig`) to `PKG_CONFIG_PATH`.
-  - Add `-I/opt/lib/<dep>/include` to `CFLAGS` and `-L`/`-Wl,-rpath` flags to `LDFLAGS`.
-  - Prevent `aws-lc` rpaths from leaking into unrelated OS-targeted builds via `*-config`, `.pc`, or `ExtUtils::Embed` `ldopts`.
-  - **Watch out for shadowing `.pc` files:** `/opt/lib/aws-lc/lib64/pkgconfig/` ships `openssl.pc`, `libcrypto.pc`, and `libssl.pc` alongside `aws-lc.pc`, `libcrypto-awslc.pc`, and `libssl-awslc.pc`. Leaving that directory in `PKG_CONFIG_PATH` during an OS-OpenSSL build (e.g. `--define 'crypto_lib openssl'`) silently redirects `pkg-config openssl` to `aws-lc`.
+### 6.2 Single-Source-of-Truth `TEMPLATE` & Host Bootstrap
+- Shared includes and helper scripts live **only** in `/usr/src/packages/TEMPLATE/SOURCES/` — **never** copied into `/usr/src/redhat/SOURCES/` (enforced by `pkg-lint.sh` Stage `[2/4]`, which fails if obsolete copies exist, including `pkg-lint.sh` itself).
+- Run the one-time host bootstrap `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh` on every build host:
+  - Installs `SOURCES/bootstrap/macros.cs-template` → `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, `%{_xg_tpl_spec}`).
+  - Always removes stale `/etc/rpm/includes/macros-cs.inc` (`[ -L ] || [ -f ]`) and warns if any file in `/etc/rpm/includes/` (e.g., `macros.perl-cs.inc`) still references it.
+- All specs load includes via `%include %{_xg_tpl_src}/<name>.inc` and invoke helpers via `%{_xg_tpl_src}/<helper>`.
 
-### 5.3 Binary Naming & Entrypoints
-- **Inside `/opt/lib/<pkg>/bin/`:** keep normal upstream layout. Note the *current* installs:
-  - `/opt/lib/python3/bin/` (dual-mode `--with isolated` target: `/opt/lib/python313|314|315/bin/`; `--without isolated`: `/usr/bin/python3.13|3.14|3.15`). *Legacy drift on current host*: still contains unversioned symlinks (`pip`, `pip3`, `pip-compile`, `pip-compile3`, `pip-sync`, `pip-sync3`, `python`, `python3`, `python3-config` → `*3.15`) to retire during migration.
-  - `/opt/lib/perl5/bin/` (permanent prefix for Perl 5.44.x; contains hardlinked `perl` and `perl5.44.0`).
-- **Strict versioning for all Python binaries (including `pip`)**: every custom Python binary and entrypoint — whether installed under `/usr/bin` (`--without isolated`) or exposed via symlink in `/usr/local/bin` (`--with isolated`) — must be strictly versioned (e.g., `python3.13`/`3.14`/`3.15`, `pip3.13`/`3.14`/`3.15`, and versioned console scripts) so versions never conflict with each other or with OS `python`/`python3`/`pip`/`pip3`.
-- **Outside `/opt/lib` (`/usr/local/bin/`):** expose **plain symlinks** using **versioned or suffixed names only** (no wrapper scripts):
-  ```text
-  /usr/local/bin/python3.15 -> /opt/lib/python315/bin/python3.15
-  /usr/local/bin/pip3.15    -> /opt/lib/python315/bin/pip3.15
-  /usr/local/bin/php86      -> /opt/lib/php86/bin/php
-  /usr/local/bin/perl5.44   -> /opt/lib/perl5/bin/perl5.44.0
-  ```
-- **Never shadow OS names** (`python`, `python3`, `pip`, `pip3`, `php`, `perl`, `curl`, `openssl`) in `/usr/local/bin/` (avoids hijacking OS tools or `#!/usr/bin/env python3` scripts).
-- **Systemd units, `httpd` configs, and RPM shebangs:** point directly to `/opt/lib/<pkg>/bin/...` without relying on `PATH` or symlinks; keep `/usr/local/bin` symlinks purely as ergonomic interactive/CLI entrypoints (and ensure symlinked Python/Perl scripts carry a pinned `#!/opt/lib/python3xx/bin/python3.xx` or `#!/opt/lib/perl5/bin/perl` shebang). Isolated `perl-cs-<Dist>` module CLIs symlink into `/usr/local/bin` by default via `perl_symlink_bins=1` in `perl-common.inc` (disable per build with `--define 'perl_symlink_bins 0'`).
-- Why symlinks instead of shell stubs: no extra `exec`, and `argv[0]`, `sys.executable`, `pyvenv.cfg`, signal handling, and `ps` output all work accurately.
+### 6.3 Transitive Metadata Hygiene (`.la`, `.pc`, `*-config`, `libtool`)
+Even when a library's own ELF is clean, stale build metadata can leak OS libraries into downstream consumers:
+- **Shadowing `.pc` files:** `/opt/lib/aws-lc/lib64/pkgconfig/` ships `openssl.pc`, `libcrypto.pc`, and `libssl.pc` alongside `aws-lc.pc`, `libcrypto-awslc.pc`, and `libssl-awslc.pc`. Leaving that directory in `PKG_CONFIG_PATH` during an OS-OpenSSL build silently redirects `pkg-config openssl` to `aws-lc`.
+- **Root-cause metadata cleanup (Case Study: `apr-util-cs 1.6.6-13`):** Downstream `liboauth2_apache.so` leaked OS `libcrypto.so.3`, `libldap.so.2`, `liblber.so.2`, and `libexpat.so.1` because `apr-util-cs` exposed them in build metadata. Fixed at the root by:
+  1. Clearing `dependency_libs=''` in `libaprutil-1.la` (or removing `.la`/`.a` via `pkg-isostrip.sh --remove-la --remove-a`, which deletes both regular files and symlinks in **both** `--libdir` and `--extra-dir`).
+  2. Stripping `-lldap`/`-llber` from `apr-util-1.pc` `Libs:` and replacing `Libs.private: -lexpat` with `Requires.private: expat`.
+  3. Clearing `LDAP_LIBS=""` and `LIBS=""` in `apu-1-config`.
+  4. Scoping `libtool` `archive_cmds` with `-shared -Wl,--as-needed` in consumers such as `liboauth2-xg.spec`.
+- **Wrapper hygiene for `apxs`:** Use `%{_xg_tpl_src}/pkg-apxs.sh` so `/usr/bin/apxs` queries system `config_vars.mk` with scoped `PKG_CONFIG_PATH` while forwarding isolated `-Wl,-rpath*` flags during `-c` compile/link.
 
-### 5.4 RPM Metadata & `%check` Isolation Guard (`pkg-checkiso.sh`)
-- Exclude `/opt/lib` `.so` files from RPM auto-Provides (`__provides_exclude_from`) so isolated libraries never satisfy OS `Requires:`.
-- Exclude `/opt/lib` paths from symlink checks (`__libsymlink_exclude_path`) and allow non-standard `/opt/lib` RPATHs (`QA_RPATHS=0x0002`, keeping other RPATH flags fatal).
-- **Use `SOURCES/pkg-checkiso.sh` in `%check`** instead of ad-hoc `ldd` loops — it recursively inspects all `DYNAMIC` ELF files under `%{buildroot}`, enforces the strict `${SRCBASE}/` + `$ORIGIN` RPATH allowlist (rejecting empty segments and `..` traversal), checks `DT_SONAME` mismatches, enforces self-RPATH, and flags OS leaks for every stem in `--deps` and `--stems`:
+### 6.4 Toolchain & Runtime Invariants (`gcc-toolset-14`, Python 3.13+, `pathfix3.13.py`)
+- **`gcc-toolset-14` parity (`%{xg_enable_dts}`):** Defined once in `macros-cs.inc` and invoked by `iso-common.inc`, `perl-common.inc`, and `php-common.inc`. Uses deferred `%%{___build_pre}` inside `__spec_build_pre` (never freezes `___build_pre` eagerly, never duplicates on re-include, tries POSIX `. /opt/rh/gcc-toolset-14/enable` before `scl_source`, safe no-op on EL10+ or when `gcc-toolset-14` is absent). Supports modern C++23 upstreams (e.g., `nghttp2-1.72.0`) on EL8/EL9.
+- **Python 3.13+ mandate (EL8+ predictability):** All Python builds and TEMPLATE Python invocations (`python-common.inc`, `pkg-pydeps.py`, `pkg-pybuild.sh`, `pkg-pyverify.sh`, `pkg-make.sh`, `pkg-pymatrix.sh`) **strictly require Python 3.13+** and fail fast on `< 3.13`. Eliminates Python 3.6/3.9 shims, `tomli` fallbacks, and 12-byte `.pyc` header branches.
+- **`pathfix3.13.py` shebang pinning:** Always use `/usr/bin/pathfix3.13.py -n -p -k -i <interpreter>` (exported as `%{__pathfix313}` in `python-common.inc`) instead of ad-hoc `sed` loops for Python shebang rewrites — atomic `os.replace`, mode/timestamp preservation, and flag preservation (`pkg-pybuild.sh` runs it with `-o 0 -t '*'` on bundled venv `bin/`).
+
+### 6.5 RPM Metadata & `%check` Isolation Guard (`pkg-checkiso.sh`)
+- Exclude `/opt/lib` `.so` files from RPM auto-Provides (`__provides_exclude_from`) and symlink checks (`__libsymlink_exclude_path`), and set `__perlcompat_exclude_path` to block empty EL10 `perl(:MODULE_COMPAT_)` Requires.
+- Allow `QA_RPATHS=0x0002` for `%{srcbase}/*` while keeping other RPATH flags fatal.
+- Run `%{_xg_tpl_src}/pkg-checkiso.sh` in `%check` instead of ad-hoc `ldd` loops:
   ```bash
-  bash %{SOURCE99} \
+  bash %{_xg_tpl_src}/pkg-checkiso.sh \
     --buildroot "%{buildroot}" \
     --srcbase "/opt/lib" \
     --libsubdir "lib64" \
@@ -177,150 +272,59 @@ Audit of `/opt/lib` on this **EL9** host (AlmaLinux 9.9; including non-TLS direc
     --stems "libssl libcrypto libldap liblber libcurl libpq libkrb5 libsasl2 libssh2 libmariadb" \
     --forbidden "lib(ssl|crypto)\.so\..*|libldap(-2\.4)?\.so\..*|liblber(-2\.4)?\.so\..*"
   ```
-  *(Pass `--libdir` when checking a package whose own newly built `.so` lives in `%{buildroot}` under `/opt/lib`; leave it unset (`iso_check_libdir %{nil}`) for custom `/usr` packages. Note: `pkg-checkiso.sh` anchors `--forbidden` with `^...$`, so the trailing `.*` is required to match full SONAMEs like `libssl.so.3` or `libldap-2.4.so.2`. For `--stems`, lines 251–254 match `${_so_stem}.so` as a prefix, so `libssl` catches `libssl.so.3`/`libssl.so.1.1` without false-positiving on `libssl-awslc.so.1`.)*
-- **Known `pkg-checkiso.sh` blind spot:** line 155 matches both `RPATH` and `RUNPATH` (`(RPATH|RUNPATH)`), so it will **not** catch a build that accidentally dropped `-Wl,--disable-new-dtags` and emitted `DT_RUNPATH`. Current `/opt/lib` libraries are already clean (**214/214** tags are `DT_RPATH`, zero `DT_RUNPATH`), so tightening line 155 to reject `(RUNPATH)` is safe.
+  - Pass `--libdir` when the package's newly built `.so` lives in `%{buildroot}` under `/opt/lib`, or `--preload-dir` when preloading buildroot libs without enforcing self-RPATH (e.g., split-lib daemons like `freeradius`). Leave `--libdir` unset (`iso_check_libdir %{nil}`) for pure `/usr` consumers.
+  - Runs with `export LC_ALL=C` (line 53), captures `readelf -d` into `_dyn_out` (line 163) to prevent `SIGPIPE` false positives under `set -euo pipefail`, and rejects `DT_RUNPATH` when `--no-allow-rpath` is not set (line 164).
+  - **RPATH whitelist policy:** In addition to `${SRCBASE}/` (`/opt/lib/`) and `$ORIGIN`, both `pkg-checkiso.sh` and `control/build_integrity_checks.py` automatically whitelist **`$JAVA_HOME`** and **`$ORACLE_HOME`** when set in the environment (plus repeatable `--allow-rpath-prefix <dir>`), while **still failing hard on `DT_RUNPATH`**, empty segments, and `..` traversal.
 
-### 5.5 `pip` Binary Module Isolation Design
-
-Because `pip install` defaults to downloading prebuilt `manylinux` wheels (which bundle their own OpenSSL, curl, libpq, etc.) or compiling against `/usr` headers/libraries, `pip` must be carefully designed so binary modules always link against `/opt/lib` in priority — whether Python itself is built `--with isolated` (`/opt/lib/python3xx`) or `--without isolated` (`/usr`):
-
-1. **Prefer source builds over vendored wheels** for packages with C/Rust TLS, parser, or DB bindings (`cryptography`, `pycurl`, `psycopg`, `mysqlclient`, `python-ldap`, `pygit2`, `lxml`, `grpcio`, `orjson`, etc.):
-   - Pass `--no-binary :all:` (or target specific packages via `--no-binary <pkg>`) in RPM builds and local wheelhouse builds — already implemented in `SOURCES/pkg-pybuild.sh` (line 178).
-   - Pre-build verified wheels into a controlled local wheelhouse (`/opt/py-wheelhouse/<pyver>`) compiled against `/opt/lib` — already wired in `SOURCES/pkg-pybuild.sh` (lines 65, 171) and `python-common.inc`.
-2. **Prioritize `/opt/lib` during build-time discovery** (scoped to the build command or RPM `%build` — never leaked into system `/etc/profile`):
-   - Prepend `/opt/lib/<dep>/lib64/pkgconfig` (and `lib/pkgconfig`) to `PKG_CONFIG_PATH`.
-   - Inject `-I/opt/lib/<dep>/include` into `CFLAGS`/`CXXFLAGS`/`CPPFLAGS` and `-L/opt/lib/<dep>/lib64 -Wl,-rpath,/opt/lib/<dep>/lib64 -Wl,-rpath-link,/opt/lib/<dep>/lib64 -Wl,--disable-new-dtags` into `LDFLAGS`.
-   - Set ecosystem-specific override variables when applicable so build scripts do not fall back to `/usr` (e.g., `OPENSSL_DIR` / `AWS_LC_*` / `CURL_CONFIG=/opt/lib/curl/bin/curl-config` / `PG_CONFIG=/opt/lib/libpq/bin/pg_config` / `LIBXML2_DIR` / `RUSTFLAGS` carrying the same `-C link-arg=-Wl,-rpath,...` flags).
-   - Provide a dedicated `pip` config (`pip.conf` inside `/opt/lib/python3xx` or explicit build wrapper flags) for wheelhouse/no-binary policy, without mutating global `/etc/pip.conf` used by OS `python3`.
-   - Keep `pip` and all Python console scripts **strictly versioned** (`pip3.13`, `pip3.14`, `pip3.15`, etc. — never unversioned `pip`/`pip3`/`python`/`python3`) in both `--without isolated` (`/usr/bin`) and `--with isolated` (`/usr/local/bin` symlinks) modes so parallel Python versions never collide with each other or with the OS Python stack.
-3. **Verify every compiled `.so` extension** (both in RPM `%check` via `pkg-checkiso.sh` and for out-of-RPM venv installs):
-   - Confirm `DT_RPATH` points to `/opt/lib/<dep>/lib64` (no `DT_RUNPATH` if transitive `/opt/lib` deps are needed, no build-dir RPATHs).
-   - Confirm `ldd` resolves `libssl-awslc.so.1` / `libcrypto-awslc.so.1` (or `libssl41.so` / `libcrypto41.so` under `openssl-cs`), `libcurl.so.4`, `libldap.so.2`, `libxml2.so.16`, `libpq.so.5`, etc. from `/opt/lib/` rather than `/lib64/` or bundled wheel `.libs/` directories.
-   - This guarantees `mod_wsgi` (inside `httpd`) and standalone Python processes never mix vendored/OS TLS or OpenLDAP libraries with `/opt/lib`.
-
-### 5.6 Package Placement Policy (Isolate vs `/usr` Consumer)
-
-> **Guiding rule:**
-> 1. **Libraries & headers only** (`<pkg>-cs`, `<pkg>-cs-libs`, `<pkg>-cs-devel`) → isolate under `/opt/lib/<pkg>/{lib64,include}` with zero `/usr` or `/etc` files, side-by-side with OS (zero conflict).
-> 2. **Daemon / CLI (and daemon-bound plugins)** → keep standard OS names and paths (`/usr`, `/etc`, systemd) and **replace** the OS package cleanly (linking isolated deps strictly via `DT_RPATH`, no `/etc/ld.so.conf.d`).
-> *(Language ecosystems — PHP and Python — are the intentional dual-mode exception because they are application runtimes that do not replace core OS libraries or daemons; Python is additionally strictly versioned so even `/usr` installs never conflict with OS Python. Perl — `perl-cs` and all Perl modules — is **mandatory isolated** by design and must never replace OS Perl modules.)*
-
-Do **not** isolate consumers/daemons under `/opt/lib` when they cannot coexist with their OS equivalents (systemd units, `/etc/*`, standard `/usr/bin/*` entrypoints). Instead, classify every custom `.xg` spec into one of the buckets below:
-
-| Bucket | Install Prefix | Links `/opt/lib` via `DT_RPATH`? | RPM Metadata / Guard Rules | Examples |
-| --- | --- | --- | --- | --- |
-| **Pure consumer** (daemons, CLIs; no shared lib used by others) | `/usr` | **Yes** (`use_iso_deps 1`) | `is_library 0`, `iso_check_libdir %{nil}`, no `__provides_exclude_from`; exclude **only** `-cs` dep SONAMEs in `__requires_exclude` | `nginx`, `haproxy`, `memcached`, `git` |
-| **Shared library** (consumed by multiple specs or must coexist with OS `lib*.so`) | `/opt/lib/<pkg>` (`-cs` suffix, **mandatory isolated** — no `%bcond_with isolated`) | **Yes** (when it has `-cs` deps) | `is_library 1`, `iso_check_libdir %{buildroot}%{_libdir}`, `__provides_exclude_from ^%{srcprefix}/.*$`, exclude own + dep SONAMEs in `__requires_exclude`, no `%ldconfig_scriptlets`; emits single `<name>-cs-*.src.rpm` | `zlib-ng-cs`, `uriparser-cs`, `lizard-cs`, `gpgme-cs` (+ `gpgmepp-cs`), `poppler-cs`, `freetds-cs` |
-| **Core isolated runtime** (must never overwrite OS runtime) | `/opt/lib/<pkg>` (`-cs` suffix, **mandatory isolated**) | **Yes** | Same as shared library; emits single `<name>-cs-*.src.rpm` | `perl-cs` (+ all `perl-cs-<Dist>` modules), `curl-cs`, `openssl-cs`, `aws-lc`, `apr-cs`, `apr-util-cs` |
-| **Language ecosystem** (runtime + modules intentionally run side-by-side with OS) | `/usr` (default) or `/opt/lib/<rt>` (`--with isolated`) | **Yes** (when linking `-cs` deps) | **Dual-mode (`%bcond_with isolated`)**: OS pass uses `-ba` (single non-`-cs` `.src.rpm`), isolated pass uses `-bb` (binary `-cs` RPMs only) | `php86` + 48 PHP extensions, `pythonXXX-<pkg>` modules |
-| **Hybrid** (ships both a `.so` and CLI tools) | Depends on decision test below | **Yes** | Match whichever bucket the decision test selects | `createrepo_c` → `/usr` consumer; `gpgme` / `poppler` → `-cs` isolated |
-| **Split daemon/CLI + isolated libs** (daemon/config/CLI/plugins replace OS package; isolated `-cs-libs` / `-cs-devel` live under `/opt/lib/<pkg>/{lib64,include}`) | `/usr` + `/etc` for daemon/CLI/plugins; `/opt/lib/<pkg>/{lib64,include}` for `.so`/headers (`<pkg>-cs-libs`, `<pkg>-cs-devel`) | **Yes** (pure `DT_RPATH`, **no** `/etc/ld.so.conf.d`) | Set `--libdir=%{srcbase}/<pkg>/%{_lib}` and `--includedir=%{srcbase}/<pkg>/include`, add `-Wl,-rpath,%{srcbase}/<pkg>/%{_lib}` to `LDFLAGS`, split `-cs-libs` and `-cs-devel` subpackages with zero `/etc` or `/usr` files, exclude `^%{srcbase}/<pkg>/%{_lib}/.*$` from `__provides_exclude_from`, exclude own `.so` from `__requires_exclude`, drop `ld.so.conf.d`/`ldconfig`, run `%iso_check_elf` with `--preload-dir` | `freeradius` |
-
-#### Mandatory Isolation vs Dual-Mode Policy (`1 spec = 1 .src.rpm`)
-- **C/C++ shared libraries and core runtimes are always mandatory isolated** (no `%bcond_with isolated` toggle). We never want an accidental `rpmbuild -ba SPECS/<lib>-xg.spec` to overwrite `/usr/lib64/*.so` on EL8/EL9/EL10. Removing `%bcond_with isolated` eliminates dead OS-mode `%else` branches and ensures `rpmbuild -ba` natively produces a single `<name>-cs-*.src.rpm` alongside the `-cs` binary RPMs.
-- **Language ecosystems (PHP, Python) remain dual-mode** (`%bcond_with isolated` via `php-common.inc`, `python-common.inc`) because both OS (`/usr`) and isolated (`/opt/lib/*`) stacks are intentionally built and run side-by-side (and Python is strictly versioned). To preserve the **1 spec = 1 `.src.rpm`** rule, build the OS pass with `rpmbuild -ba --without isolated` (emits the single non-`-cs` `.src.rpm`) and the isolated pass with `rpmbuild -bb --with isolated` (binary `-cs` RPMs only). Perl (`perl-cs` + all `perl-cs-<Dist>` modules) is **mandatory isolated** and must never replace OS Perl modules.
-- **Mandatory-isolated template:** New C/C++ library specs start from [pkg-c-isolation-template-xg.spec](./SPECS/pkg-c-isolation-template-xg.spec), which has no `%bcond_with isolated`.
-
-#### Split Daemon / CLI + Isolated Libs Pattern (Reference: `freeradius-xg.spec`)
-Use this pattern when a **daemon or CLI** belongs in `/usr`, `/etc`, and systemd (only one instance runs on the host), while its **shared libraries and loadable plugins** must stay isolated with zero OS linker impact:
-1. **Isolate `--libdir` and `--includedir`, split `-cs-libs` / `-cs-devel`:** Point `--libdir` to `%{srcbase}/<pkg>/%{_lib}` and `--includedir` to `%{srcbase}/<pkg>/include` (e.g. `/opt/lib/freeradius/{lib64,include}`), and package them in `<pkg>-cs-libs` and `<pkg>-cs-devel` (with zero `/etc`, `/usr/include`, or `/usr/lib64` files so they coexist side-by-side with OS packages). Keep `%{_sbindir}`, `%{_bindir}`, `%{_sysconfdir}`, systemd units, `/var/log/*`, and daemon `rlm_*` plugins in the main `<pkg>` / `<pkg>-<mod>` packages.
-2. **Pure `DT_RPATH` — no `/etc/ld.so.conf.d`:** Prepend `-Wl,-rpath,%{srcbase}/<pkg>/%{_lib}` to `LDFLAGS` after `%iso_setup_env`, remove any `/etc/ld.so.conf.d/*.conf` file, and omit `ldconfig`. Nothing outside the package can accidentally load its `.so` files.
-3. **Contain RPM Provides/Requires:** Set `%global __provides_exclude_from ^%{srcbase}/<pkg>/%{_lib}/.*$` and add the package's own private `.so` regex (e.g. `libfreeradius-.*\.so.*`) to `__requires_exclude` so companion subpackages (e.g. `freeradius-utils`) rely on `Requires: <pkg> = %{version}-%{release}` rather than unprovided SONAMEs.
-4. **Verify with `%iso_check_elf`:** Set `iso_check_libdir %{nil}` and `iso_preload_dir %{buildroot}%{srcbase}/<pkg>/%{_lib}`. Because all `.so` libraries now live under `%{srcbase}`, no `--no-allow-rpath` exception is needed.
-5. **Process-boundary caveat (TLS):** Isolating `.so` paths eliminates filesystem and `ld.so.conf` impact, **not** runtime co-residency inside a single process. If the daemon loads OS-runtime plugins (e.g. `rlm_python3` → OS `python3.13`, `rlm_perl` → OS `libperl`) that pull OS OpenSSL (`OPENSSL_3.0.0` / `OPENSSL_1_1_0`) into the same process as `openssl-cs` (`OPENSSL_4.0.0`), either leave those plugins unloaded, build with `--define 'crypto_lib openssl'`, or link them against the isolated runtime (`python3XX-cs` / `perl-cs`).
-
-#### Decision Test for Hybrid Packages
-Ask one question: **“Does any OS package link this package’s `.so` or need an older SONAME / ABI to coexist with it?”**
-
-- **No** (only its own CLI or your `.xg` stack calls it) → Treat as a **`/usr` consumer** linking `-cs` deps via `DT_RPATH`.
-  - Keep `%ldconfig_scriptlets` on the `-libs` subpackage and leave the package's own `.so` in normal RPM Provides/Requires (exclude **only** the `-cs` dependencies in `__requires_exclude`).
-  - Example: `createrepo_c` — nothing outside `createrepo_c` links `libcreaterepo_c.so.1` (`repoview-cs` invokes the CLI), so installing in `/usr` avoids `/opt/lib/createrepo_c/bin` `PATH` friction while still linking `curl-cs`, `sqlite-cs`, `aws-lc`, `glib2-cs`, `libxml2-cs`, `xz-cs`, `libzstd-cs`, and `rpm-cs`.
-- **Yes** (OS packages link it, or an OS subpackage/version mismatch exists) → Isolate the **entire package** (library + companion CLIs) under `/opt/lib/<pkg>` (`-cs` suffix, `--with isolated`) so its CLIs use its own `.so` via `DT_RPATH` and never collide with `/usr/bin/*` or `/usr/lib64/*.so`.
-  - Examples: `gpgme-cs` (+ `gpgmepp-cs`) protects EL9's OS `gpgme` stack used by system tooling; `poppler-cs` (`26.12.0`, built without X11/glib on EL9) avoids colliding with OS `poppler-glib-21.01.0`.
-  - **Language bindings** (e.g. Python/Perl wrappers): either keep them OS-mode only (as in `gpgme-xg.spec` `--without python` when isolated) or install them into the target runtime's `site-packages`/`vendor_perl` with `DT_RPATH` pointing to `/opt/lib/<pkg>/lib64`.
+### 6.6 `pip` Binary Module Isolation Design
+1. **Prefer source builds over vendored `manylinux` wheels** (`--no-binary :all:` in `pkg-pybuild.sh`), pre-building verified wheels against `/opt/lib` into `/opt/py-wheelhouse/<pyver>`.
+2. **Scope `/opt/lib` discovery to `%build` only** (`PKG_CONFIG_PATH`, `CFLAGS`/`CXXFLAGS`/`CPPFLAGS`, `LDFLAGS` with `-Wl,-rpath` + `--disable-new-dtags`, plus ecosystem hints like `CURL_CONFIG`, `PG_CONFIG`, `RUSTFLAGS`). Never mutate global `/etc/pip.conf`.
+3. **Keep all Python executables strictly versioned** (`python3.13`, `pip3.13`, `<tool>-3.13`) in both `--without isolated` and `--with isolated` modes.
+4. **Verify compiled `.so` extensions** with `pkg-checkiso.sh` so `mod_wsgi` and standalone Python never mix vendored/OS TLS with `/opt/lib`.
 
 ---
 
-## 6. Operational Considerations
+## 7. Operational Considerations & Rebuild DAG
 
-### 6.1 Trust Store & System Crypto Policy
-- **CA bundle:** `/opt/lib/curl` is **already** configured with `--with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt` (verified via `curl-config --ca`). Confirm the same trust store wiring for `/opt/lib/aws-lc`, Python (`SSL_CERT_FILE` / `certifi`), and PHP (`openssl.cafile` / `curl.cainfo`). Isolated stacks do not automatically inherit distro defaults.
-- **Crypto policies:** EL8/9/10 `/etc/crypto-policies/` does **not** apply to `/opt/lib/aws-lc`. Manage minimum TLS versions and cipher suites explicitly in `nginx`, `haproxy`, `httpd`, and runtime configs.
-
-### 6.2 Dependency Build Order (DAG)
-Rebuild `/opt/lib` in dependency order (especially on `aws-lc` or major library bumps):
+- **Trust store:** `/opt/lib/curl` uses `--with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt`. Verify equivalent wiring for `aws-lc`, Python (`SSL_CERT_FILE` / `certifi`), and PHP (`openssl.cafile` / `curl.cainfo`).
+- **Crypto policies:** `/etc/crypto-policies/` does **not** govern `aws-lc`; manage TLS versions and ciphers explicitly in `nginx`, `haproxy`, `httpd`, and runtime configs.
+- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**212 steps / 19 tiers**).
 
 ```mermaid
 flowchart LR
-    T0["Tier 0\naws-lc, expat, sqlite,\nlibxml2, libxslt, apr"] --> T1A["Tier 1a\nkrb5, libssh2"]
-    T1A --> T1B["Tier 1b\ncyrus-sasl"]
-    T1B --> T1C["Tier 1c\nopenldap"]
-    T1C --> T2["Tier 2\ncurl, libpq, mariadb-connector-c,\napr-util, cjose, xmlsec1, lasso"]
-    T2 --> T3["Tier 3\nperl5 (5.44.x), python313/314/315, php86\n(+ extensions, dual-mode /usr or /opt/lib)"]
-    T3 --> T4["Tier 4\nnginx, haproxy, httpd\n(+ mod_perl, mod_php, mod_wsgi)"]
+    T0["Tier 0 (56)\naws-lc, gnutls-cs, openssl-cs,\nexpat, sqlite, libxml2, libxslt,\nzlib-ng, zstd, jansson, apr"] --> T1["Tier 1 (29)\nkrb5, libssh2, cyrus-sasl,\nlibtalloc, libtevent, libtdb, lmdb 1.0.2"]
+    T1 --> T2["Tier 2 (17)\nopenldap, libldb, cjose,\nxmlsec1, lasso"]
+    T2 --> T3["Tier 3 (13)\ncurl, libpq, mariadb-connector-c,\napr-util"]
+    T3 --> T4["Tier 4 (15)\nlibjwt (gnutls-cs),\nliboauth2 (aws-lc)"]
+    T4 --> T5["Runtimes & Apps\nperl5 (5.44), python313+,\nphp-core + php-l1..l4 (85 RPMs),\nnginx, haproxy, freeradius, httpd"]
 ```
 
-### 6.3 CVE & Rebuild Ownership
-- Base OS `dnf update` does **not** patch `/opt/lib`. Track security advisories and rebuild schedules explicitly for Tier 0–2 internet/parser libraries (`aws-lc`, `curl`, `openldap`, `krb5`, `libpq`, `expat`, `libxml2`, `sqlite`, `libssh2`) and Tier 3–4 runtimes/proxies.
-
-### 6.4 EL8/EL9/EL10 Build Caveats
-- **EL8 buildroot symlink:** On EL8 hosts where `/home/users/builder/rpmbuild` is a symlink to `/usr/src/redhat`, EL8 RPM 4.14's `/usr/lib/rpm/brp-python-bytecompile` skips every file due to `os.path.realpath(path).startswith(build_root)`. `SOURCES/pkg-pybuild.sh` already compensates with `--no-compile` + `compileall -q -f -s "$BUILDROOT" -o 0 -o 1`.
-- **C++23 toolchain:** Newer upstream releases such as `nghttp2-1.72.0` use C++23 (`std::expected`, `std::span`) and require a modern GCC toolset (e.g., `gcc-toolset-14`) on EL8/EL9.
+*(Note: `rebuild-stack.sh` orders the full 212 steps across `tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
 
 ---
 
-## 7. `aws-lc` Compatibility Watch-Outs
+## 8. `aws-lc` Compatibility Watch-Outs & Escape Hatches
 
-`/opt/lib` is expected to cover ~90%+ of popular modules cleanly. Known areas to validate early:
+| Ecosystem | Smooth on `aws-lc` | Watch-Outs / Escape Hatch |
+| :--- | :--- | :--- |
+| **C/C++ libraries** | `curl`, `openldap`, `libpq`, `mariadb-connector-c`, `cjose`, `liboauth2`, `libssh2`, `nghttp2`, `ngtcp2`, `librdkafka`, `mongo-c-driver` | **`libjwt 3.8.0`** (needs OpenSSL 3.0+ `EVP_PKEY_fromdata`/`OSSL_PARAM`) → uses **`gnutls-cs`**; **`freeradius`**, **`rpm-sequoia`**, **`softhsm`** → currently on **`openssl-cs` (`libcrypto41.so`)**. |
+| **Python 3.13+** | CPython (`ssl`, `hashlib`), `requests`, `urllib3`, `psycopg`, `python-ldap`, `pycurl`, `mysqlclient` | Validate **`cryptography`** (51.x OpenSSL 3 vs AWS-LC gating) and dependents (`paramiko`, `pyOpenSSL`). |
+| **PHP 8.6 (`85` RPMs)** | `curl`, `ldap`, `pgsql`, `mysqli`/`pdo_mysql`, `ssh2`, `http`, `oauth`, `redis`, `memcached`, `solr2`, `imagick`, `xdebug`, `zip`, `intl` | Validate `ext/openssl` edge flags (CMS/PKCS#12), `mongodb` (`libmongoc`), and `grpc` (bundled BoringSSL symbol overlap). |
+| **Perl 5.44** | `DBD::Pg`, `DBD::MariaDB`, `Net::LDAP`, `IO::Socket::SSL`, `LWP::Protocol::https` | Validate `Net::SSLeay` and `Crypt::OpenSSL::*` for legacy `ENGINE` structs. |
 
-| Ecosystem | Likely Smooth | Validate / Watch Out |
-| --- | --- | --- |
-| **Python** | CPython (`ssl`, `hashlib`), `requests`, `urllib3`, `psycopg`, `python-ldap`, `pycurl`, `mysqlclient` | **`cryptography`** (51.x OpenSSL 3 vs AWS-LC/BoringSSL gating), plus dependents (`paramiko`, `pyOpenSSL`) |
-| **PHP 8.6** | `curl`, `ldap`, `pq`, `mysqli`/`pdo_mysql`, `ssh2`, `http`, `oauth`, `redis`, `memcached`, `igbinary`, `msgpack`, `yaml`, `imagick`, `xdebug`, `zip`, `intl` | **`ext/openssl`** (OpenSSL 3-specific APIs, CMS/PKCS#12 edge flags), **`mongodb`** (`libmongoc`), **`grpc`** (check for bundled BoringSSL symbol overlap) |
-| **Perl** | `DBD::Pg`, `DBD::MariaDB`/`DBD::mysql`, `Net::LDAP`, `IO::Socket::SSL`, `LWP::Protocol::https` | **`Net::SSLeay`** and **`Crypt::OpenSSL::*`** (`RSA`, `X509`, `EC`, `Bignum`) for legacy structs / `ENGINE` APIs |
-
-General `aws-lc` gaps to expect:
-- Removed/stubbed legacy algorithms and APIs (`ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish, RC2/RC4, GOST, SM2/3/4, some legacy PKCS#12 flags).
-- Upstream `#if OPENSSL_VERSION_NUMBER` checks that don't handle `OPENSSL_IS_AWSLC`.
+General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish, RC2/RC4, GOST, SM2/3/4, and `#if OPENSSL_VERSION_NUMBER` checks that ignore `OPENSSL_IS_AWSLC`.
 
 ---
 
-## 8. Design & Migration Flow
+## 9. Open Items & Cleanup Backlog
 
-```mermaid
-flowchart LR
-    A["1. Resolve Open\nDecisions"] --> B["2. Litmus Tests\nagainst /opt/lib/aws-lc"]
-    B --> C["3. Standardize Macros\n(common.inc + pkg-checkiso.sh)"]
-    C --> D["4. Migrate Runtimes\nperl5 → python313/314/315 → php86"]
-    D --> E["5. Verify Modules &\nProxies (nginx, haproxy, httpd,\nmod_perl, mod_php, mod_wsgi)"]
-    E --> F["6. Stop Replacing OS Libs\non EL8/9/10"]
-```
-
-### Checklist
-1. **Run the litmus tests first** before repointing everything:
-   - [ ] `python-cryptography` built and smoke-tested against `/opt/lib/aws-lc` (both `--with isolated` and `--without isolated`).
-   - [ ] `php-8.6` (`ext/openssl`, `curl`, `ldap`) + `php-pecl-pq` + `php-pecl-http` + `php-pecl-oauth` built against `/opt/lib/{aws-lc,curl,openldap,libpq}` and passing `php -m` with exit code `0`.
-   - [ ] `Net::SSLeay` and any required `Crypt::OpenSSL::*` modules verified in `/opt/lib/perl5`.
-2. **Standardize `.inc` macros** across `iso-common.inc`, `crypto-common.inc`, `python-common.inc`, `macros.perl-cs.inc` (and future `php-common.inc`) so all custom `.xg` builds (whether `/usr` or `/opt/lib`) use consistent `DT_RPATH`, `PKG_CONFIG_PATH`, CA bundle wiring, `__provides_exclude_from`, `QA_RPATHS=0x0002`, and `pkg-checkiso.sh` checks (plus optional `DT_RUNPATH` rejection).
-3. **Expose versioned symlinks only** in `/usr/local/bin/` (and update systemd units / `httpd` configs / shebangs to `/opt/lib/.../bin/...`).
-4. **Keep the EL8 fixes already applied**:
-   - `unit-xg.spec`: force `node-gyp` to use `/usr/bin/python3.13`.
-   - `SOURCES/pkg-pybuild.sh`: always pass `--no-compile` to `pip install` and run `compileall -q -f -s "$BUILDROOT" -o 0 -o 1` unconditionally.
-   - `python-pip-xg.spec`: remove legacy `Provides`/`Obsoletes: platform-python-pip`.
-   - `python-pygit2-xg.spec`: relax the PyPy/Windows-only `setuptools!=84.2.0,!=84.2.1` exclusion in `%prep`.
-5. **Validate every proxy + module set** (`nginx`, `haproxy`, `httpd` with `mod_perl`/`mod_php`/`mod_wsgi`) with `pkg-checkiso.sh`.
-6. **Clean up host drift** when ready: remove stale `php84` PECL packages (on EL8), address `40-oci8.ini` if unused (on EL8), retire legacy unversioned symlinks in `/opt/lib/python3/bin/`, and keep EL8/9/10 base OS libraries stock (`openssl`, `openldap`, `libcurl`, `krb5`, `libssh`). *(Note: `/opt/lib/openssl` hosts `openssl-cs-4.1.1-10.el9.xg` — opt-in via `crypto-common.inc` `--define 'crypto_lib openssl-cs'`.)*
-
----
-
-## 9. Open Decisions
-
-| # | Decision | Context |
-| --- | --- | --- |
-| 1 | Keep `unit` (`unit-perl`, `unit-python*`, `unit-php`) on the isolated `/opt/lib` stack or keep it strictly on OS libs? | `-Wl,-rpath,/opt/lib/aws-lc/lib64` in `perl-cs` `ExtUtils::Embed ldopts` aligns with the new architecture if `unit` uses the isolated `/opt/lib` stack; it only needs stripping if `unit` is intentionally kept on OS OpenSSL. |
-| 2 | Tighten `pkg-checkiso.sh` to reject `DT_RUNPATH`? | Currently line 155 accepts both `RPATH` and `RUNPATH`. Verified 214/214 existing `/opt/lib` tags are `DT_RPATH` (0 `DT_RUNPATH`), so tightening is zero-churn. |
-
-*(Resolved: `/opt/lib/openssl` now hosts `openssl-cs-4.1.1-10.el9.xg` (`libcrypto41.so`/`libssl41.so`, `openssl41.pc`) as an opt-in backend via `crypto-common.inc`; Perl 5.44.x stays at `/opt/lib/perl5`; Python `3.13`/`3.14`/`315` and PHP `8.6` use conditional `--with isolated` / `--without isolated` builds (`/opt/lib/{python313,314,315,php86}` vs `/usr`), all linking the isolated `/opt/lib` C libraries for `mod_perl`/`mod_php`/`mod_wsgi` compatibility.)*
+| # | Item | Verified Evidence & Action |
+| :-: | :--- | :--- |
+| **1** | **`DT_RUNPATH` enforcement & remaining leaks** | `pkg-checkiso.sh` now rejects `DT_RUNPATH` (unless `--no-allow-rpath`). `freeradius-xg.spec` (`3.2.8-93`) rewrites `ExtUtils::Embed`'s `--enable-new-dtags` → `--disable-new-dtags` and `libcomps-xg.spec` (`0.1.25-10`) strips hardcoded `CMAKE_INSTALL_RPATH_USE_LINK_PATH` (rebuild both to clear live leaks). **Remaining:** 4 Oracle PECL DSOs (`php86-cs-pecl-{oci8,pdo-oci}` NTS/ZTS) currently emit `DT_RUNPATH=/u01/oracle/oraclient21c` — `$ORACLE_HOME` is whitelisted as a path, but must be converted to immutable **`DT_RPATH`** (`-Wl,--disable-new-dtags`) rather than `DT_RUNPATH` or `/etc/ld.so.conf.d/`. |
+| **2** | **Audit remaining `21` legacy/unconverted specs** | Specs without `TEMPLATE` includes: `blake2-xg`, `botan3`, `bzip2`, `c-ares`, `cjson`, `libidn2`, `libmicrohttpd`, `libntlm`, `liboauth2` (superseded by `liboauth2-xg`), `libpsl`, `libsecret`, `libtool`, `libwebsockets`, `mosquitto`, `npth`, `nss`, `p11-kit`, `php-pear`, `rnp`, `sexpp`, `softhsm`. |
+| **3** | **Confirm `freeradius` / `unit` TLS & plugin boundary** | `freeradius` links `libcrypto41.so` (`openssl-cs`); ensure `rlm_python3` / `rlm_perl` do not load OS OpenSSL 3 in-process. Decide whether `unit` plugins stay on `/opt/lib` or OS libs. |
+| **4** | **Retire legacy host drift** | Clean `/usr/local/bin/repoview -> /opt/lib/repoview//bin/repoview` (double slash); retire legacy unversioned symlinks in `/opt/lib/python3/bin/` and plan migration to `/opt/lib/python313\|314\|315` during Python rebuilds. |
+| **5** | **Check `perl-cs` `AptPkg.so` & rebuild `perl-cs`** | Remove stale `/etc/rpm/includes/macros-cs.inc` fallback inside `/etc/rpm/includes/macros.perl-cs.inc` on next `perl-cs` rebuild; audit `AptPkg.so` → OS `libapt-pkg.so.7.0`. |
 
 ---
 
@@ -328,12 +332,24 @@ flowchart LR
 
 | File | Role |
 | :--- | :--- |
-| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Shared C/C++ isolation directives, `QA_RPATHS=0x0002`, and `%iso_*` lifecycle macros |
-| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Opt-in multi-backend `crypto_lib` selector (`aws-lc` default, `openssl` OS 3.5.x, `openssl-cs` soname 41) |
-| [`SOURCES/python-common.inc`](./SOURCES/python-common.inc) | Shared Python RPM lifecycle macros (dual-mode `/usr` vs `/opt/lib/python3xx`) |
-| `/etc/rpm/includes/macros.perl-cs.inc` | Isolated Perl 5.44.x (`/opt/lib/perl5`) macros |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Clean `.la`/`.a` removal and ELF stripping |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Hermetic `DT_NEEDED`, `DT_SONAME`, `RPATH`, and `ldd` isolation verifier |
-| [`SOURCES/pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) | PEP 517 builder (`--no-binary :all:`, `/opt/py-wheelhouse/<pyver>`, unconditional bytecode compile) |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`macros.cs-template` → `/etc/rpm/macros.cs-template`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references) |
+| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 212-step / 19-tier rebuild & install orchestrator |
+| [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py) | Read-only Python 3.13+ fleet auditor (`--scope live\|specs\|dag\|template\|all`, `--format text\|json\|markdown`, `--fail-on`) |
+| [`SOURCES/control/allowlist.json`](./SOURCES/control/allowlist.json) | Explicit documented exception list for `build_integrity_checks.py` |
+| [`SOURCES/macros-cs.inc`](./SOURCES/macros-cs.inc) | Base isolation macros (`_suffix`, `srcbase`, `with_symlink`, `iso_ld_hardening`) and shared deferred `%{xg_enable_dts}` helper |
+| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Shared C/C++ isolation directives, `QA_RPATHS=0x0002`, `__os_install_post`, and `%iso_*` lifecycle macros |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Opt-in multi-backend `crypto_lib` selector (`aws-lc` default, `openssl` OS `>= 3.5`, `openssl-cs` soname `41`) |
+| [`SOURCES/php-common.inc`](./SOURCES/php-common.inc) | Dual-mode PHP 8.6 extension RPM macros (`/usr` vs `/opt/lib/php86`) |
+| [`SOURCES/perl-common.inc`](./SOURCES/perl-common.inc) | Mandatory-isolated Perl 5.44.x (`/opt/lib/perl5`) macros + `perl_symlink_bins` |
+| [`SOURCES/python-common.inc`](./SOURCES/python-common.inc) | Dual-mode Python `3.13+` RPM macros (`/usr` vs `/opt/lib/python3xx`) + `%{__pathfix313}` |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Removes `.la`/`.a` files & symlinks in `--libdir` and `--extra-dir`, and strips ELFs cleanly |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Hermetic `DT_NEEDED`, `DT_SONAME`, `RPATH`, and `ldd` isolation verifier (`LC_ALL=C`, SIGPIPE-safe) |
+| [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | `/usr/bin/apxs` wrapper isolating `PKG_CONFIG_PATH` while forwarding `-Wl,-rpath*` flags |
+| [`SOURCES/pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) | PEP 517 builder (`--no-binary :all:`, Python `3.13+`, `pathfix3.13.py` shebang rewriting, unconditional bytecode compile) |
+| [`SOURCES/pkg-lint.sh`](./SOURCES/pkg-lint.sh) | Pre-flight validator (syntax, zero obsolete copies in `TOPDIR/SOURCES`, bootstrap check, `rpmspec -P`, `rpmlint`/`lintian`) |
+| [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | Scaffold generator for Go, Rust, and Python `3.13+` specs |
 | [`packaging_README_c.md`](./packaging_README_c.md) | C/C++ `/opt/lib` isolation template & workflow guide |
-| [`packaging_README_python.md`](./packaging_README_python.md) | Python RPM packaging template & workflow guide |
+| [`packaging_README_php.md`](./packaging_README_php.md) | Dual-mode PHP extension packaging guide |
+| [`packaging_README_perl.md`](./packaging_README_perl.md) | Mandatory-isolated Perl module packaging guide |
+| [`packaging_README_python.md`](./packaging_README_python.md) | Python `3.13+` RPM packaging template & workflow guide |
+| [`packaging_README_go-rust.md`](./packaging_README_go-rust.md) | Static Go/Rust musl packaging guide |

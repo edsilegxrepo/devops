@@ -97,10 +97,11 @@ This packaging framework resolves this challenge by providing a **single-workspa
 * **Native Debian Packager (`pkg-deb.sh`) vs Alien**:
   Converting RPMs with `alien` produces broken Debian control metadata and non-functional init scripts. [`pkg-deb.sh`](./SOURCES/pkg-deb.sh) natively constructs compliant Debian staging directories with authentic `DEBIAN/control`, `conffiles`, `md5sums`, and maintainer hooks (`postinst`, `prerm`).
 * **RPM `%include` Preprocessor Integration**:
-  Shared macros are included via `%include %{_sourcedir}/pkg-common.inc`. This allows specfiles to be concise while ensuring global policy changes take effect across all packages instantly.
+  Shared macros are included directly via `%include %{_xg_tpl_src}/pkg-common.inc` (after running the one-time host bootstrap `SOURCES/bootstrap/install.sh`). This keeps specfiles concise while ensuring global policy changes take effect across all packages instantly without copying helpers into `TOPDIR/SOURCES/`.
 
 ### Assumptions & System Prerequisites
 
+* **One-Time Host Bootstrap Prerequisite**: Run [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) once per build host to install [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) to `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, and `%{_xg_tpl_spec}`). The script always removes any stale `/etc/rpm/includes/macros-cs.inc` and warns if `/etc/rpm/includes/*.inc` (e.g., `macros.perl-cs.inc`) still references it.
 * **Operating System**: Linux build host with standard RPM build tools (`rpm-build`, `rpmlint`, `tar`, `xz`, `file`, `binutils`).
 * **Zig Compiler**: Zig 0.17+ installed and accessible in `$PATH` (or symlinked to `/var/opt/zig` / `/u01/zig`). Required for all Rust static musl builds and for Go builds with `use_cgo 1` (or embedded C amalgamations / dependent C libraries). Pure Go builds (`use_cgo 0`) do not require Zig.
 * **Rust Toolchain**: Rust 1.80+ with the musl standard library (`rustup target add <arch>-unknown-linux-musl`) and optional Windows target (`x86_64-pc-windows-gnu`).
@@ -128,6 +129,7 @@ flowchart TD
     subgraph Docs["Documentation (TEMPLATE/)"]
         DOC_MAIN["packaging_README_go-rust.md<br/>(Rust, Go & Multi-Target Guide)"]
         DOC_SQL["packaging_sqlite-cgo-musl_README.md<br/>(CGO + Static SQLite Guide)"]
+        DOC_RS["packaging_rust-static-c-musl_README.md<br/>(Rust + Static C Libs Guide)"]
         DOC_C["packaging_README_c.md<br/>(Isolated C/C++ Reference)"]
         DOC_PY["packaging_README_python.md<br/>(Python Packaging Guide)"]
     end
@@ -184,7 +186,7 @@ flowchart TD
     GT --> GS
     SYS & TMP & SVC & ENV -->|"Rendered for daemon packages"| PM
     RS & GS -->|"Instantiated by"| PM
-    PM -->|"Syncs Helpers & Validates"| PL
+    PM -->|"Renders Specs & Validates"| PL
     PL -.->|"Pre-flight & post-build checks"| RPM & DEB
 
     RS --> CARGO
@@ -245,28 +247,31 @@ Every file under `/usr/src/packages/TEMPLATE/` has a distinct role across docume
 | [`packaging_README_c.md`](./packaging_README_c.md) | Documentation | C/C++ `/opt/lib` isolation reference guide | Dedicated reference for `iso-common.inc`, `pkg-c-isolation-template-xg.spec`, `pkg-isostrip.sh`, `pkg-checkiso.sh`, `pkg-apxs.sh`, and crypto domain isolation. |
 | [`packaging_README_python.md`](./packaging_README_python.md) | Documentation | Python RPM packaging reference guide | Dedicated reference for `python-common.inc`, `pkg-python-template-xg.spec`, `pkg-pydeps.py`, `pkg-pybuild.sh`, `pkg-pyverify.sh`, and `pkg-pymatrix.sh`. |
 | [`packaging_sqlite-cgo-musl_README.md`](./packaging_sqlite-cgo-musl_README.md) | Documentation | Static SQLite + CGO methodology guide | Details `CGO_ENABLED=1` static musl compilation using Zig and official SQLite amalgamation (`sqlite3.c`/`sqlite3.h`) with enterprise extensions (`FTS5`, `RTREE`, `Session`, `GeoPoly`). |
+| [`packaging_rust-static-c-musl_README.md`](./packaging_rust-static-c-musl_README.md) | Documentation | Rust static C libraries bundling guide | Details static OpenSSL, SQLite (`SQLITE3_NO_PKG_CONFIG=1`), and transitive `aws-lc-sys` bundling across Linux musl and Windows PE (`mingw64` + `-l dylib=bcrypt`), shared `CARGO_TARGET_DIR`, clean `PatchN:` rules, and 4-format staging/lintian checks. |
 | [`SPECS/pkg-go-template-xg.spec`](./SPECS/pkg-go-template-xg.spec) | Spec Template | Master RPM spec template for Go packages | Parameterized `.spec` supporting Pure Go (`CGO_ENABLED=0`) and Static CGO (`use_cgo 1`, `use_sqlite 1`, `use_bundled_c_lib 1`), shell completions, systemd daemon mode, and `%pkg_*` lifecycle macros. |
-| [`SPECS/pkg-rust-template-xg.spec`](./SPECS/pkg-rust-template-xg.spec) | Spec Template | Master RPM spec template for Rust packages | Parameterized `.spec` targeting `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` via `zig-musl.sh`, with reproducible `%{rustflags_core}`, optional SQLite amalgamation, tests/lint/audit toggles, and `%pkg_*` macros. |
-| [`SPECS/pkg-c-isolation-template-xg.spec`](./SPECS/pkg-c-isolation-template-xg.spec) | Spec Template | Master RPM spec template for isolated C/C++ packages | Native EL RPM `.spec` including `iso-common.inc` (`/etc/rpm/includes/macros-cs.inc`) to install dynamic libraries (`-libs`/`-devel`) or consumer binaries under `/opt/lib/<name>` (`-cs` suffix), using `%iso_setup_env`, `%iso_strip_elf` (`pkg-isostrip.sh`), and `%iso_check_elf` (`pkg-checkiso.sh`). |
+| [`SPECS/pkg-rust-template-xg.spec`](./SPECS/pkg-rust-template-xg.spec) | Spec Template | Master RPM spec template for Rust packages | Parameterized `.spec` targeting `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` via `zig-musl.sh`, with reproducible `%{rustflags_core}`, optional SQLite amalgamation, Windows-only build gating (`--with windows --without rpm`), tests/lint/audit toggles, and `%pkg_*` macros. |
+| [`SPECS/pkg-c-isolation-template-xg.spec`](./SPECS/pkg-c-isolation-template-xg.spec) | Spec Template | Master RPM spec template for isolated C/C++ packages | Native EL RPM `.spec` including `iso-common.inc` (which loads `%{_xg_tpl_src}/macros-cs.inc`) to install dynamic libraries (`-libs`/`-devel`) or consumer binaries under `/opt/lib/<name>` (`-cs` suffix), using `%iso_setup_env`, `%iso_strip_elf` (`pkg-isostrip.sh`), and `%iso_check_elf` (`pkg-checkiso.sh`). |
 | [`SPECS/pkg-python-template-xg.spec`](./SPECS/pkg-python-template-xg.spec) | Spec Template | Master RPM spec template for Python packages | Declarative EL8+ PEP 517 Python RPM template supporting `/usr` (`pythonXXX`), isolated `/opt/lib/pythonXXX` (`pythonXXX-cs`), and `/opt/<app>` bundled daemons via `python-common.inc`. |
-| [`SOURCES/pkg-common.inc`](./SOURCES/pkg-common.inc) | RPM Macro Include | Shared language-agnostic RPM lifecycle macros | Sets `_build_id_links none`, `__strip /bin/true`, toggles (`is_daemon`, `version_flag`, `check_version`, `deb_lintian_suppress`), `%pkg_common_buildrequires`, `%pkg_stage_*`, `%pkg_build_deb`, `%pkg_check_bins`, `%pkg_install_*`, `%pkg_files_*`, and `%pkg_systemd_scriptlets`. |
-| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | RPM Macro Include | Shared C/C++ `/opt/lib` isolation directives & macros | Loads `/etc/rpm/includes/macros-cs.inc`, sets `QA_RPATHS=0x0002` + lazy defaults, and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf` (`Source98`), `%iso_check_elf` (`Source99`), and `%iso_test_ldpath`. |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | Host Bootstrap Script | One-time host RPM macro installer | Installs `SOURCES/bootstrap/macros.cs-template` -> `/etc/rpm/macros.cs-template` (`%{_xg_tpl_root}`, `%{_xg_tpl_src}`, `%{_xg_tpl_spec}`); always removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references in `/etc/rpm/includes/*.inc`. |
+| [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) | Host RPM Macros | Canonical `TEMPLATE` path definitions | Installed to `/etc/rpm/macros.cs-template` so specs resolve `%include %{_xg_tpl_src}/...` without hardcoding paths. |
+| [`SOURCES/pkg-common.inc`](./SOURCES/pkg-common.inc) | RPM Macro Include | Shared language-agnostic RPM lifecycle macros | Sets `_build_id_links none`, `__strip /bin/true`, toggles (`is_daemon`, `version_flag`, `check_version`, `deb_lintian_suppress`), `%pkg_common_buildrequires`, `%pkg_stage_*`, `%pkg_build_deb`, `%pkg_check_bins` (including `tar -tJf` / `unzip -tq` archive checks and Linux-pass gating), `%pkg_install_*`, `%pkg_files_*`, and `%pkg_systemd_scriptlets`. |
+| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | RPM Macro Include | Shared C/C++ `/opt/lib` isolation directives & macros | Loads `%{_xg_tpl_src}/macros-cs.inc`, sets `QA_RPATHS=0x0002` + lazy defaults, and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf` (`pkg-isostrip.sh`), `%iso_check_elf` (`pkg-checkiso.sh`), and `%iso_test_ldpath`. |
 | [`SOURCES/python-common.inc`](./SOURCES/python-common.inc) | RPM Macro Include | Shared Python lifecycle & isolation macros | Resolves `pyver`, `sysconfig` paths, `%bcond` defaults, `%py_common_buildrequires`, `%py_gen_buildrequires`, `%py_pep517_*`, and `%py_*_daemon`. |
-| [`SOURCES/go-toolchain.inc`](./SOURCES/go-toolchain.inc) | RPM Macro Include | Go toolchain setup, build, test, vendor & QA macros | Includes `pkg-common.inc`, enforces `go_min_ver`, detects Go QA tools (`golangci-lint`, `staticcheck`, `gofumpt`, `gosec`, `govulncheck`), and provides `%go_build_target` (routing CGO through `zig-musl.sh`), `%go_run_tests`, `%go_vendor_local_mod`, `%go_lint_checks`, and `%go_security_audit`. |
-| [`SOURCES/rust-toolchain.inc`](./SOURCES/rust-toolchain.inc) | RPM Macro Include | Rust/Zig toolchain setup, build & QA macros | Includes `pkg-common.inc`, checks `cargo`, `rustc`, `zig`, musl/Windows stdlibs, and Cargo tools (`clippy`, `fmt`, `audit`, `deny`, `machete`, `nextest`, `bloat`), providing `%rust_build_target`, `%rust_lint_checks`, `%rust_security_audit`, and `%rust_run_tests`. |
+| [`SOURCES/go-toolchain.inc`](./SOURCES/go-toolchain.inc) | RPM Macro Include | Go toolchain setup, build, test, vendor & QA macros | Includes `pkg-common.inc`, enforces `go_min_ver`, detects Go QA tools (`golangci-lint`, `staticcheck`, `gofumpt`, `gosec`, `govulncheck`), verifies `-x %{_xg_tpl_src}/zig-musl.sh` without running `chmod +x`, and provides `%go_build_target`, `%go_run_tests`, `%go_vendor_local_mod`, `%go_lint_checks`, and `%go_security_audit`. |
+| [`SOURCES/rust-toolchain.inc`](./SOURCES/rust-toolchain.inc) | RPM Macro Include | Rust/Zig toolchain setup, build & QA macros | Includes `pkg-common.inc`, checks `cargo`, `rustc`, `zig`, musl stdlib (and Windows stdlib only when `0%{?with_windows}`), exports `SQLITE3_NO_PKG_CONFIG=1`, provides `%rust_export_static_c_env` (target-scoped `OPENSSL_*`, `PKG_CONFIG_LIBDIR_*`, auto `-l dylib=bcrypt` on Windows), and provides `%rust_build_target`, `%rust_lint_checks`, `%rust_security_audit`, and `%rust_run_tests` (supporting `CARGO_FEATURES` override). |
 | [`SOURCES/pkg-fetch-src.sh`](./SOURCES/pkg-fetch-src.sh) | CLI Helper Script | Upstream source snapshot & SQLite fetcher | Shallow-clones a tagged git ref into `SOURCES/<name>-<ver>-<hash>-src.zip`, optionally downloads `sqlite-amalgamation-<sqlitever>.zip` (`--sqlite`, configurable `--sqlite-year` / `sqliteyear`), and prints exact `--git-hash` and `--src-root` flags for `pkg-make.sh`. |
-| [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | CLI Helper Script | Interactive/automated spec & daemon scaffolder | Copies and customizes `pkg-{rust,go,python}-template-xg.spec` into `SPECS/<pkg>-xg.spec` (or `SPECS/python-<pkg>-xg.spec`), syncs shared helpers into `$TOPDIR/SOURCES/`, optionally instantiates daemon unit/env configs, and runs `rpmlint`. |
-| [`SOURCES/pkg-lint.sh`](./SOURCES/pkg-lint.sh) | CLI Helper Script | Repo pre-flight & post-build validator | Checks helper scripts (`bash -n`, `shellcheck -S warning`, `+x`), Go/Rust/C `TEMPLATE` sync (`cmp -s`), `rpmspec -P` expansion (Go, Rust, and `[3d/4]` C isolation smoke tests), `rpmlint`, `lintian` on `.deb` artifacts (`--deb` / `STAGING/*.deb`), `--go-dir`, `--rust-dir`, and `--scan` (`trivy`/`trufflehog`). |
-| [`SOURCES/pkg-pydeps.py`](./SOURCES/pkg-pydeps.py) | Analyzer Script | Hermetic Python metadata & dependency extractor | Safely inspects `pyproject.toml`, `setup.cfg`, AST `setup.py`, and `Cargo.toml` for `%generate_buildrequires`, EL8 `%prep` checks, and `pkg-make.sh --platform python`. |
+| [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | CLI Helper Script | Interactive/automated spec & daemon scaffolder | Validates `--name`/`--version`/`--release`/`--git-hash`/`--src-root`/`--bin-name`, preserves versioned `--buildrequires` (e.g. `"openssl-devel >= 3.0"`), surfaces `pkg-pydeps.py` errors, renders `pkg-{rust,go,python}-template-xg.spec` into `SPECS/`, optionally renders daemon configs, and runs `rpmlint`. Shared helpers load directly from `%{_xg_tpl_src}`. |
+| [`SOURCES/pkg-lint.sh`](./SOURCES/pkg-lint.sh) | CLI Helper Script | Repo pre-flight & post-build validator | Stage `[1/4]`: checks helper scripts (`bash -n`, `shellcheck -S warning`, `+x`) across `TEMPLATE/SOURCES`, `TEMPLATE/SOURCES/bootstrap` (incl. `install.sh`), and `TOPDIR/SOURCES`. Stage `[2/4]`: verifies NO obsolete copies of TEMPLATE helpers (including `pkg-lint.sh` itself) exist in `TOPDIR/SOURCES` and validates `/etc/rpm/macros.cs-template`. Stages `[3/4]`–`[4/4]`: `rpmspec -P` expansion, `rpmlint`, `lintian`, `--go-dir`, `--rust-dir`, and `--scan`. |
+| [`SOURCES/pkg-pydeps.py`](./SOURCES/pkg-pydeps.py) | Analyzer Script | Hermetic Python metadata & dependency extractor | Safely inspects `pyproject.toml`, `setup.cfg`, AST `setup.py`, and `Cargo.toml` (requires Python 3.13+ / stdlib `tomllib`; uses `Path.is_relative_to()` for containment checks). |
 | [`SOURCES/pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) | Packaging Script | Python PEP 517 builder & `%files` manifest engine | Executes offline/isolated wheel builds, installs into `/usr`, `/opt/lib/pythonXXX`, or `/opt/<app>` venvs, versions binaries + `RECORD`, and outputs `python_pkg.files`. |
 | [`SOURCES/pkg-pyverify.sh`](./SOURCES/pkg-pyverify.sh) | Verification Script | Python buildroot hygiene & smoke importer | Checks absent `direct_url.json`/`REQUESTED`/buildroot leaks in `.dist-info` & `.pyc` `co_filename`, and smoke-imports modules cleanly from `/`. |
 | [`SOURCES/pkg-pymatrix.sh`](./SOURCES/pkg-pymatrix.sh) | Runner Script | Multi-version Python batch builder | Sequentially runs `rpmbuild --define "pyver <ver>" ... -ba <spec>` across `3.13`, `3.14`, `3.15+`. |
-| [`SOURCES/zig-musl.sh`](./SOURCES/zig-musl.sh) | Build Wrapper Script | Multi-call Zig musl cross-compiler wrapper | Configures Cargo musl/Windows env (`cargo`), compiles static SQLite (`build-sqlite`) and static C autotools libs (`build-autotools`), and wraps `cc`/`c++`/`ar` with Zig (plus legacy `check`/`check-win` aliases). |
-| [`SOURCES/pkg-deb.sh`](./SOURCES/pkg-deb.sh) | Packaging Script | Deterministic native Debian (`.deb`) builder | Assembles binaries, conffiles, directories, docs, man pages, completions, and systemd hooks (`systemctl preset`) into reproducible `.deb` archives with optional `--lintian` / `--lintian-suppress` checking. |
-| [`SOURCES/pkg-verify.sh`](./SOURCES/pkg-verify.sh) | Verification Script | Toolchain-agnostic static binary & `.deb` verifier | Validates Linux static/static-pie ELF linkage and absent `PT_INTERP` (`check`), optional CLI `--version` execution, Windows PE32+ binaries (`check-win`), and `.deb` policy compliance via `dpkg-deb -I` + `lintian` (`check-deb`). |
-| [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | Build Wrapper Script | Scoped `apxs` wrapper for Apache modules | Invoked as `Source96` (`--with-apxs=%{SOURCE96}` or `bash %{SOURCE96}`); overrides `PKG_CONFIG_PATH` to system pkgconfig directories so `/usr/bin/apxs` resolves `/usr/lib64/httpd/build/config_vars.mk` when `/opt/lib` deps are active. |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Cleanup Script | Isolated ELF strip & `.la`/`.a` cleanup helper | Invoked as `Source98` (`%iso_strip_elf`) during `%install`; optionally deletes `.la`/`.a` files, preserves config scripts, and runs `strip --strip-unneeded` on verified ELF binaries and `.so*` objects. |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated `/opt/lib` ELF verification script | Invoked as `Source99` (`%iso_check_elf`) during `%check` for C/C++ isolated specs and Apache modules; checks `DT_NEEDED`, `DT_SONAME` matching, `${srcbase}/`/`$ORIGIN` RPATH allowlist (`--no-allow-rpath` to opt out), `EXPECTED_SELF_RPATH`, forbidden system SONAME regexes, and hermetic `ldd` resolution. |
+| [`SOURCES/zig-musl.sh`](./SOURCES/zig-musl.sh) | Build Wrapper Script | Multi-call Zig musl cross-compiler wrapper | Configures Cargo musl/Windows env (`cargo`, unsetting `RUSTFLAGS` after embedding into `CARGO_TARGET_<KEY>_RUSTFLAGS`), compiles static SQLite (`build-sqlite`), static OpenSSL (`build-openssl`, musl via Zig or Windows `x86_64` via `mingw64`), and static C autotools libs (`build-autotools`), and wraps `cc`/`c++`/`ar` with Zig (plus legacy `check`/`check-win` aliases). |
+| [`SOURCES/pkg-deb.sh`](./SOURCES/pkg-deb.sh) | Packaging Script | Deterministic native Debian (`.deb`) builder | Rejects `..` path traversal and control-header newlines, single-quote-escapes systemd hook names, builds `.deb` atomically (`mktemp` + `mv -f`), and supports `--lintian` / `--lintian-suppress`. |
+| [`SOURCES/pkg-verify.sh`](./SOURCES/pkg-verify.sh) | Verification Script | Toolchain-agnostic static binary & `.deb` verifier | Validates Linux static/static-pie ELF linkage and absent `PT_INTERP` (`check`), optional CLI `--version` execution, Windows PE32+ binaries with non-system runtime DLL leak check (`check-win`), and `.deb` policy compliance via `dpkg-deb -I` + `lintian` (`check-deb`). |
+| [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | Build Wrapper Script | Scoped `apxs` wrapper for Apache modules | Loaded from `%{_xg_tpl_src}/pkg-apxs.sh`; overrides `PKG_CONFIG_PATH` to system pkgconfig directories so `/usr/bin/apxs` resolves `/usr/lib64/httpd/build/config_vars.mk` when `/opt/lib` deps are active. |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Cleanup Script | Isolated ELF strip & `.la`/`.a` cleanup helper | Loaded from `%{_xg_tpl_src}/pkg-isostrip.sh` (`%iso_strip_elf`) during `%install`; optionally deletes `.la`/`.a` files, preserves config scripts, and runs `strip --strip-unneeded` on verified ELF binaries and `.so*` objects. |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated `/opt/lib` ELF verification script | Loaded from `%{_xg_tpl_src}/pkg-checkiso.sh` (`%iso_check_elf`) during `%check` for C/C++ isolated specs and Apache modules; checks `DT_NEEDED`, `DT_SONAME` matching, `${srcbase}/`/`$ORIGIN` RPATH allowlist (`--no-allow-rpath` to opt out), `EXPECTED_SELF_RPATH`, forbidden system SONAME regexes, and hermetic `ldd` resolution. |
 | [`SOURCES/template.service`](./SOURCES/template.service) | Daemon Template | Hardened systemd service unit template | Installs to `%{_unitdir}/<name>.service`; loads `/etc/default/<name>`, `/etc/sysconfig/<name>`, and `/etc/<name>/<name>.env`, executes `/usr/bin/<name> $ARGS`, and enforces CIS sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=true`). |
 | [`SOURCES/template.sysusers.conf`](./SOURCES/template.sysusers.conf) | Daemon Template | Declarative systemd unprivileged user/group config | Installs to `%{_sysusersdir}/<name>.conf`; provisions system user and group `<name>` with non-login shell (`-`) prior to file installation. |
 | [`SOURCES/template.tmpfiles.conf`](./SOURCES/template.tmpfiles.conf) | Daemon Template | Runtime directory & permission policy template | Installs to `%{_tmpfilesdir}/<name>.conf`; ensures persistent/runtime directories exist with `0750` ownership and `/etc/<name>/<name>.env` stays `0640`. |
@@ -293,7 +298,6 @@ sequenceDiagram
 
     Dev->>PM: pkg-make.sh --platform <go|rust> --name <pkg> --version <ver> [--daemon ...]
     PM->>TPL: Read master template spec & template.* configs
-    PM->>TOPDIR: Sync shared *.inc/*.sh helpers into SOURCES/
     PM->>TOPDIR: Render SPECS/<pkg>-xg.spec (+ daemon files if --daemon)
     PM->>TOPDIR: Run initial rpmlint on generated spec
     PM-->>Dev: Scaffolding ready
@@ -303,8 +307,8 @@ sequenceDiagram
     end
 
     Dev->>PL: pkg-lint.sh --topdir /usr/src/redhat [--go-dir ... | --rust-dir ... | --scan ...]
-    PL->>TOPDIR: Check helper bash/shellcheck/+x & TEMPLATE sync (cmp -s)
-    PL->>TOPDIR: Run rpmspec -P macro expansion & rpmlint checks
+    PL->>TOPDIR: [1/4] bash -n/shellcheck/+x (incl. bootstrap/install.sh) & [2/4] verify no obsolete copies + macros.cs-template
+    PL->>TOPDIR: [3/4-4/4] rpmspec -P macro expansion & rpmlint checks
     PL-->>Dev: Pre-flight PASS (0 errors)
 
     Dev->>RPM: rpmbuild --with windows --with archive --with deb [--with lint] -ba SPECS/<pkg>-xg.spec
@@ -511,6 +515,8 @@ Daemons packaged via [`template.service`](./SOURCES/template.service) implement 
 
 * **Privilege De-escalation (`NoNewPrivileges=true`)**:
   Prevents the process or child processes from acquiring new privileges via `setuid`/`setgid` binaries.
+* **EL8 Systemd Compatibility (`RestrictSUIDSGID=true`)**:
+  `RestrictSUIDSGID=true` is commented out in [`template.service`](./SOURCES/template.service) for EL8 (systemd v239) compatibility; uncomment/opt in on EL9+ (systemd v242+).
 * **Filesystem Lockdown (`ProtectSystem=strict`, `ProtectHome=true`)**:
   Mounts the entire OS filesystem hierarchy (`/usr`, `/boot`, `/etc`) read-only for the process. `/home`, `/root`, and `/run/user` are completely inaccessible.
 * **Dynamic Directory Isolation (systemd v235+)**:
@@ -518,7 +524,7 @@ Daemons packaged via [`template.service`](./SOURCES/template.service) implement 
   - `/var/lib/<name>` (Mode `0750`)
   - `/var/log/<name>` (Mode `0750`)
   - `/run/<name>` (Mode `0750`)
-  with ownership automatically set to `<name>:<name>` and writable bind mounts automatically granted under `ProtectSystem=strict` (making redundant `ReadWritePaths=` unnecessary). `/etc/<name>` (`0750 root:<name>`) is intentionally excluded from `ConfigurationDirectory=` so it remains root-administered and read-only under `ProtectSystem=strict`.
+  with ownership automatically set to `<name>:<name>` and writable bind mounts automatically granted under `ProtectSystem=strict` (making redundant `ReadWritePaths=` unnecessary). `/etc/<name>` (`0750 root:<name>`) is intentionally excluded from `ConfigurationDirectory=` so it remains root-administered and read-only under `ProtectSystem=strict`. (Multi-version Python daemons should override these directory names, e.g., `<name>-py313`, so co-installed versions do not share mutable state.)
 * **Service Argument & Socket Hardening**:
   - `ExecStart=/usr/bin/<name> $ARGS` allows optional daemon CLI arguments to be configured cleanly via environment files (`/etc/default/<name>`, `/etc/sysconfig/<name>`, or `/etc/<name>/<name>.env`).
   - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK` permits standard IPv4/IPv6, Unix domain, and Netlink sockets (required by Go's `net` runtime for interface lookups).
@@ -599,11 +605,11 @@ Pass build condition flags to `rpmbuild` using `--with <flag>` or `--without <fl
 | `--with windows` | Disabled | Cross-compiles Windows 64-bit binary and packages zipball (`STAGING/<name>-<version>-windows_<arch>.zip`). |
 | `--with deb` | Disabled | Generates native Debian/Ubuntu binary package (`STAGING/<name>-<version>-linux_<arch>.deb`). |
 | `--without rpm` | Enabled | Skips RPM package generation when only tarballs/debs are desired. |
-| `--without check` | Enabled | Disables the `%check` binary structural verification phase. |
-| `--with testsuite` | Disabled | Runs upstream unit testsuite (`%go_run_tests` honoring CGO/SQLite/build tags, or `%rust_run_tests`); disabled by default in favor of binary wellness verification. |
-| `--with lint` | Disabled | Runs installed Rust (`cargo fmt --check`, `cargo clippy`, `cargo machete`, `cargo bloat`) or Go (`go vet`, `gofumpt -l`, `golangci-lint`, `staticcheck`) checks plus strict `lintian` on `.deb` artifacts during `%check`. |
+| `--without check` | Enabled | Disables the `%pkg_check_bins` binary structural verification step. `%check` still runs tests/lint when `--with testsuite` or `--with lint` is passed (guard: `%if %{with check} \|\| %{with testsuite} \|\| %{with lint}`). |
+| `--with testsuite` | Disabled | Runs upstream unit testsuite (`%go_run_tests` honoring CGO/SQLite/build tags, or `%rust_run_tests`); disabled by default in favor of binary wellness verification. Runs even when combined with `--without check`. |
+| `--with lint` | Disabled | Runs installed Rust (`cargo fmt --check`, `cargo clippy`, `cargo machete`, `cargo bloat`) or Go (`go vet`, `gofumpt -l`, `golangci-lint`, `staticcheck`) checks plus strict `lintian` on `.deb` artifacts during `%check`. Runs even when combined with `--without check`. |
 | `--with audit` | Disabled | Runs dependency/security audits (`cargo audit`, `cargo deny` for Rust; `govulncheck`, `gosec` for Go). |
-| `--without update_deps` | Enabled | Runs lockfile dependency updates (`go get -u && go mod tidy` / `cargo update --recursive`) by default; pass `--without update_deps` to skip for hermetic/offline builds. |
+| `--without update_deps` | Enabled | `update_deps` defaults to `1` (`%bcond_without update_deps`), running lockfile dependency updates (`go get -u && go mod tidy` / `cargo update --recursive`) by default; pass `--without update_deps` to skip for hermetic/offline builds. |
 
 ### Go & Shared Spec Configuration Toggles
 
@@ -711,8 +717,8 @@ Key isolation macros and variables in [`pkg-c-isolation-template-xg.spec`](./SPE
 | `libdep{1..3}`/`libpkg{1..3}`, `iso_extra_deps`, `iso_extra_pkgs` | Used by `%iso_setup_env`, `BuildRequires`/`Requires`, and `%iso_check_elf` to configure `PKG_CONFIG_PATH`, `ISO_CFLAGS`, `ISO_INCS`, `ISO_LIBS`, `ISO_LDPATH`, and `-Wl,-rpath` / `-Wl,-rpath-link` into `%{srcbase}/<dep>/%{_lib}`. |
 | `iso_forbidden_needed` / `iso_check_stems` | `iso_forbidden_needed` sets an optional `grep -Eq` regex checked against direct `DT_NEEDED` entries during `%check` (e.g. `libssl\.so\.[0-9]+\|libcrypto\.so\.[0-9]+`). `iso_check_stems` adds explicit library stems (e.g. `libssl libcrypto`) passed via `--stems` to `pkg-checkiso.sh` when an isolated dependency uses a distinct SONAME stem like `aws-lc` (`libssl-awslc.so.1`). |
 | `__brp_check_rpaths` (`QA_RPATHS=0x0002`) | Configured in `iso-common.inc`; allows non-standard `/opt/lib/*` RPATHs (`0x0002`) in `/usr/lib/rpm/check-rpaths` while keeping relative (`0x0004`), `$ORIGIN`-order (`0x0008`), empty (`0x0010`), and `..` (`0x0020`) RPATHs fatal, backed by `pkg-checkiso.sh`'s `${srcbase}/` + `$ORIGIN` allowlist check. |
-| `%iso_strip_elf` (`%install`) | Delegates to `Source98` (`pkg-isostrip.sh`): removes `.la` (unless `iso_keep_la = 1`, e.g. APR/APR-Util) and `.a` (when `with_static = 0`), preserves script wrappers (`*-config`), and runs `strip --strip-unneeded` across `%{_libdir}/*.so*`, `%{_bindir}`, `%{_sbindir}`, and optional `iso_strip_extra_dirs`. |
-| `with_iso_check` / `%iso_check_elf` (`%check`) | Delegates `%check` to `Source99` (`pkg-checkiso.sh --buildroot ... --srcbase ... --libdir ... --libsubdir ... --forbidden ... --stems ... --deps ...`): enforces the strict `${srcbase}/` + `$ORIGIN` `DT_RPATH`/`DT_RUNPATH` allowlist (unless `--no-allow-rpath` is set), logs `[NEEDED=...] [RPATH=...]`, enforces `iso_forbidden_needed`, cross-checks `DT_NEEDED` against real `DT_SONAME`s under `%{srcbase}/<dep>/%{_lib}`, verifies `DT_RPATH`/`DT_RUNPATH` contains `%{_libdir}` or `$ORIGIN` whenever `ldd` resolves a `%{buildroot}%{_libdir}` library, and verifies hermetic `ldd` resolution (`LD_LIBRARY_PATH=""` when `iso_check_libdir` is empty) with zero `not found` and zero system-library leaks. |
+| `%iso_strip_elf` (`%install`) | Delegates to `%{_xg_tpl_src}/pkg-isostrip.sh`: removes `.la` (unless `iso_keep_la = 1`, e.g. APR/APR-Util) and `.a` (when `with_static = 0`), preserves script wrappers (`*-config`), and runs `strip --strip-unneeded` across `%{_libdir}/*.so*`, `%{_bindir}`, `%{_sbindir}`, and optional `iso_strip_extra_dirs`. |
+| `with_iso_check` / `%iso_check_elf` (`%check`) | Delegates `%check` to `%{_xg_tpl_src}/pkg-checkiso.sh` (`--buildroot ... --srcbase ... --libdir ... --libsubdir ... --forbidden ... --stems ... --deps ...`): enforces the strict `${srcbase}/` + `$ORIGIN` `DT_RPATH`/`DT_RUNPATH` allowlist (unless `--no-allow-rpath` is set), logs `[NEEDED=...] [RPATH=...]`, enforces `iso_forbidden_needed`, cross-checks `DT_NEEDED` against real `DT_SONAME`s under `%{srcbase}/<dep>/%{_lib}`, verifies `DT_RPATH`/`DT_RUNPATH` contains `%{_libdir}` or `$ORIGIN` whenever `ldd` resolves a `%{buildroot}%{_libdir}` library, and verifies hermetic `ldd` resolution (`LD_LIBRARY_PATH=""` when `iso_check_libdir` is empty) with zero `not found` and zero system-library leaks. |
 | `with_symlink` | Inherited from `macros-cs.inc` (`0` default); setting `%define with_symlink 1` symlinks `%{_bindir}/*` into `%{_prefix_local}/bin` (`/usr/local/bin`) via `symlinks.files`. |
 
 ### `pkg-verify.sh` Subcommands
@@ -720,15 +726,16 @@ Key isolation macros and variables in [`pkg-c-isolation-template-xg.spec`](./SPE
 | Subcommand | Syntax | Description |
 | :--- | :--- | :--- |
 | `check` | `pkg-verify.sh check <bin> [ver] [version_flag]` | Toolchain-agnostic ELF verifier: checks static/static-pie linking, confirms no `PT_INTERP`, and runs `<bin> <version_flag>` (default `--version`; skipped if `none`). |
-| `check-win` | `pkg-verify.sh check-win <bin.exe>` | Verifies 64-bit Windows PE executable header. |
+| `check-win` | `pkg-verify.sh check-win <bin.exe>` | Verifies 64-bit Windows PE executable header and (when `x86_64-w64-mingw32-objdump` is present) fails if any non-system runtime DLL (`libgcc`, `libwinpthread`, `libstdc++`, `libcrypto`, `libssl`, `libsqlite`, `sqlite3`, `msys`, `cygwin`) is imported. |
 | `check-deb` | `pkg-verify.sh check-deb <deb> [strict] [suppress]` | Validates archive metadata (`dpkg-deb -I`) and runs `lintian` when installed (`strict=1` fails on policy findings or missing `lintian`; `suppress` takes comma-separated tag names). |
 
 ### `zig-musl.sh` Subcommands
 
 | Subcommand | Syntax | Description |
 | :--- | :--- | :--- |
-| `cargo` | `zig-musl.sh cargo <args...>` | Injects musl toolchain variables and invokes Cargo. |
+| `cargo` | `zig-musl.sh cargo <args...>` | Injects musl/Windows toolchain variables, embeds `RUSTFLAGS` into `CARGO_TARGET_<KEY>_RUSTFLAGS` then unsets `RUSTFLAGS`, and invokes Cargo. |
 | `build-sqlite` | `zig-musl.sh build-sqlite <triple> <src_dir> <out_dir> [cflags...]` | Compiles `sqlite3.c` and archives `libsqlite3.a` via Zig for Linux musl or Windows PE targets. |
+| `build-openssl` | `zig-musl.sh build-openssl <triple> <src_dir> <inst_dir> [args...]` | Builds static `libcrypto.a`/`libssl.a` in an isolated temp copy of a clean `<src_dir>` (Linux musl via Zig or Windows `x86_64` via `mingw64`) and installs into `<inst_dir>`. |
 | `build-autotools` | `zig-musl.sh build-autotools <triple> <src_dir> <inst_dir> [flags...]` | Cross-compiles an autotools C project statically via Zig and installs into `<inst_dir>`. |
 | `ar` | `zig-musl.sh ar <args...>` | Invokes `zig ar "$@"` (or `$AR` fallback if Zig is unavailable). |
 | `c++` | `zig-musl.sh c++ <args...>` | Invokes `zig c++ -target <arch>-<os> "$@"` (or `$CXX` fallback). |
@@ -778,11 +785,11 @@ Key isolation macros and variables in [`pkg-c-isolation-template-xg.spec`](./SPE
 
 ### `pkg-make.sh` Scaffold Generator Options
 
-Located at [`pkg-make.sh`](./SOURCES/pkg-make.sh), this utility automates package scaffolding by ingesting command-line parameters, resolving templates (checking `$TOPDIR/{SPECS,SOURCES}` first with automatic fallback to `TEMPLATE/{SPECS,SOURCES}`), auto-syncing shared helper scripts into `$TOPDIR/SOURCES/`, optionally generating hardened systemd daemon configurations (with `:0640` conffile permissions for `.env`), and validating the final manifest via `rpmlint`.
+Located at [`pkg-make.sh`](./SOURCES/pkg-make.sh), this utility automates package scaffolding by ingesting command-line parameters, resolving templates (checking `$TOPDIR/{SPECS,SOURCES}` first with automatic fallback to `TEMPLATE/{SPECS,SOURCES}`), optionally generating hardened systemd daemon configurations (with `:0640` conffile permissions for `.env`), and validating the final manifest via `rpmlint`. Shared helpers load directly from `%{_xg_tpl_src}` and are never copied into `$TOPDIR/SOURCES/`.
 
 #### Template Architecture Tree
 
-The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (and its `SOURCES/` helpers are synced into `/usr/src/redhat/SOURCES/`):
+The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (loaded via `/etc/rpm/macros.cs-template` -> `%{_xg_tpl_src}`):
 
 ```text
 /usr/src/packages/TEMPLATE/
@@ -790,12 +797,16 @@ The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (and
 ├── packaging_README_c.md                 # Dedicated C/C++ /opt/lib isolation & apxs reference
 ├── packaging_README_python.md          # Dedicated EL8+ Python PEP 517 & /opt/lib/python* reference
 ├── packaging_sqlite-cgo-musl_README.md   # Static SQLite amalgamation + CGO musl compilation guide
+├── packaging_rust-static-c-musl_README.md # Static C libraries (OpenSSL/SQLite/aws-lc) in Rust guide
 ├── SPECS/
 │   ├── pkg-rust-template-xg.spec         # Master template for Rust static/musl RPM & multi-target packaging
 │   ├── pkg-go-template-xg.spec           # Master template for Go (Pure Go & Static CGO) packaging
 │   ├── pkg-c-isolation-template-xg.spec  # Master template for isolated C/C++ packages under /opt/lib
 │   └── pkg-python-template-xg.spec       # Master template for Python (non-isolated, isolated, bundled app)
 └── SOURCES/
+    ├── bootstrap/
+    │   ├── install.sh                    # One-time host installer for /etc/rpm/macros.cs-template
+    │   └── macros.cs-template            # Defines %{_xg_tpl_root}, %{_xg_tpl_src}, %{_xg_tpl_spec}
     ├── template.service                  # Hardened systemd unit file template for background services
     ├── template.sysusers.conf            # systemd-sysusers template for unprivileged user/group creation
     ├── template.tmpfiles.conf            # systemd-tmpfiles template enforcing CIS directory permissions (0750/0640)
@@ -831,6 +842,8 @@ The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (and
   Dedicated technical manual for EL8+ Python RPMs across shared `/usr`, isolated `/opt/lib/pythonXXX`, and bundled `/opt/<app>` topologies (`python-common.inc`, `pkg-pydeps.py`, `pkg-pybuild.sh`, `pkg-pyverify.sh`, `pkg-pymatrix.sh`).
 * **[`packaging_sqlite-cgo-musl_README.md`](./packaging_sqlite-cgo-musl_README.md)**:
   Dedicated engineering methodology guide covering `CGO_ENABLED=1` static compilation via Zig and the official SQLite amalgamation (`sqlite3.c`/`sqlite3.h`) with enterprise extensions (`FTS5`, `RTREE`, `Session`, `GeoPoly`).
+* **[`packaging_rust-static-c-musl_README.md`](./packaging_rust-static-c-musl_README.md)**:
+  Dedicated engineering methodology guide covering static C library bundling in Rust (`openssl-sys`, `libsqlite3-sys`, `aws-lc-sys`), target-scoped env vars, `RUSTFLAGS` / `SQLITE3_NO_PKG_CONFIG=1` traps, Windows `mingw64` + `-l dylib=bcrypt`, shared `CARGO_TARGET_DIR`, clean `PatchN:` workflows, and 4-format staging/verification.
 
 ##### 1. Master Spec Manifest Templates (`SPECS/`)
 * **[`pkg-rust-template-xg.spec`](./SPECS/pkg-rust-template-xg.spec)**:
@@ -838,7 +851,7 @@ The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (and
 * **[`pkg-go-template-xg.spec`](./SPECS/pkg-go-template-xg.spec)**:
   Master RPM specification template for Go applications. Delegates compilation cleanly via `%go_build_target` for both Pure Go (`CGO_ENABLED=0`, without requiring Zig) and Static CGO (`use_cgo 1`) with embedded SQLite (`zig-musl.sh build-sqlite`) and bundled autotools C libs (`zig-musl.sh build-autotools`), plus `%go_vendor_local_mod` for local module patching, opt-in `%go_security_audit` (`--with audit`), `%go_lint_checks` (`--with lint`), and all `%pkg_*` lifecycle/daemon macros.
 * **[`pkg-c-isolation-template-xg.spec`](./SPECS/pkg-c-isolation-template-xg.spec)**:
-  Master RPM specification template for isolated C/C++ libraries and binaries installed under `/opt/lib/<name>` (`-cs` suffix via [`iso-common.inc`](./SOURCES/iso-common.inc) + `/etc/rpm/includes/macros-cs.inc`). Supports both isolated library packaging (`-libs`/`-devel` with `%dir %{srcbase}` and `%dir %{srcprefix}`) and dependent isolated library consumption (`%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, and `%iso_test_ldpath`). See [`packaging_README_c.md`](./packaging_README_c.md).
+  Master RPM specification template for isolated C/C++ libraries and binaries installed under `/opt/lib/<name>` (`-cs` suffix via [`iso-common.inc`](./SOURCES/iso-common.inc) + `%{_xg_tpl_src}/macros-cs.inc`). Supports both isolated library packaging (`-libs`/`-devel` with `%dir %{srcbase}` and `%dir %{srcprefix}`) and dependent isolated library consumption (`%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, and `%iso_test_ldpath`). Also defines spec-level `with_docs` and `with_tests` toggles. See [`packaging_README_c.md`](./packaging_README_c.md).
 * **[`pkg-python-template-xg.spec`](./SPECS/pkg-python-template-xg.spec)**:
   Master RPM specification template for EL8+ Python libraries, extensions, and bundled daemons (`python-common.inc`). See [`packaging_README_python.md`](./packaging_README_python.md).
 
@@ -856,27 +869,27 @@ The canonical packaging framework lives under `/usr/src/packages/TEMPLATE/` (and
 * **[`pkg-common.inc`](./SOURCES/pkg-common.inc)**:
   Language-agnostic RPM preprocessor include. Sets `_build_id_links none`, `__strip /bin/true`, default `doclist` (`README.md`), embedded SQLite version helpers (`sqlitever`, `sqlitedir`, `sqlitedotver`), canonical Debian architecture mapping (`plat_arch`), maintainer metadata, unified shell completion paths, `has_zig` toolchain detection, standardized staging artifact paths (`dist_archive`, `dist_zip`, `dist_deb`), `%generate_changelog` macro, and standardized `%{sqlite_amalgamation_cflags}` for embedded SQLite compilation.
 * **[`iso-common.inc`](./SOURCES/iso-common.inc)**:
-  C/C++ isolation RPM preprocessor include (loaded by `pkg-c-isolation-template-xg.spec` and `-cs` packages). Loads `/etc/rpm/includes/macros-cs.inc`, enforces `QA_RPATHS=0x0002` + `__strip /bin/true`, establishes overridable defaults (`is_library`, `has_bins`, `has_mans`, `use_iso_deps`, `use_bsymbolic`, `use_ldflags_strip`, `with_static`, `with_docs`, `with_iso_check`, `with_tests`, `libdep{1..3}`, `libpkg{1..3}`, `iso_extra_deps`, `iso_extra_pkgs`, `iso_forbidden_needed`, `iso_check_stems`), and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf` (`Source98`), `%iso_check_elf` (`Source99`), and `%iso_test_ldpath`.
+  C/C++ isolation RPM preprocessor include (loaded by `pkg-c-isolation-template-xg.spec` and `-cs` packages). Loads `%{_xg_tpl_src}/macros-cs.inc`, enforces `QA_RPATHS=0x0002` + `__strip /bin/true`, establishes overridable defaults (`is_library`, `has_bins`, `has_mans`, `use_iso_deps`, `use_bsymbolic`, `use_ldflags_strip`, `with_static`, `with_iso_check`, `iso_keep_la`, `libdep{1..3}`, `libpkg{1..3}`, `iso_extra_deps`, `iso_extra_pkgs`, `iso_forbidden_needed`, `iso_check_stems`), and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf` (`pkg-isostrip.sh`), `%iso_check_elf` (`pkg-checkiso.sh`), and `%iso_test_ldpath`. Note: `with_docs` and `with_tests` are defined in `pkg-c-isolation-template-xg.spec`, not in `iso-common.inc`.
 * **[`rust-toolchain.inc`](./SOURCES/rust-toolchain.inc)**:
-  Rust preprocessor include validating `cargo`, `rustc`, `zig` (checking PATH and enterprise directories), and musl/windows target standard libraries, plus build-time detection of installed Cargo tools (`cargo-clippy`, `cargo-fmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, `cargo-nextest`, `cargo-bloat`). Centralizes `%{rustflags_core}`, standard target triples (`%{rust_target_linux}`, `%{rust_target_win}`), `%{cargo_update}`, `%rust_build_target`, `%rust_security_audit`, `%rust_lint_checks`, and `%rust_run_tests`.
+  Rust preprocessor include validating `cargo`, `rustc`, `zig` (checking PATH and enterprise directories), musl stdlib, and Windows stdlib (only when `0%{?with_windows}` is active), plus build-time detection of installed Cargo tools (`cargo-clippy`, `cargo-fmt`, `cargo-audit`, `cargo-deny`, `cargo-machete`, `cargo-nextest`, `cargo-bloat`). Never runs `chmod +x` on shared `zig-musl.sh`; exports `SQLITE3_NO_PKG_CONFIG=1` and scopes SQLite `CFLAGS` to the Linux Cargo invocation. Centralizes `%{rustflags_core}`, standard target triples (`%{rust_target_linux}`, `%{rust_target_win}`), `%{cargo_update}`, `%rust_build_target`, `%rust_export_static_c_env` (unquoted args, target-scoped `OPENSSL_*`/`PKG_CONFIG_LIBDIR_*`, auto `-l dylib=bcrypt` on Windows), `%rust_security_audit`, `%rust_lint_checks`, and `%rust_run_tests` (`CARGO_FEATURES` override).
 * **[`go-toolchain.inc`](./SOURCES/go-toolchain.inc)**:
-  Go preprocessor include validating Go compiler availability in `$PATH`, detecting installed Go quality/security tools (`golangci-lint`, `staticcheck`, `gofumpt`, `gosec`, `govulncheck` across `$PATH` and `/var/opt/tools`), exporting standard compiler flags (`%{go_opts}`, `%{go_ldflags_core}`, `%{go_cgo_pie}`), `%{go_proxy}`, `%{go_update_tree}` / `%{go_update_tree_tests}`, CGO external linker flags (`%{go_cgo_ldflags_linux}`, `%{go_cgo_ldflags_linux_nopie}`, `%{go_cgo_ldflags_win}`), `%go_build_target`, `%go_vendor_local_mod`, `%go_security_audit`, `%go_lint_checks`, and `%go_run_tests`.
+  Go preprocessor include validating Go compiler availability in `$PATH`, verifying `-x %{_xg_tpl_src}/zig-musl.sh` without running `chmod +x`, detecting installed Go quality/security tools (`golangci-lint`, `staticcheck`, `gofumpt`, `gosec`, `govulncheck` across `$PATH` and `/var/opt/tools`), exporting standard compiler flags (`%{go_opts}`, `%{go_ldflags_core}`, `%{go_cgo_pie}`), `%{go_proxy}`, `%{go_update_tree}` / `%{go_update_tree_tests}`, CGO external linker flags (`%{go_cgo_ldflags_linux}`, `%{go_cgo_ldflags_linux_nopie}`, `%{go_cgo_ldflags_win}`), `%go_build_target`, `%go_vendor_local_mod`, `%go_security_audit`, `%go_lint_checks`, and `%go_run_tests`.
 * **[`zig-musl.sh`](./SOURCES/zig-musl.sh)**:
-  Multi-call executable wrapper. Injects musl/windows linker and compiler flags for Cargo (`zig-musl.sh cargo`), compiles static SQLite archives (`zig-musl.sh build-sqlite`), and handles C/C++ compilation via Zig (or `$CC`/`$CXX`/`$AR` fallbacks). Also retains legacy `check`/`check-win` aliases delegating to `pkg-verify.sh`.
+  Multi-call executable wrapper. Injects musl/windows linker and compiler flags for Cargo (`zig-musl.sh cargo`, unsetting `RUSTFLAGS` after embedding into `CARGO_TARGET_<KEY>_RUSTFLAGS`), compiles static SQLite archives (`zig-musl.sh build-sqlite`), static OpenSSL archives (`zig-musl.sh build-openssl`, Linux musl via Zig or Windows `x86_64` via `mingw64`), and autotools C libs (`zig-musl.sh build-autotools`), and handles C/C++ compilation via Zig (or `$CC`/`$CXX`/`$AR` fallbacks). Also retains legacy `check`/`check-win` aliases delegating to `pkg-verify.sh`.
 * **[`pkg-verify.sh`](./SOURCES/pkg-verify.sh)**:
-  Toolchain-agnostic verification utility invoked during `%check` (zero Zig dependency). Validates static/static-pie ELF linkage, confirms absence of dynamic linker `PT_INTERP`, optionally runs `<binary> <version_flag>` (default `--version`; skipped if `none`), verifies 64-bit Windows PE executables (`check-win`), and validates Debian archives via `dpkg-deb -I` + `lintian` (`check-deb`).
+  Toolchain-agnostic verification utility invoked during `%check` (zero Zig dependency). Validates static/static-pie ELF linkage, confirms absence of dynamic linker `PT_INTERP`, optionally runs `<binary> <version_flag>` (default `--version`; skipped if `none`), verifies 64-bit Windows PE executables plus non-system runtime DLL leak check (`check-win`), and validates Debian archives via `dpkg-deb -I` + `lintian` (`check-deb`).
 * **[`pkg-apxs.sh`](./SOURCES/pkg-apxs.sh)**:
-  Apache `apxs` wrapper invoked via `Source96` (`--with-apxs=%{SOURCE96}`, `APXS=%{SOURCE96}`, or `bash %{SOURCE96}`) by module specs building against `/opt/lib` dependencies. Scopes `PKG_CONFIG_PATH` to system directories (`/usr/lib64/pkgconfig:/usr/share/pkgconfig` or `APXS_SYS_PKGCONFIG`) so `/usr/bin/apxs` resolves `/usr/lib64/httpd/build/config_vars.mk` instead of `/opt/lib/apr`.
+  Apache `apxs` wrapper loaded from `%{_xg_tpl_src}/pkg-apxs.sh` by module specs building against `/opt/lib` dependencies. Scopes `PKG_CONFIG_PATH` to system directories (`/usr/lib64/pkgconfig:/usr/share/pkgconfig` or `APXS_SYS_PKGCONFIG`) so `/usr/bin/apxs` resolves `/usr/lib64/httpd/build/config_vars.mk` instead of `/opt/lib/apr`.
 * **[`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh)**:
-  Install-time cleanup and stripping script invoked via `Source98` (`%iso_strip_elf`) in `%install`. Optionally removes `.la`/`.a` files under `--libdir`, preserves config scripts (`*-config`), sets `0755` on shared objects, and strips ELF binaries/libraries cleanly across `--libdir`, `--bindir`, `--sbindir`, and repeatable `--extra-dir` paths.
+  Install-time cleanup and stripping script loaded from `%{_xg_tpl_src}/pkg-isostrip.sh` (`%iso_strip_elf`) in `%install`. Optionally removes `.la`/`.a` files under `--libdir`, preserves config scripts (`*-config`), sets `0755` on shared objects, and strips ELF binaries/libraries cleanly across `--libdir`, `--bindir`, `--sbindir`, and repeatable `--extra-dir` paths.
 * **[`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh)**:
-  ELF isolation verification utility invoked via `Source99` (`%iso_check_elf`) in `%check` by `pkg-c-isolation-template-xg.spec`, `-cs` packages, and Apache modules (`--buildroot`, `--srcbase`, `--libdir`, `--libsubdir`, `--forbidden`, `--deps`, `--stems`, `--no-allow-rpath`). Enforces strict `${srcbase}/` + `$ORIGIN` `DT_RPATH`/`DT_RUNPATH` allowlisting, validates `DT_NEEDED` against `DT_SONAME`s under `${srcbase}/<dep>/${libsubdir}`, enforces `iso_forbidden_needed`, requires self-RPATH (`%{_libdir}` or `$ORIGIN`) when resolving against `EXTRA_LIBDIR`, clears `LD_LIBRARY_PATH=""` when `--libdir` is omitted, and fails on unresolved or system-leaked shared libraries (`awk` fixed-string stem matching).
+  ELF isolation verification utility loaded from `%{_xg_tpl_src}/pkg-checkiso.sh` (`%iso_check_elf`) in `%check` by `pkg-c-isolation-template-xg.spec`, `-cs` packages, and Apache modules (`--buildroot`, `--srcbase`, `--libdir`, `--libsubdir`, `--forbidden`, `--deps`, `--stems`, `--no-allow-rpath`). Enforces strict `${srcbase}/` + `$ORIGIN` `DT_RPATH`/`DT_RUNPATH` allowlisting, validates `DT_NEEDED` against `DT_SONAME`s under `${srcbase}/<dep>/${libsubdir}`, enforces `iso_forbidden_needed`, requires self-RPATH (`%{_libdir}` or `$ORIGIN`) when resolving against `EXTRA_LIBDIR`, clears `LD_LIBRARY_PATH=""` when `--libdir` is omitted, and fails on unresolved or system-leaked shared libraries (`awk` fixed-string stem matching).
 * **[`pkg-deb.sh`](./SOURCES/pkg-deb.sh)**:
-  Standalone native Debian packager (reading default `MAINTAINER` from `pkg-common.inc`). Assembles binaries, configuration files, and documentation into deterministic `.deb` archives (`SOURCE_DATE_EPOCH` timestamps in `changelog.Debian` and `.deb` members, null-delimited `md5sum` excluding `conffiles`, umask-safe `0755` dir normalization, `LICENSE` → `copyright` mapping, and `<name>.conf` sysusers/tmpfiles normalization) with RFC 822 control headers, `systemctl preset` / `try-restart` / `reset-failed` lifecycle hooks, and post-build `lintian` support (`--lintian`, `--no-lintian`, `--lintian-suppress`).
+  Standalone native Debian packager (reading default `MAINTAINER` from `pkg-common.inc`). Rejects `..` path traversal (`_safe_rel_path`), rejects newlines in control headers (`_no_newlines`), single-quote-escapes systemd hook names (`_deb_sq`), and assembles `.deb` archives atomically (`mktemp` + `mv -f`). Produces deterministic `.deb` archives (`SOURCE_DATE_EPOCH` timestamps in `changelog.Debian` and `.deb` members, null-delimited `md5sum` excluding `conffiles`, umask-safe `0755` dir normalization, `LICENSE` → `copyright` mapping, and `<name>.conf` sysusers/tmpfiles normalization) with RFC 822 control headers, `systemctl preset` / `try-restart` / `reset-failed` lifecycle hooks, and post-build `lintian` support (`--lintian`, `--no-lintian`, `--lintian-suppress`).
 * **[`pkg-make.sh`](./SOURCES/pkg-make.sh)**:
-  Interactive and CLI-driven scaffold generator for new Rust, Go, and Python packages. Copies `pkg-{rust,go,python}-template-xg.spec`, renders metadata/build/daemon toggles into `SPECS/<pkg>-xg.spec` (or `SPECS/python-<pkg>-xg.spec`), syncs shared helpers into `$TOPDIR/SOURCES/`, optionally generates hardened systemd service/sysusers/tmpfiles/env configs, and runs `rpmlint`.
+  Interactive and CLI-driven scaffold generator for new Rust, Go, and Python packages. Validates `--name`/`--version`/`--release`/`--git-hash`/`--src-root`/`--bin-name` (rejecting `/` and `..`), preserves versioned `--buildrequires` (e.g. `"openssl-devel >= 3.0"`), surfaces `pkg-pydeps.py` errors instead of silently ignoring them, renders `pkg-{rust,go,python}-template-xg.spec` into `SPECS/<pkg>-xg.spec` (or `SPECS/python-<pkg>-xg.spec`), optionally generates hardened systemd service/sysusers/tmpfiles/env configs, and runs `rpmlint`. Shared helpers load directly from `%{_xg_tpl_src}`.
 * **[`pkg-lint.sh`](./SOURCES/pkg-lint.sh)**:
-  Pre-flight validation utility verifying Go/Rust/C helper script syntax (`bash -n`, `shellcheck -S warning`, `+x`), Go/Rust/C `TEMPLATE`-to-`TOPDIR` file sync (`cmp -s`), `rpmspec -P` expansion (across concrete specs and `pkg-make.sh` smoke tests, including `--with testsuite --with lint --with audit`), `rpmlint`, `lintian` across `--deb <file.deb>` or `${TOPDIR}/STAGING/*.deb`, repeatable `--go-dir <path>` module checks (`go vet`, `gofumpt -l`, `golangci-lint`, `staticcheck`, `gosec`, `govulncheck`), repeatable `--rust-dir <path>` workspace checks, and repeatable `--scan <path>` filesystem checks (`trivy`, `trufflehog`).
+  Pre-flight validation utility: Stage `[1/4]` checks helper script syntax (`bash -n`, `shellcheck -S warning`, `+x`) across `TEMPLATE/SOURCES`, `TEMPLATE/SOURCES/bootstrap` (including `bootstrap/install.sh`), and `TOPDIR/SOURCES`; Stage `[2/4]` verifies NO obsolete copies of TEMPLATE helpers (including `pkg-lint.sh` itself) exist in `TOPDIR/SOURCES` and validates `/etc/rpm/macros.cs-template` and `%{_xg_tpl_src}`; Stage `[3/4]` runs `rpmspec -P` expansion (across concrete specs and `pkg-make.sh` smoke tests, including `--with testsuite --with lint --with audit`); Stage `[4/4]` runs `rpmlint`, `lintian` across `--deb <file.deb>` or `${TOPDIR}/STAGING/*.deb`, repeatable `--go-dir <path>`, repeatable `--rust-dir <path>`, and repeatable `--scan <path>` (`trivy`, `trufflehog`).
 * **[`pkg-fetch-src.sh`](./SOURCES/pkg-fetch-src.sh)**:
   Source snapshot utility cloning a target tag/ref into `<name>-<ver>-<hash>-src.zip` (and optional `sqlite-amalgamation-<sqlitever>.zip`) inside `$TOPDIR/SOURCES/` and printing the exact `--git-hash` and `--src-root` flags for `pkg-make.sh`.
 
@@ -927,17 +940,17 @@ flowchart TD
 | Option | Argument Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `--platform` | `rust`, `go`, or `python` | *(Required)* | Target language ecosystem (for `--platform python` options such as `--pyver`, `--py-isolated`, `--py-owner`, and `--bundled-app`, see [`packaging_README_python.md`](./packaging_README_python.md)). |
-| `--name` | String | *(Required)* | Package name (lowercase, e.g. `fzf`, `bat`). |
-| `--version` | String | *(Required)* | Upstream semantic version (e.g. `0.52.0`). |
-| `--release` | Number | `1` | Internal package release revision number. |
+| `--name` | String | *(Required)* | Package name (lowercase, validated against `^[a-z0-9][a-z0-9._+-]*$`, e.g. `fzf`, `bat`). |
+| `--version` | String | *(Required)* | Upstream semantic version (must not contain `/` or `..`, e.g. `0.52.0`). |
+| `--release` | Number | `1` | Internal package release revision number (must not contain `/` or `..`). |
 | `--repo-url` | URL | `""` | Upstream repository URL (e.g. `https://github.com/junegunn/fzf`). |
 | `--source-arch` | Path | `""` | Path to upstream source archive (`.zip`, `.tar.gz`, `.tar.xz`). |
-| `--git-hash` | String | Auto | 7-character commit hash (auto-detected if omitted). |
+| `--git-hash` | String | Auto | 7-character commit hash (auto-detected if omitted; must not contain `/` or `..`). |
 | `--summary` | String | `Static <Platform> service and utility` | Single-line package summary. |
 | `--description` | String or `@file` | Auto | Multi-line description or `@path/to/desc.txt`. |
 | `--license` | SPDX String | `Apache-2.0` | SPDX license identifier (e.g. `MIT`, `Apache-2.0`). |
 | `--group` | String | `Applications/System` | RPM package group category. |
-| `--buildrequires` | Package names | `""` | Additional `BuildRequires` (repeatable or space-separated list). |
+| `--buildrequires` | Package names | `""` | Additional `BuildRequires` (repeatable or space-separated; preserves versioned constraints such as `"openssl-devel >= 3.0"`). |
 | `--requires` | Package names | `""` | Additional runtime `Requires` (repeatable or space-separated list). |
 | `--deb-depends` | String | Auto | Explicit Debian runtime dependencies (e.g. `"systemd (>= 239), passwd"`). |
 | `--deb-section` | String | `utils` | Debian package section metadata (`%global deb_section`, e.g. `net`, `httpd`). |
@@ -953,8 +966,8 @@ flowchart TD
 | `--version-flag` | String | `--version` | Version flag passed to `pkg-verify.sh check` in `%check` (or `none` to skip runtime execution). |
 | `--check-version` | String | `%{version}` | Expected version substring verified by `%pkg_check_bins` (e.g. `%{pkgver}`). |
 | `--version-ldflags` | String | `""` | Extra Go `-ldflags` version injection appended to `go_ldflags_core` (e.g. `"-X 'main.version=%{pkgver}'"`). |
-| `--src-root` | Dir name | `<name>-main` | Top-level directory name extracted from the source archive (`%global src_root`). |
-| `--bin-name` | String | `%{name}` | Compiled executable basename when different from `--name` (`%global bin_name`). |
+| `--src-root` | Dir name | `<name>-main` | Top-level directory name extracted from the source archive (`%global src_root`; must not contain `/` or `..`). |
+| `--bin-name` | String | `%{name}` | Compiled executable basename when different from `--name` (`%global bin_name`; must not contain `/` or `..`). |
 | `--license-file` | Filename | `LICENSE` | License filename in source tree (`%global license_file`, e.g. `COPYING`). |
 | `--completion-cmd`| String | `%{nil}` | Subcommand to generate shell completions during `%build` (`%global completion_cmd`, e.g. `completion`). |
 | `--doclist` | File list | `README.md` | Space-separated documentation files installed for `%doc` and archives. |
@@ -1007,10 +1020,9 @@ The fastest way to scaffold and validate any new package is using the interactiv
 
 Let's package a Rust utility (e.g. `myripgrep`, version `14.1.0`):
 
-1. **Copy the Rust Template & Shared Helpers**:
+1. **Copy the Rust Template** (ensure `SOURCES/bootstrap/install.sh` has been run once on the host; shared helpers load directly from `%{_xg_tpl_src}`):
    ```bash
    cp /usr/src/packages/TEMPLATE/SPECS/pkg-rust-template-xg.spec /usr/src/redhat/SPECS/myripgrep-xg.spec
-   cp /usr/src/packages/TEMPLATE/SOURCES/{pkg-common.inc,rust-toolchain.inc,zig-musl.sh,pkg-verify.sh,pkg-deb.sh} /usr/src/redhat/SOURCES/
    ```
 2. **Edit Variables in `SPECS/myripgrep-xg.spec`**:
    ```spec
@@ -1056,10 +1068,9 @@ Let's package a pure Go HTTP service (e.g. `myweb`, version `1.5.0`):
 
 > **Toolchain Note**: Because this is a pure Go application (`use_cgo 0`), **Zig is NOT required, NOT checked, and NOT invoked**. The package builds 100% statically via native Go (`CGO_ENABLED=0`).
 
-1. **Copy the Go Template & Shared Helpers**:
+1. **Copy the Go Template** (shared helpers load directly from `%{_xg_tpl_src}`):
    ```bash
    cp /usr/src/packages/TEMPLATE/SPECS/pkg-go-template-xg.spec /usr/src/redhat/SPECS/myweb-xg.spec
-   cp /usr/src/packages/TEMPLATE/SOURCES/{pkg-common.inc,go-toolchain.inc,pkg-verify.sh,pkg-deb.sh} /usr/src/redhat/SOURCES/
    ```
 2. **Leave CGO Disabled**:
    ```spec
@@ -1122,10 +1133,9 @@ When a Go package requires CGO (`use_cgo 1`), embedded SQLite amalgamations, or 
 
 When packaging a dynamic C/C++ library or binary that must coexist alongside system OS libraries without SONAME or file collisions (for example `libevent-cs` under `/opt/lib/libevent` linking `aws-lc` under `/opt/lib/aws-lc`):
 
-1. **Copy the C Isolation Template & Helpers**:
+1. **Copy the C Isolation Template** (shared helpers load directly from `%{_xg_tpl_src}`):
    ```bash
    cp /usr/src/packages/TEMPLATE/SPECS/pkg-c-isolation-template-xg.spec /usr/src/redhat/SPECS/libevent-cs-xg.spec
-   cp /usr/src/packages/TEMPLATE/SOURCES/{iso-common.inc,pkg-isostrip.sh,pkg-checkiso.sh} /usr/src/redhat/SOURCES/
    ```
 2. **Configure Isolation Toggles & Dependent Isolated Libraries**:
    ```spec
@@ -1153,7 +1163,7 @@ When packaging a dynamic C/C++ library or binary that must coexist alongside sys
    /usr/src/packages/TEMPLATE/SOURCES/pkg-lint.sh --topdir /usr/src/redhat /usr/src/redhat/SPECS/libevent-cs-xg.spec
    rpmbuild --define "_topdir /usr/src/redhat" -ba /usr/src/redhat/SPECS/libevent-cs-xg.spec
    ```
-4. **Verification Output Sample (`%check` via `Source99: pkg-checkiso.sh`)**:
+4. **Verification Output Sample (`%check` via `%{_xg_tpl_src}/pkg-checkiso.sh`)**:
    ```text
    ==> Verifying ELF isolation (readelf NEEDED/RPATH + ldd)...
        OK: /opt/lib/libevent/lib64/libevent-2.1.so.7.0.2 [NEEDED=libc.so.6] [RPATH=/opt/lib/aws-lc/lib64:/opt/lib/libevent/lib64]

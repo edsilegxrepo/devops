@@ -2,14 +2,17 @@
 # RPM Spec Template for Rust Projects (Static Musl + Multi-Distribution)
 # ==============================================================================
 #
+# PREREQUISITE (once per build host):
+#   /usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+#   (installs /etc/rpm/macros.cs-template defining %%{_xg_tpl_root} / %%{_xg_tpl_src})
+#
 # INSTRUCTIONS FOR CREATING A NEW PACKAGE:
 #   TIP: To automate scaffolding, use TEMPLATE/SOURCES/pkg-make.sh:
 #        /usr/src/packages/TEMPLATE/SOURCES/pkg-make.sh --platform rust --name <name> --version <ver> [options]
 #
 #   Manual Steps:
-#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#   1. Copy this template into SPECS/ (shared helpers load directly from /usr/src/packages/TEMPLATE/SOURCES/):
 #        cp /usr/src/packages/TEMPLATE/SPECS/pkg-rust-template-xg.spec SPECS/<name>-xg.spec
-#        cp /usr/src/packages/TEMPLATE/SOURCES/{pkg-common.inc,rust-toolchain.inc,zig-musl.sh,pkg-verify.sh,pkg-deb.sh} SOURCES/
 #   2. Set feature toggles below:
 #        use_sqlite:  1 = build embedded SQLite amalgamation via Zig
 #        is_daemon:   1 = enable systemd service/sysusers/tmpfiles/.env + deb hooks
@@ -43,14 +46,14 @@
 %global debug_package %{nil}
 
 # Common toolchain definitions, architecture mappings, and sanity checks
-%include %{_sourcedir}/rust-toolchain.inc
+%include %{_xg_tpl_src}/rust-toolchain.inc
 
-# Feature toggles & build target gates (overriding defaults in pkg-common.inc)
-%global is_daemon          0
-%global use_sqlite         0
-%global enable_archive     1
-%global enable_deb         1
-%global enable_windows     1
+# Feature toggles & build target gates (preserve CLI --define overrides)
+%{!?is_daemon:%global is_daemon           0}
+%{!?use_sqlite:%global use_sqlite         0}
+%{!?enable_archive:%global enable_archive 1}
+%{!?enable_deb:%global enable_deb         1}
+%{!?enable_windows:%global enable_windows 1}
 
 # Build condition flags
 %bcond_without rpm
@@ -92,13 +95,6 @@ Source0:        %{name}-%{version}-%{gh_tag}-src.zip
 %if %{use_sqlite}
 Source1:        sqlite-amalgamation-%{sqlitever}.zip
 %endif
-Source10:       zig-musl.sh
-%if %{enable_deb}
-Source11:       pkg-deb.sh
-%endif
-Source12:       rust-toolchain.inc
-Source13:       pkg-common.inc
-Source14:       pkg-verify.sh
 
 %if %{is_daemon}
 Source20:       %{name}.service
@@ -131,8 +127,10 @@ unzip -q %{SOURCE1} -d ../%{sqlitedir}
 
 
 %build
+%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
 %rust_build_target linux
 %pkg_stage_completions
+%endif
 
 %if %{enable_windows} && %{with windows}
 %rust_build_target windows
@@ -161,9 +159,11 @@ unzip -q %{SOURCE1} -d ../%{sqlitedir}
 %endif
 
 
-%if %{with check}
+%if %{with check} || %{with testsuite} || %{with lint}
 %check
+%if %{with check}
 %pkg_check_bins
+%endif
 
 %if %{with lint}
 %rust_lint_checks

@@ -1,0 +1,82 @@
+{
+  "description": "Explicit, documented exceptions for build_integrity_checks.py. Keep narrow so new regressions fail loudly.",
+  "allow": [
+    {
+      "rule": "LIVE-RPATH-OUTSIDE",
+      "target": "/opt/lib/php86/*/modules/*oci*.so",
+      "reason": "Oracle Instant Client lives at /u01/oracle/oraclient21c ($ORACLE_HOME) — whitelisted path when ORACLE_HOME is unset in environment"
+    },
+    {
+      "rule": "LIVE-PC-SHADOW",
+      "target": "/opt/lib/aws-lc/*/pkgconfig/*.pc",
+      "reason": "Intentional generic OpenSSL .pc aliases shipped by aws-lc; documented in packaging_ISOLATION.md §6.3"
+    },
+    {
+      "rule": "DAG-CYCLE",
+      "target": "*libmongocrypt-xg.spec*mongo-c-driver-xg.spec*",
+      "reason": "Known intentional 3-step mongo-boot bootstrap cycle in rebuild-stack.sh"
+    },
+    {
+      "rule": "DAG-ORDER",
+      "target": "* -> git-xg.spec",
+      "reason": "Bootstrap tool dependency: earlier tiers use OS git / pre-installed git before git-xg.spec rebuilds at apps tier"
+    },
+    {
+      "rule": "DAG-CYCLE",
+      "target": "*git-xg.spec*curl-xg.spec*",
+      "reason": "Bootstrap cycle via OS git / pre-installed git used only at build time in earlier tiers"
+    },
+    {
+      "rule": "SPEC-LEGACY-NO-TPL",
+      "target": "*/SPECS/*.spec",
+      "reason": "Known 21 legacy specs tracked in packaging_ISOLATION.md §9 #2"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "/opt/lib/*",
+      "message": "Resolved 'libcrypto.so.*'*(transitive via *libtss2-esys.so.0)",
+      "reason": "OS TPM2 hardware stack (libtss2-esys.so.0) links OS libcrypto.so.3; consumers (botan3, rnp) have no direct libcrypto DT_NEEDED"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'libgcrypt.so.*'*(transitive via *libsystemd.so.0*)",
+      "reason": "OS libsystemd.so.0 links OS libgcrypt"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'libgpg-error.so.*'*(transitive via *libsystemd.so.0 -> libgcrypt.so.*)",
+      "reason": "OS libsystemd.so.0 links OS libgcrypt -> libgpg-error"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'liblzma.so.*'*(transitive via *libsystemd.so.0*)",
+      "reason": "OS libsystemd.so.0 links OS liblzma"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'libzstd.so.*'*(transitive via *libsystemd.so.0*)",
+      "reason": "OS libsystemd.so.0 links OS libzstd"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'liblz4.so.*'*(transitive via *libsystemd.so.0*)",
+      "reason": "OS libsystemd.so.0 links OS liblz4"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "/usr/lib64/uwsgi/php_plugin.so",
+      "message": "Resolved 'libphp-8.6.so' to OS path '/lib64/libphp-8.6.so'*",
+      "reason": "uwsgi-plugin-php intentionally links our /usr php-embedded-8.6 (which itself uses /opt/lib/* C libs)"
+    },
+    {
+      "rule": "MOD-PY-IMPORT-FAIL",
+      "target": "uwsgidecorators",
+      "reason": "uwsgidecorators imports the embedded 'uwsgi' module injected only inside the running uwsgi daemon"
+    }
+  ]
+}

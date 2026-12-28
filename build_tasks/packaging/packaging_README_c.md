@@ -40,12 +40,12 @@ This guide provides a comprehensive technical manual for building, linking, veri
    - [RPM Auto-Provides/Requires & EL10 Symlink Filter Hygiene](#rpm-auto-providesrequires--el10-symlink-filter-hygiene)
 8. [Code Quality & Best Practices Review](#8-code-quality--best-practices-review)
 9. [Command Line Arguments & Configuration Toggles](#9-command-line-arguments--configuration-toggles)
-   - [System Isolation Macros (`/etc/rpm/includes/macros-cs.inc`)](#system-isolation-macros-etcrpmincludesmacros-csinc)
+   - [Isolation Base Macros (`/usr/src/packages/TEMPLATE/SOURCES/macros-cs.inc`)](#isolation-base-macros-usrsrcpackagestemplatesourcesmacros-csinc)
    - [C Isolation Spec Toggles (`pkg-c-isolation-template-xg.spec` / `iso-common.inc`)](#c-isolation-spec-toggles-pkg-c-isolation-template-xgspec--iso-commoninc)
    - [Shared Lifecycle Macros Reference (`iso-common.inc`)](#shared-lifecycle-macros-reference-iso-commoninc)
-   - [`pkg-isostrip.sh` Options (`Source98`)](#pkg-isostripsh-options-source98)
-   - [`pkg-checkiso.sh` Options (`Source99`)](#pkg-checkisosh-options-source99)
-   - [`pkg-apxs.sh` Options (`Source96`)](#pkg-apxssh-options-source96)
+   - [`pkg-isostrip.sh` Options](#pkg-isostripsh-options)
+   - [`pkg-checkiso.sh` Options](#pkg-checkisosh-options)
+   - [`pkg-apxs.sh` Options](#pkg-apxssh-options)
    - [`pkg-lint.sh` Pre-Flight & `[3d/4]` C Isolation Smoke Checks](#pkg-lintsh-pre-flight--3d4-c-isolation-smoke-checks)
    - [Template Architecture Tree & Operational Roles](#template-architecture-tree--operational-roles)
 10. [Step-by-Step Packaging & Deployment Examples](#10-step-by-step-packaging--deployment-examples)
@@ -64,7 +64,7 @@ Enterprise Linux distributions ship core C libraries (`openssl`, `libevent`, `ap
 This framework resolves those challenges via a **strict, declarative `/opt/lib/<name>` C/C++ RPM isolation stack** centered on:
 
 1. **Zero Collision with OS Libraries**:
-   Installs isolated libraries, headers, `pkgconfig/*.pc` metadata, and binaries under `/opt/lib/<name>` with the `-cs` package suffix ([`macros-cs.inc`](/etc/rpm/includes/macros-cs.inc)), masking internal `.so`/`.pc` symbols from RPM's system `Provides:` and `Requires:`.
+   Installs isolated libraries, headers, `pkgconfig/*.pc` metadata, and binaries under `/opt/lib/<name>` with the `-cs` package suffix ([`macros-cs.inc`](./SOURCES/macros-cs.inc)), masking internal `.so`/`.pc` symbols from RPM's system `Provides:` and `Requires:`.
 2. **Deterministic `DT_RPATH` Resolution Instead of `/etc/ld.so.conf`**:
    Embeds explicit `-Wl,-rpath,%{srcbase}/<dep>/%{_lib}` and `-Wl,--disable-new-dtags` flags via `%iso_setup_env`, ensuring binaries and dependent libraries always resolve isolated libraries reliably regardless of `LD_LIBRARY_PATH`.
 3. **Hermetic Build-Time `pkg-config` & Linker Aggregation**:
@@ -80,10 +80,10 @@ This framework resolves those challenges via a **strict, declarative `/opt/lib/<
 
 ### Architectural Design Choices
 
-* **`DT_RPATH` (`--disable-new-dtags`) Over `DT_RUNPATH` or `ldconfig`**:
-  Modern linkers default to `DT_RUNPATH`, which does **not** apply transitively to secondary shared library dependencies and can be overridden by `LD_LIBRARY_PATH`. Passing `-Wl,--disable-new-dtags` forces `DT_RPATH` on isolated binaries/libraries so transitive `/opt/lib` resolution stays self-contained without ever modifying `/etc/ld.so.conf.d/`.
-* **System-Wide `/etc/rpm/includes/macros-cs.inc` + Spec-Scoped [`iso-common.inc`](./SOURCES/iso-common.inc)**:
-  Base naming and prefix constants (`_suffix -cs`, `srcbase /opt/lib`, `_prefix_sys /usr`, `_prefix_local /usr/local`, `with_symlink 0`) live in `/etc/rpm/includes/macros-cs.inc`, while build policy, `QA_RPATHS=0x0002`, toggles, and lifecycle macros are centralized in [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) (`%include %{_sourcedir}/iso-common.inc`).
+* **Immutable `DT_RPATH` (`--disable-new-dtags`) — NEVER `DT_RUNPATH` or `/etc/ld.so.conf.d/`**:
+  Modern linkers default to `DT_RUNPATH`, which does **not** apply transitively and can be overridden by `LD_LIBRARY_PATH` (a library-hijacking security risk). Always pass `-Wl,--disable-new-dtags` so immutable `DT_RPATH` locks resolution to `/opt/lib` (plus whitelisted `$ORIGIN`, `$JAVA_HOME`, and `$ORACLE_HOME` prefixes when required) — **never** modify `/etc/ld.so.conf.d/`.
+* **Shared [`SOURCES/macros-cs.inc`](./SOURCES/macros-cs.inc) + [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc)**:
+  Run the one-time host prerequisite `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh` on each build host: it installs [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) → `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, `%{_xg_tpl_spec}`), always removes stale `/etc/rpm/includes/macros-cs.inc`, and warns if any `/etc/rpm/includes/*.inc` (e.g. `macros.perl-cs.inc`) still references it. Base naming, prefix, hardening, and DTS constants (`_suffix -cs`, `srcbase /opt/lib`, `_prefix_sys /usr`, `_prefix_local /usr/local`, `with_symlink 0`, `iso_ld_hardening`, `%{xg_enable_dts}`) live in `%{_xg_tpl_src}/macros-cs.inc`, while build policy, `QA_RPATHS=0x0002`, toggles, and lifecycle macros are centralized in [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) (`%include %{_xg_tpl_src}/iso-common.inc`, never copied into `%{_sourcedir}`).
 * **Explicit Host-Tool Paths Under Isolated `_prefix`**:
   Redefining `%define _prefix %{srcprefix}` (`/opt/lib/<name>`) redirects `%{_bindir}`, `%{_libdir}`, `%{_includedir}`, and `%{_mandir}`. Any spec defining host build tools afterward (such as `PERL_EXECUTABLE` or `%{__python3}`) must reference `%{_prefix_sys}/bin/...` (`/usr/bin/...`) rather than `%{_bindir}`.
 * **Dedicated Stripping (`pkg-isostrip.sh`) Over RPM `brp-strip`**:
@@ -95,7 +95,8 @@ This framework resolves those challenges via a **strict, declarative `/opt/lib/<
 
 * **Operating System**: Enterprise Linux 8, 9, or 10+ with `rpm-build`, `rpmlint`, `make`, `binutils` (`readelf`, `strip`), `gcc`, `gcc-c++`, `pkgconfig`, `findutils`, and `gawk`.
 * **Autotools / CMake Tooling**: `autoconf`, `automake`, `libtool` (default autotools template), or `cmake >= 3.0` (`aws-lc` / CMake specs).
-* **System Macro Include**: `/etc/rpm/includes/macros-cs.inc` present on the build host.
+* **One-Time Host Bootstrap**: `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh` (installs `/etc/rpm/macros.cs-template` defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, and `%{_xg_tpl_spec}`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on stale `/etc/rpm/includes/*.inc` references).
+* **Shared Macro Include**: `%{_xg_tpl_src}/macros-cs.inc` (loaded automatically by `iso-common.inc`).
 * **Upstream Dependent Isolated `-devel` Packages**: Any `libdepN` specified with `use_iso_deps 1` must already be installed (`%{libdepN}%{_suffix}-devel`) under `/opt/lib/<dep>/`.
 * **Apache Modules (`pkg-apxs.sh`)**: `httpd-devel` (`/usr/bin/apxs` + `/usr/lib64/httpd/build/config_vars.mk`) installed on the build host.
 
@@ -118,16 +119,20 @@ This framework resolves those challenges via a **strict, declarative `/opt/lib/<
 
 ```mermaid
 flowchart TD
-    subgraph SystemMacros["Host RPM Macro Config (/etc/rpm/includes/)"]
-        MCS["macros-cs.inc\n(_suffix=-cs, srcbase=/opt/lib,\n_prefix_sys=/usr, with_symlink=0)"]
+    subgraph HostBootstrap["Host Bootstrap (/etc/rpm/macros.cs-template)"]
+        BOOT["macros.cs-template\n(via SOURCES/bootstrap/install.sh;\n_xg_tpl_root, _xg_tpl_src, _xg_tpl_spec)"]
+    end
+
+    subgraph SystemMacros["TEMPLATE/SOURCES/macros-cs.inc"]
+        MCS["macros-cs.inc\n(_suffix=-cs, srcbase=/opt/lib,\n_prefix_sys=/usr, with_symlink=0,\niso_ld_hardening, %xg_enable_dts)"]
     end
 
     subgraph Template["TEMPLATE Spec & Helpers (SPECS/ & SOURCES/)"]
         TMPL["pkg-c-isolation-template-xg.spec\n(Master C/C++ Isolation Template)"]
         INC["iso-common.inc\n(QA_RPATHS=0x0002, Toggles,\n%iso_setup_env, %iso_* Macros)"]
-        STRIP["pkg-isostrip.sh (Source98)\n(.la/.a Removal & ELF Stripper)"]
-        CHK["pkg-checkiso.sh (Source99)\n(NEEDED/SONAME/RPATH Allowlist\n& Hermetic ldd Verifier)"]
-        APXS["pkg-apxs.sh (Source96)\n(Scoped apxs + RPATH Forwarder)"]
+        STRIP["pkg-isostrip.sh\n(.la/.a Removal & ELF Stripper)"]
+        CHK["pkg-checkiso.sh\n(NEEDED/SONAME/RPATH Allowlist\n& Hermetic ldd Verifier)"]
+        APXS["pkg-apxs.sh\n(Scoped apxs + RPATH Forwarder)"]
     end
 
     subgraph Consumers["Concrete RPM Spec Topologies"]
@@ -142,6 +147,7 @@ flowchart TD
         OUT_MAIN["<name>-cs / <name>\n(/opt/lib/<name>/bin or system httpd/nginx)"]
     end
 
+    BOOT -.->|"Defines %{_xg_tpl_src}"| INC
     MCS -->|"Loaded by"| INC
     INC --> TMPL & SPEC_LIB & SPEC_BIN & SPEC_MOD
     TMPL -.->|"Instantiated as"| SPEC_LIB & SPEC_BIN
@@ -161,13 +167,13 @@ flowchart TD
 ### Operational Flow
 
 1. **Initialization & Path Isolation (Spec Header + `iso-common.inc`)**:
-   - Spec sets `%include %{_sourcedir}/iso-common.inc`, overrides feature/dependency toggles (`is_library`, `has_bins`, `has_mans`, `use_iso_deps`, `libdepN`, `libpkgN`, `iso_forbidden_needed`, `iso_check_stems`), sets `%global srcprefix %{srcbase}/%{srcname}`, and runs `%define _prefix %{srcprefix}`.
+   - Spec sets `%include %{_xg_tpl_src}/iso-common.inc`, overrides feature/dependency toggles (`is_library`, `has_bins`, `has_mans`, `use_iso_deps`, `use_crypto`, `libdepN`, `libpkgN`, `iso_forbidden_needed`, `iso_check_stems`, `iso_preload_dir`), sets `%global srcprefix %{srcbase}/%{srcname}`, and runs `%define _prefix %{srcprefix}`.
    - Spec defines `%global __provides_exclude_from ^%{srcprefix}/.*$` and `%global __requires_exclude ...` combining `libsoname_regex`, `pkgconfig(%{srcname}.*)`, and EL10 empty `perl(:MODULE_COMPAT_.*)`.
 2. **Environment Synthesis (`%build` via `%iso_setup_env`)**:
    - Sets hardening `LDFLAGS_OPTS="-Wl,-z,relro -Wl,-z,now -Wl,--disable-new-dtags"`, prepending `-Wl,-s` if `use_ldflags_strip 1` and `-Wl,-Bsymbolic` if `use_bsymbolic 1`.
    - When `is_library 1`: adds `_self_rpath="-Wl,-rpath,%{_libdir}"`.
    - When `use_iso_deps 1`: iterates `libdep1..3` + `iso_extra_deps` to construct `PKG_CONFIG_PATH` and `-Wl,-rpath,<dep_libdir> -Wl,-rpath-link,<dep_libdir>`, verifies `pkg-config --exists ${_iso_pkgs}`, and exports `ISO_CFLAGS`, `ISO_INCS`, `ISO_LIBS`, `ISO_LDPATH`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LIBS`, and `LDFLAGS`.
-   - Runs `%configure` / `%cmake` and `%make_build` / `%cmake_build` (or `./configure --with-apxs=%{SOURCE96}` for Apache modules).
+   - Runs `%configure` / `%cmake` and `%make_build` / `%cmake_build` (or `./configure --with-apxs=%{_xg_tpl_src}/pkg-apxs.sh` for Apache modules).
 3. **Install, Cleanup & Strip (`%install`)**:
    - Runs `%iso_clean_buildroot` (refusing empty, `/`, or top-level system directories).
    - Runs `%make_install` / `%cmake_install`.
@@ -177,7 +183,7 @@ flowchart TD
    - Runs `%iso_check_elf` (`pkg-checkiso.sh`): audits every dynamic ELF object (`readelf -l` matching `DYNAMIC`) in `%{buildroot}` for RPATH allowlists, forbidden `DT_NEEDED`, SONAME integrity, self-RPATH, and hermetic `ldd` resolution.
    - Optionally runs `%iso_test_ldpath` + `%make_build check` (`with_tests 1`).
 5. **Post-Install RPM Processing & Packaging (`%files`)**:
-   - Custom `__os_install_post` runs `brp-compress %{_prefix}` and `__brp_check_rpaths` (`QA_RPATHS=0x0002`, suppressing valid `%{srcbase}/` warnings while rejecting relative/empty/`..` RPATHs).
+   - Custom `__os_install_post` runs `brp-compress` (for `%{_prefix}`/man dirs), `%{?__brp_strip_lto}`, `%{?__brp_strip_static_archive}`, `%{?__brp_python_bytecompile}`, `%{?__brp_python_hardlink}`, `%{?__brp_mangle_shebangs}`, and `__brp_check_rpaths` (`QA_RPATHS=0x0002`, suppressing valid `%{srcbase}/` warnings while rejecting relative/empty/`..` RPATHs). GCC 14+ toolset activation runs via `%{xg_enable_dts}` (deferred `___build_pre` inside `__spec_build_pre`, safe no-op on EL10+ or when `gcc-toolset-14` is absent).
    - Skips `%post`/`%postun ldconfig` intentionally because `/opt/lib/<name>/%{_lib}` uses `DT_RPATH`, not `/etc/ld.so.conf`.
 
 ### Complete C `TEMPLATE` Objects Catalog
@@ -186,12 +192,13 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | [`packaging_README_c.md`](./packaging_README_c.md) | Documentation | Master C/C++ packaging guide | Documents `/opt/lib/<name>` isolation, `iso-common.inc`, `pkg-isostrip.sh`, `pkg-checkiso.sh`, `pkg-apxs.sh`, toggles, security audits, and end-to-end scenarios. |
 | [`SPECS/pkg-c-isolation-template-xg.spec`](./SPECS/pkg-c-isolation-template-xg.spec) | Spec Template | Master isolated C/C++ RPM spec | Autotools-based isolated template supporting library (`-libs`/`-devel`) and consumer binary modes, dependent `/opt/lib` chaining, docs/static/tests/symlink toggles, and ELF audits. |
-| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | RPM Macro Include | Core C/C++ isolation directives & macros | Loads `macros-cs.inc`, disables `brp-strip`, configures `QA_RPATHS=0x0002` + `__libsymlink_exclude_path`, defines default toggles, and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, and `%iso_test_ldpath`. |
-| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector (`Source96`) | Active when `use_crypto 1`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Helper | Libtool cleanup & ELF stripper (`Source98`) | Removes `.la`/`.a`, preserves text wrapper scripts (`*-config`), sets `0755` on `.so*`, and runs `strip --strip-unneeded` across `--libdir`, `--bindir`, `--sbindir`, and `--extra-dir`. |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF structure & `ldd` auditor (`Source99`) | Verifies `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, self-RPATH, SONAME matching, forbidden `DT_NEEDED`, and OS library leaks via `ldd`. |
-| [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | Build Wrapper | Scoped Apache `apxs` wrapper (`Source96`) | Isolates `PKG_CONFIG_PATH` to system paths while querying `apxs` and forwards `/opt/lib` RPATH linker flags during `-c` module compiles. |
-| [`SOURCES/pkg-lint.sh`](./SOURCES/pkg-lint.sh) | QA Validator | Pre-flight & sync checker | Verifies helper sync (`cmp -s`), shellcheck, and `[3d/4]` smoke rendering of `pkg-c-isolation-template-xg.spec` in both library and dependent-binary modes. |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | Host Bootstrap | One-time prerequisite installer | Installs `SOURCES/bootstrap/macros.cs-template` → `/etc/rpm/macros.cs-template`, removes stale `/etc/rpm/includes/macros-cs.inc`, and warns if `/etc/rpm/includes/*.inc` (e.g. `macros.perl-cs.inc`) still references it. |
+| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | RPM Macro Include | Core C/C++ isolation directives & macros | Loads `macros-cs.inc` + `%{xg_enable_dts}`, disables `brp-strip`, configures `QA_RPATHS=0x0002`, full `__os_install_post`, and EL10 exclusions, and provides `%iso_clean_buildroot`, `%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, and `%iso_test_ldpath`. |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector | Active when `use_crypto 1`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x, emitting `>= 3.5` BR/Requires), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`, stem `crypto_soname_regex=lib(ssl|crypto)%{crypto_soname}`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Helper | Libtool cleanup & ELF stripper | Removes `.la`/`.a` (both regular files and symlinks via `-type f -o -type l` in both `--libdir` and `--extra-dir`), preserves text wrapper scripts (`*-config`), sets `0755` on `.so*`, and runs `strip --strip-unneeded`. |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF structure & `ldd` auditor | Verifies `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, self-RPATH (or `--preload-dir` without self-RPATH), SONAME matching, forbidden `DT_NEEDED`, and OS library leaks via `ldd` under `LC_ALL=C`. |
+| [`SOURCES/pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) | Build Wrapper | Scoped Apache `apxs` wrapper | Isolates `PKG_CONFIG_PATH` to system paths while querying `apxs` and forwards `/opt/lib` RPATH linker flags during `-c` module compiles. |
+| [`SOURCES/pkg-lint.sh`](./SOURCES/pkg-lint.sh) | QA Validator | Pre-flight & obsolete-copy checker | Stage `[1/4]` validates `SOURCES/*.sh` + `SOURCES/bootstrap/*.sh`; Stage `[2/4]` verifies NO obsolete copies of TEMPLATE helpers (incl. `pkg-lint.sh` itself) exist in `TOPDIR/SOURCES` and checks `bootstrap/macros.cs-template` vs `/etc/rpm/macros.cs-template`; `[3d/4]` smoke-renders `pkg-c-isolation-template-xg.spec`. |
 
 ### New Isolated C/C++ RPM Implementation Flow (Sequence Diagram)
 
@@ -204,12 +211,11 @@ sequenceDiagram
     participant LINT as pkg-lint.sh
     participant RPM as rpmbuild Engine
 
-    Dev->>TPL: Copy pkg-c-isolation-template-xg.spec -> SPECS/<name>-cs-xg.spec
-    Dev->>TOPDIR: Sync iso-common.inc, pkg-isostrip.sh, pkg-checkiso.sh (+ pkg-apxs.sh if httpd) to SOURCES/
-    Dev->>TOPDIR: Place upstream tarball & patches in SOURCES/
-    Dev->>TOPDIR: Configure is_library, use_iso_deps, libdepN/libpkgN, libsoname_regex, iso_forbidden_needed
+    Dev->>TPL: Run SOURCES/bootstrap/install.sh (once per host) & copy template -> SPECS/<name>-cs-xg.spec
+    Dev->>TOPDIR: Place upstream tarball & patches in SOURCES/ (helpers load via %{_xg_tpl_src}/)
+    Dev->>TOPDIR: Configure is_library, use_iso_deps, use_crypto, libdepN/libpkgN, libsoname_regex, iso_forbidden_needed
     Dev->>LINT: pkg-lint.sh --topdir /usr/src/redhat SPECS/<name>-cs-xg.spec
-    LINT-->>Dev: Sync, rpmspec -P & rpmlint PASS
+    LINT-->>Dev: No obsolete copies, bootstrap macro OK, rpmspec -P & rpmlint PASS
     Dev->>RPM: rpmbuild -ba SPECS/<name>-cs-xg.spec
     RPM-->>Dev: Output <name>-cs, <name>-cs-libs, <name>-cs-devel RPMs
 ```
@@ -223,8 +229,8 @@ sequenceDiagram
     participant RPM as rpmbuild Engine
     participant IsoInc as iso-common.inc
     participant Compiler as configure/cmake + gcc/ld
-    participant Strip as pkg-isostrip.sh (Source98)
-    participant Check as pkg-checkiso.sh (Source99)
+    participant Strip as pkg-isostrip.sh
+    participant Check as pkg-checkiso.sh
     participant Brp as __os_install_post
 
     Dev->>RPM: rpmbuild -ba SPECS/<name>-cs-xg.spec
@@ -283,7 +289,7 @@ Example outputs:
 | :--- | :--- | :--- |
 | `%{optflags}` | Always | Distro C/C++ optimization, `-fexceptions`, `_FORTIFY_SOURCE`, stack protector, and architecture tuning. |
 | `-Wl,-z,relro -Wl,-z,now` | Always | Enables Full RELRO (read-only GOT after relocation) protecting function pointers against GOT overwrite attacks. |
-| `-Wl,--disable-new-dtags` | Always | Emits `DT_RPATH` instead of `DT_RUNPATH` so transitive shared library lookups remain pinned to `/opt/lib`. |
+| `-Wl,--disable-new-dtags` | Always | Forces immutable `DT_RPATH` instead of `DT_RUNPATH` (prevents `LD_LIBRARY_PATH` hijacking and ensures transitive lookups remain pinned to `/opt/lib`, `$ORIGIN`, `$JAVA_HOME`, or `$ORACLE_HOME`). |
 | `-Wl,-rpath,%{_libdir}` | `is_library 1` | Self-RPATH allowing shared libraries and binaries within the same `/opt/lib/<name>` prefix to find sibling `.so` files. |
 | `-Wl,-rpath,%{srcbase}/<dep>/%{_lib}` | `use_iso_deps 1` | Pins runtime lookup for every direct/transitive isolated dependency without `/etc/ld.so.conf`. |
 | `-Wl,-rpath-link,%{srcbase}/<dep>/%{_lib}` | `use_iso_deps 1` | Guides GNU `ld` during build-time link resolution for indirect shared dependencies. |
@@ -318,7 +324,7 @@ When `use_iso_deps 1`, `%iso_setup_env` expands every directory listed in `libde
 
 Apache modules linking `/opt/lib` libraries (`apr-cs`, `apr-util-cs`, `aws-lc`, `xmlsec1-cs`, `lasso-cs`, `cjose-cs`) must query httpd's build layout from system `/usr` while linking against `/opt/lib`:
 
-* `./configure --with-apxs=%{SOURCE96}` (or `APXS=%{SOURCE96}`) invokes `pkg-apxs.sh`.
+* `./configure --with-apxs=%{_xg_tpl_src}/pkg-apxs.sh` (or `APXS=...`) invokes `pkg-apxs.sh`.
 * `pkg-apxs.sh` scopes `PKG_CONFIG_PATH` to `/usr/lib64/pkgconfig:/usr/share/pkgconfig` (overridable via `APXS_SYS_PKGCONFIG`) so `/usr/bin/apxs` resolves `/usr/lib64/httpd/build/config_vars.mk` cleanly.
 * Whenever `-c` is passed on the command line, `pkg-apxs.sh` extracts all `-Wl,-rpath,*`, `-Wl,-rpath-link,*`, and `-Wl,--disable-new-dtags` tokens from `LDFLAGS` and passes them as `-Wl,<tok>` arguments so `libtool`/`apxs` embeds `/opt/lib` RPATHs into the `.so` Apache module.
 
@@ -418,14 +424,14 @@ Unless `--no-allow-rpath` is passed explicitly, `pkg-checkiso.sh` rejects:
 ## 8. Code Quality & Best Practices Review
 
 1. **Shellcheck Verified Scripts**: [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh), [`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh), and [`pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) enforce `set -euo pipefail`, validate argument counts cleanly (`_require_arg`), and pass `shellcheck`.
-2. **Continuous Template Sync & Validation ([`pkg-lint.sh`](./SOURCES/pkg-lint.sh))**: `[3d/4]` smoke-tests `pkg-c-isolation-template-xg.spec` in both library mode (`is_library=1`) and dependent consumer binary mode (`is_library=0, use_iso_deps=1`), verifying `cmp -s` sync between `TEMPLATE/SOURCES/` and `/usr/src/redhat/SOURCES/`.
+2. **Continuous Template Hygiene & Validation ([`pkg-lint.sh`](./SOURCES/pkg-lint.sh))**: Stage `[1/4]` validates `TEMPLATE/SOURCES/*.sh`, `TEMPLATE/SOURCES/bootstrap/*.sh`, and `TOPDIR/SOURCES/*.sh`; Stage `[2/4]` asserts NO obsolete copies of TEMPLATE helpers (including `pkg-lint.sh` itself) remain in `/usr/src/redhat/SOURCES/` and checks `bootstrap/macros.cs-template` against `/etc/rpm/macros.cs-template`; `[3d/4]` smoke-tests `pkg-c-isolation-template-xg.spec` in both library mode (`is_library=1`) and dependent consumer binary mode (`is_library=0, use_iso_deps=1`).
 3. **No Legacy `%ldconfig` or Host-Prefix Contamination**: Isolated packages omit `%post`/`%postun ldconfig`, keep `_prefix` confined to `%{srcprefix}`, and clean `%{buildroot}` safely via `%iso_clean_buildroot`.
 
 ---
 
 ## 9. Command Line Arguments & Configuration Toggles
 
-### System Isolation Macros (`/etc/rpm/includes/macros-cs.inc`)
+### Isolation Base Macros (`/usr/src/packages/TEMPLATE/SOURCES/macros-cs.inc`)
 
 Loaded automatically by `iso-common.inc`:
 
@@ -447,7 +453,7 @@ All defaults below use `%{!?var:...}` in `iso-common.inc` so specs override them
 | `has_bins` | `1` | `1` = package `%{_bindir}/*` (and create `/usr/local/bin/*` symlinks if `with_symlink 1`). |
 | `has_mans` | `1` | `1` = package `%{_mandir}/man?/*`. |
 | `use_iso_deps` | `0` | `1` = aggregate `libdep{1..3}`/`iso_extra_deps` `PKG_CONFIG_PATH`, `CPPFLAGS`/`LIBS`, `-Wl,-rpath`, and enforce dep audits in `%check`. |
-| `use_crypto` | `0` | `1` = include `crypto-common.inc` (`Source96`) to select `crypto_lib` (`aws-lc` default, `openssl` OS 3.5.x, or `openssl-cs` `/opt/lib/openssl` with `crypto_soname=41`, `crypto_pc=openssl41`). Automatically merges `iso_extra_deps`, `iso_forbidden_needed`, `iso_check_stems`, and `__requires_exclude`, and emits `%crypto_buildrequires` / `%crypto_requires` (`-libs` only when `is_library 1`). |
+| `use_crypto` | `0` | `1` = include `%{_xg_tpl_src}/crypto-common.inc` to select `crypto_lib` (`aws-lc` default, `openssl` OS 3.5.x with `>= 3.5` BR/Requires, or `openssl-cs` `/opt/lib/openssl` with `crypto_soname=41`, `crypto_pc=openssl41`, stem `crypto_soname_regex=lib(ssl|crypto)%{crypto_soname}`). Automatically merges `iso_extra_deps`, `iso_forbidden_needed`, `iso_check_stems`, and `__requires_exclude`, and emits `%crypto_buildrequires` / `%crypto_requires` (`-libs` only when `is_library 1`). |
 | `use_bsymbolic` | `0` | `1` = prepend `-Wl,-Bsymbolic` to `LDFLAGS_OPTS` (opt-in; keep `0` for C++ RTTI/interposition). |
 | `use_ldflags_strip` | `0` | `1` = prepend `-Wl,-s` to `LDFLAGS_OPTS` during linking. |
 | `with_static` | `0` | `1` = retain and package `%{_libdir}/*.a` archives in `-devel`; `0` = `--disable-static` + `--remove-a`. |
@@ -460,6 +466,7 @@ All defaults below use `%{!?var:...}` in `iso-common.inc` so specs override them
 | `iso_forbidden_needed` | `%{nil}` | Extended regex of prohibited `DT_NEEDED` entries passed to `pkg-checkiso.sh --forbidden`. |
 | `iso_check_stems` | `%{nil}` | Space-separated SONAME stems passed to `pkg-checkiso.sh --stems` (for libraries whose `.so` basename differs from standard `lib<dep>`, e.g., `libssl libcrypto` for `aws-lc`). |
 | `iso_check_libdir` | `%{buildroot}%{_libdir}` | Overrides `--libdir` passed to `pkg-checkiso.sh` (`%{nil}` for consumer specs with no packaged `%{_libdir}`). |
+| `iso_preload_dir` | `%{nil}` | Passes `--preload-dir <dir>` to `pkg-checkiso.sh` to preload buildroot libs during trace **without** enforcing self-RPATH (used by split daemon/CLI + isolated-libs packages such as `freeradius`). |
 | `iso_strip_extra_dirs` | *(unset)* | Extra `--extra-dir <path>` arguments appended to `pkg-isostrip.sh`. |
 
 ### Shared Lifecycle Macros Reference (`iso-common.inc`)
@@ -468,26 +475,27 @@ All defaults below use `%{!?var:...}` in `iso-common.inc` so specs override them
 | :--- | :---: | :--- |
 | `%iso_clean_buildroot` | `%install` / `%clean` | Guards against unsafe paths (`""`, `/`, `/usr`, `/opt`, etc.) before `rm -rf %{buildroot}`. |
 | `%iso_setup_env` | `%build` | Computes `PKG_CONFIG_PATH`, verifies `pkg-config --exists`, exports `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LIBS`, `LDFLAGS` (with `DT_RPATH`, `RELRO`, `NOW`, `--disable-new-dtags`), `CC`, and `CXX`. |
-| `%iso_strip_elf` | `%install` | Invokes `Source98` (`pkg-isostrip.sh`) on `%{_libdir}`, `%{_bindir}`, `%{_sbindir}`, and `iso_strip_extra_dirs`. |
-| `%iso_check_elf` | `%check` | Invokes `Source99` (`pkg-checkiso.sh`) verifying `DT_NEEDED`, `RPATH`, `SONAME`s, and `ldd`. |
-| `%crypto_buildrequires` / `%crypto_requires` | Preamble | Active when `use_crypto 1` (`crypto-common.inc`); emits `openssl-devel >= 3.5` for OS `openssl` or `%{crypto_pkg}-devel`, and `%{crypto_pkg}-libs%{?_isa}` (overridable via `--define 'crypto_lib <aws-lc|openssl|openssl-cs>'`, `--define 'crypto_soname <N>'`, `--define 'crypto_pc <pc>'`). |
+| `%iso_strip_elf` | `%install` | Invokes `%{_xg_tpl_src}/pkg-isostrip.sh` on `%{_libdir}`, `%{_bindir}`, `%{_sbindir}`, and `iso_strip_extra_dirs`. |
+| `%iso_check_elf` | `%check` | Invokes `%{_xg_tpl_src}/pkg-checkiso.sh` verifying `DT_NEEDED`, `RPATH`, `SONAME`s, and `ldd`. |
+| `%crypto_buildrequires` / `%crypto_requires` | Preamble | Active when `use_crypto 1` (`crypto-common.inc`); emits `openssl-devel >= 3.5` and `openssl-libs%{?_isa} >= 3.5` for OS `openssl`, or `%{crypto_pkg}-devel` and `%{crypto_pkg}-libs%{?_isa}` otherwise (overridable via `--define 'crypto_lib <aws-lc|openssl|openssl-cs>'`, `--define 'crypto_soname <N>'`, `--define 'crypto_pc <pc>'`). |
+| `%{xg_enable_dts}` | Preamble | Shared `gcc-toolset-14` activation helper (defined in `macros-cs.inc`, called by `iso-common.inc`, `perl-common.inc`, and `php-common.inc`). Uses deferred `___build_pre` inside `__spec_build_pre` (no eager freezing at `%include` time); safe no-op on EL10+ or when `gcc-toolset-14` is absent. |
 | `%iso_test_ldpath` | `%check` | Exports `LD_LIBRARY_PATH="$(pwd)/.libs:/opt/lib/..."` and `PKG_CONFIG_PATH` before upstream `make check`. |
 
-### [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) Options (`Source98`)
+### [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) Options
 
 ```text
 pkg-isostrip.sh [--libdir <dir>] [--bindir <dir>] [--sbindir <dir>]
                 [--extra-dir <dir>]... [--remove-la] [--remove-a]
 ```
 
-* Deletes `*.la` (`--remove-la`) and `*.a` (`--remove-a`) under `--libdir`.
+* Deletes both regular files and symlinks (`-type f -o -type l`) matching `*.la` (`--remove-la`) and `*.a` (`--remove-a`) under **both** `--libdir` and `--extra-dir`.
 * Sets `0755` on `*.so*` under `--libdir` and strips verified ELF binaries/shared objects via `readelf -h` + `strip --strip-unneeded`, leaving non-ELF shell/perl config wrappers untouched.
 
-### [`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) Options (`Source99`)
+### [`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) Options
 
 ```text
 pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
-                [--libsubdir <name>] [--forbidden <ere>]
+                [--preload-dir <dir>] [--libsubdir <name>] [--forbidden <ere>]
                 [--deps "<dep1> <dep2> ..."] [--stems "<stem1> <stem2> ..."]
                 [--no-allow-rpath]
 ```
@@ -495,10 +503,10 @@ pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
 * Scans every dynamic ELF inside `--buildroot`.
 * Enforces `${srcbase}/` + `$ORIGIN` RPATH allowlist (unless `--no-allow-rpath`), forbids `::` and `..`, checks `--forbidden` regex against `DT_NEEDED`, verifies self-RPATH when resolving against `--libdir`, cross-checks `DT_NEEDED` against dep `DT_SONAME`s, and aborts on `=> not found` or system library leaks.
 
-### [`pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) Options (`Source96`)
+### [`pkg-apxs.sh`](./SOURCES/pkg-apxs.sh) Options
 
 ```text
-./configure --with-apxs=%{SOURCE96} ...   # or APXS=%{SOURCE96}
+./configure --with-apxs=%{_xg_tpl_src}/pkg-apxs.sh ...
 ```
 
 * Uses `APXS_SYS_PKGCONFIG` (defaults to `/usr/lib64/pkgconfig:/usr/share/pkgconfig`) when executing `APXS_BIN` (`/usr/bin/apxs` or `/usr/sbin/apxs`).
@@ -507,8 +515,9 @@ pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
 ### `pkg-lint.sh` Pre-Flight & `[3d/4]` C Isolation Smoke Checks
 
 [`pkg-lint.sh`](./SOURCES/pkg-lint.sh) validates:
-- All shared helper sync (`iso-common.inc`, `pkg-isostrip.sh`, `pkg-checkiso.sh`, `pkg-apxs.sh`) via `cmp -s` against `/usr/src/redhat/SOURCES/`.
-- `[3d/4]` smoke rendering of `pkg-c-isolation-template-xg.spec` with `rpmspec -P` in both `is_library=1` and `is_library=0, use_iso_deps=1` configurations.
+- Stage `[1/4]`: `bash -n`, `+x` mode, and `shellcheck` across `TEMPLATE/SOURCES/*.sh`, `TEMPLATE/SOURCES/bootstrap/*.sh` (including `install.sh`), and `TOPDIR/SOURCES/*.sh`.
+- Stage `[2/4]`: Verifies NO obsolete copies of shared TEMPLATE helpers (including `pkg-lint.sh` itself) exist in `/usr/src/redhat/SOURCES/`, and verifies `TEMPLATE/SOURCES/bootstrap/macros.cs-template` matches `/etc/rpm/macros.cs-template` (plus `rpm --eval '%{_xg_tpl_src}'`).
+- Stage `[3d/4]`: Smoke-renders `pkg-c-isolation-template-xg.spec` with `rpmspec -P` in both `is_library=1` and `is_library=0, use_iso_deps=1` configurations.
 
 ### Template Architecture Tree & Operational Roles
 
@@ -519,11 +528,16 @@ pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
 ├── SPECS/
 │   └── pkg-c-isolation-template-xg.spec   # Master RPM template for isolated /opt/lib C/C++ specs
 └── SOURCES/
+    ├── bootstrap/
+    │   ├── install.sh                     # One-time host installer (-> /etc/rpm/macros.cs-template)
+    │   └── macros.cs-template             # Defines %{_xg_tpl_root}, %{_xg_tpl_src}, %{_xg_tpl_spec}
+    ├── macros-cs.inc                      # Isolation defaults, iso_ld_hardening & %xg_enable_dts
     ├── iso-common.inc                     # Core /opt/lib directives, toggles & %iso_* macros
-    ├── pkg-isostrip.sh                    # Install-time .la/.a cleanup & ELF strip script (Source98)
-    ├── pkg-checkiso.sh                    # Check-time NEEDED/RPATH/SONAME/ldd verifier (Source99)
-    ├── pkg-apxs.sh                        # Scoped /usr/bin/apxs wrapper for httpd modules (Source96)
-    └── pkg-lint.sh                        # Helper sync, bash/shellcheck & rpmspec validation runner
+    ├── crypto-common.inc                  # Multi-backend crypto selector (aws-lc / openssl / openssl-cs)
+    ├── pkg-isostrip.sh                    # Install-time .la/.a cleanup (files+symlinks) & ELF strip script
+    ├── pkg-checkiso.sh                    # Check-time NEEDED/RPATH/SONAME/ldd verifier
+    ├── pkg-apxs.sh                        # Scoped /usr/bin/apxs wrapper for httpd modules
+    └── pkg-lint.sh                        # Obsolete-copy check, bootstrap check, shellcheck & rpmspec validator
 ```
 
 ---
@@ -534,14 +548,13 @@ pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
 
 Foundation libraries with no isolated dependencies (`use_iso_deps 0`, `is_library 1`) serve as the bottom of the `/opt/lib` stack:
 
-1. **Copy Helpers & Template (or Configure CMake Spec like `aws-lc-xg.spec`)**:
+1. **Copy Template (helpers load directly via `%{_xg_tpl_src}/` after running `bootstrap/install.sh` once per host)**:
    ```bash
    cp /usr/src/packages/TEMPLATE/SPECS/pkg-c-isolation-template-xg.spec /usr/src/redhat/SPECS/aws-lc-xg.spec
-   cp /usr/src/packages/TEMPLATE/SOURCES/{iso-common.inc,pkg-isostrip.sh,pkg-checkiso.sh} /usr/src/redhat/SOURCES/
    ```
 2. **Set Foundation Library Directives**:
    ```spec
-   %include %{_sourcedir}/iso-common.inc
+   %include %{_xg_tpl_src}/iso-common.inc
 
    %global is_library 1
    %global use_iso_deps 0
@@ -569,7 +582,7 @@ When an isolated library depends on another isolated library under `/opt/lib` (e
 
 1. **Configure Library & Isolated Dependency Toggles**:
    ```spec
-   %include %{_sourcedir}/iso-common.inc
+   %include %{_xg_tpl_src}/iso-common.inc
 
    %global is_library      1
    %global has_bins        0
@@ -610,7 +623,7 @@ When an isolated library depends on another isolated library under `/opt/lib` (e
 System-prefix servers and tools (`_prefix = /usr`, e.g., `nginx-xg.spec` or consumer binaries under `/opt/lib`) can link isolated `/opt/lib` libraries cleanly while retaining OS packages for system runtime paths:
 
 ```spec
-%include %{_sourcedir}/iso-common.inc
+%include %{_xg_tpl_src}/iso-common.inc
 
 %global is_library      0
 %global has_bins        1
@@ -632,9 +645,9 @@ System-prefix servers and tools (`_prefix = /usr`, e.g., `nginx-xg.spec` or cons
 
 For external `mod_*` specs compiling `.so` modules into `/usr/lib64/httpd/modules` against isolated `/opt/lib` libraries (`aws-lc`, `apr-cs`, `xmlsec1-cs`, `cjose-cs`):
 
-1. **Include Helpers (`Source96` + `Source97` + `Source99`)**:
+1. **Include Shared Helper Directly**:
    ```spec
-   %include %{_sourcedir}/iso-common.inc
+   %include %{_xg_tpl_src}/iso-common.inc
 
    %global is_library       0
    %global use_iso_deps     1
@@ -643,16 +656,12 @@ For external `mod_*` specs compiling `.so` modules into `/usr/lib64/httpd/module
    %global libpkg1          libssl
    %global iso_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+
    %global iso_check_stems  libssl libcrypto
-
-   Source96: pkg-apxs.sh
-   Source97: iso-common.inc
-   Source99: pkg-checkiso.sh
    ```
 2. **Pass Scoped `apxs` in `%build` & Verify in `%check`**:
    ```spec
    %build
    %iso_setup_env
-   ./configure --with-apxs=%{SOURCE96}
+   ./configure --with-apxs=%{_xg_tpl_src}/pkg-apxs.sh
    %make_build
 
    %install

@@ -60,15 +60,22 @@ EOF
   exit 0
 }
 
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo-url) REPO_URL="${2%/}"; REPO_URL="${REPO_URL%.git}"; shift 2 ;;
-    --name) NAME="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --ref) REF="$2"; shift 2 ;;
-    --topdir) TOPDIR="$2"; shift 2 ;;
+    --repo-url) _require_arg "$1" "$#"; REPO_URL="${2%/}"; REPO_URL="${REPO_URL%.git}"; shift 2 ;;
+    --name) _require_arg "$1" "$#"; NAME="$2"; shift 2 ;;
+    --version) _require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
+    --ref) _require_arg "$1" "$#"; REF="$2"; shift 2 ;;
+    --topdir) _require_arg "$1" "$#"; TOPDIR="$2"; shift 2 ;;
     --sqlite) FETCH_SQLITE=1; shift ;;
-    --sqlite-year) SQLITE_YEAR="$2"; shift 2 ;;
+    --sqlite-year) _require_arg "$1" "$#"; SQLITE_YEAR="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage ;;
     *)
@@ -85,6 +92,16 @@ if [ -z "$REPO_URL" ] || [ -z "$NAME" ] || [ -z "$VERSION" ]; then
   echo "ERROR: --repo-url, --name, and --version are required." >&2
   exit 1
 fi
+if [[ ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+  echo "ERROR: Invalid --name '${NAME}' (must match ^[A-Za-z0-9][A-Za-z0-9._+-]*$)." >&2
+  exit 1
+fi
+case "$VERSION" in
+  */*|*..*)
+    echo "ERROR: Invalid --version '${VERSION}' (must not contain '/' or '..')." >&2
+    exit 1
+    ;;
+esac
 
 for cmd in git zip; do
   command -v "$cmd" >/dev/null 2>&1 || {
@@ -109,11 +126,21 @@ trap cleanup_tmp_work EXIT
 # 3. Git Ref Resolution & Canonical Source Archiving
 # ------------------------------------------------------------------------------
 if [ -z "$REF" ]; then
-  if git ls-remote --exit-code --tags "${REPO_URL}.git" "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+  set +e
+  git ls-remote --exit-code --tags "${REPO_URL}.git" "refs/tags/v${VERSION}" >/dev/null 2>&1
+  _ls_rc=$?
+  set -e
+  if [ "$_ls_rc" -eq 0 ]; then
     REF="v${VERSION}"
-  elif git ls-remote --exit-code --tags "${REPO_URL}.git" "refs/tags/${VERSION}" >/dev/null 2>&1; then
-    REF="${VERSION}"
+  elif [ "$_ls_rc" -eq 2 ]; then
+    if git ls-remote --exit-code --tags "${REPO_URL}.git" "refs/tags/${VERSION}" >/dev/null 2>&1; then
+      REF="${VERSION}"
+    else
+      echo "WARNING: Tag v${VERSION} / ${VERSION} not found on ${REPO_URL}; falling back to HEAD" >&2
+      REF="HEAD"
+    fi
   else
+    echo "WARNING: git ls-remote failed for ${REPO_URL} (exit ${_ls_rc}); falling back to HEAD" >&2
     REF="HEAD"
   fi
 fi
@@ -135,7 +162,9 @@ if [ -f "$OUT_ZIP" ] && [ "$FORCE" -ne 1 ]; then
   echo "NOTICE: Archive already exists: $OUT_ZIP (use --force to overwrite)"
 else
   echo "==> Creating clean source snapshot ${OUT_ZIP} (prefix: ${SRC_ROOT}/)..."
-  git -C "${TMP_WORK}/repo" archive --format=zip --prefix="${SRC_ROOT}/" -o "$OUT_ZIP" HEAD
+  _out_tmp="$(mktemp "${OUT_ZIP}.tmp.XXXXXX")"
+  git -C "${TMP_WORK}/repo" archive --format=zip --prefix="${SRC_ROOT}/" -o "$_out_tmp" HEAD
+  mv -f -- "$_out_tmp" "$OUT_ZIP"
 fi
 
 # ------------------------------------------------------------------------------
@@ -144,13 +173,13 @@ fi
 if [ "$FETCH_SQLITE" -eq 1 ]; then
   SQLITE_VER="3540100"
   DEF_YEAR="2026"
-  # Read sqlitever and sqliteyear from pkg-common.inc so downloaded archives match spec macros
-  COMMON_INC="${SOURCES_DIR}/pkg-common.inc"
-  [ -f "$COMMON_INC" ] || COMMON_INC="${SCRIPT_DIR}/pkg-common.inc"
+  # Prefer TEMPLATE/SOURCES/pkg-common.inc (single source of truth) before SOURCES_DIR
+  COMMON_INC="${SCRIPT_DIR}/pkg-common.inc"
+  [ -f "$COMMON_INC" ] || COMMON_INC="${SOURCES_DIR}/pkg-common.inc"
   if [ -f "$COMMON_INC" ]; then
-    PARSED_VER="$(awk '/sqlitever/{gsub(/[^0-9]/,"",$NF); print $NF; exit}' "$COMMON_INC")"
+    PARSED_VER="$(awk '/^%global[[:space:]]+sqlitever[[:space:]]+/{gsub(/[^0-9]/,"",$3); print $3; exit}' "$COMMON_INC")"
     [ -n "$PARSED_VER" ] && SQLITE_VER="$PARSED_VER"
-    PARSED_YEAR="$(awk '/sqliteyear/{gsub(/[^0-9]/,"",$NF); print $NF; exit}' "$COMMON_INC")"
+    PARSED_YEAR="$(awk '/^%global[[:space:]]+sqliteyear[[:space:]]+/{gsub(/[^0-9]/,"",$3); print $3; exit}' "$COMMON_INC")"
     [ -n "$PARSED_YEAR" ] && DEF_YEAR="$PARSED_YEAR"
   fi
   YEAR="${SQLITE_YEAR:-$DEF_YEAR}"
@@ -164,7 +193,9 @@ if [ "$FETCH_SQLITE" -eq 1 ]; then
     }
     SQLITE_URL="https://www.sqlite.org/${YEAR}/sqlite-amalgamation-${SQLITE_VER}.zip"
     echo "==> Downloading ${SQLITE_URL}..."
-    curl -fsSL "$SQLITE_URL" -o "$SQLITE_ZIP"
+    _sq_tmp="$(mktemp "${SQLITE_ZIP}.tmp.XXXXXX")"
+    curl -fsSL "$SQLITE_URL" -o "$_sq_tmp"
+    mv -f -- "$_sq_tmp" "$SQLITE_ZIP"
   fi
 fi
 

@@ -30,36 +30,43 @@ By utilizing **Zig 0.17+** as a static cross-compiler via the [`zig-musl.sh`](./
 +---------------------------------------------------------------------------------------+
 |                                    RPM BUILD ROOT                                     |
 |                                                                                       |
-|   1. SOURCES/sqlite-amalgamation-3540100.zip                                          |
+|   1. Host Prerequisite (once per build host):                                         |
+|      +-- SOURCES/bootstrap/install.sh -> installs /etc/rpm/macros.cs-template         |
+|          (defines %{_xg_tpl_root}, %{_xg_tpl_src}, %{_xg_tpl_spec}; removes stale     |
+|           /etc/rpm/includes/macros-cs.inc & warns on leftover references)             |
+|                                                                                       |
+|   2. SOURCES/sqlite-amalgamation-3540100.zip                                          |
 |      +-- Extracted in %prep outside Go module tree: ../sqlite-src-354/                |
 |          +-- sqlite3.c                                                                |
 |          +-- sqlite3.h                                                                |
 |                                                                                       |
-|   2. SOURCES/pkg-common.inc                                                           |
+|   3. %{_xg_tpl_src}/pkg-common.inc                                                    |
 |      +-- Ingests enterprise SQLite compilation flags (%{sqlite_amalgamation_cflags})  |
 |          (-DSQLITE_ENABLE_FTS5=1, -DSQLITE_ENABLE_RTREE=1, -DSQLITE_THREADSAFE=1 ...) |
 |                                                                                       |
-|   3. SOURCES/zig-musl.sh (Multi-Call Compiler / Archiver / Linker Wrapper)            |
+|   4. %{_xg_tpl_src}/zig-musl.sh (Multi-Call Compiler / Archiver / Linker Wrapper)     |
 |      +-- Dispatches to Zig compiler (resolving /var/opt/zig, /u01/zig, or PATH)       |
-|      +-- Linux Target:   %{SOURCE10} cc -target %{_arch}-linux-musl                   |
-|      +-- Windows Target: %{SOURCE10} cc -target %{_arch}-windows-gnu                  |
+|      +-- Linux Target:   %{_xg_tpl_src}/zig-musl.sh cc -target %{_arch}-linux-musl    |
+|      +-- Windows Target: %{_xg_tpl_src}/zig-musl.sh cc -target %{_arch}-windows-gnu   |
 |                                                                                       |
-|   4. On-The-Fly Compilation Step (per target OS):                                     |
-|      +-- %{SOURCE10} cc -target <target> ${SQLITE_CFLAGS} -c sqlite3.c -o sqlite3.o   |
-|      +-- %{SOURCE10} ar rcs .sqlite_lib_<target>/libsqlite3.a sqlite3.o               |
+|   5. On-The-Fly Compilation Step (per target OS):                                     |
+|      +-- bash %{_xg_tpl_src}/zig-musl.sh cc -target <target> ${SQLITE_CFLAGS}         |
+|          -c sqlite3.c -o sqlite3.o                                                    |
+|      +-- bash %{_xg_tpl_src}/zig-musl.sh ar rcs .sqlite_lib_<target>/libsqlite3.a \   |
+|          sqlite3.o                                                                    |
 |                                                                                       |
-|   5. Go Compiler Invocation:                                                          |
+|   6. Go Compiler Invocation:                                                          |
 |      +-- CGO_ENABLED=1                                                                |
 |      +-- CGO_CFLAGS="-I${SQLITE_DIR}"                                                 |
 |      +-- CGO_LDFLAGS="-L$(pwd)/.sqlite_lib_<target> -lsqlite3"                        |
-|      +-- CC="%{SOURCE10} cc -target <target>"                                         |
-|      +-- CXX="%{SOURCE10} c++ -target <target>"                                       |
+|      +-- CC="%{_xg_tpl_src}/zig-musl.sh cc -target <target>"                          |
+|      +-- CXX="%{_xg_tpl_src}/zig-musl.sh c++ -target <target>"                        |
 |      +-- go build -tags "libsqlite3" -ldflags "-s -w -linkmode=external               |
-|                           -extldflags '-static-pie'"                                  |
+|                           -extldflags '-static-pie -s'"                               |
 |                                                                                       |
-|   6. Resulting Artifact:                                                              |
+|   7. Resulting Artifact:                                                              |
 |      +-- 100% Statically Linked Musl ELF Binary (Zero Glibc / Zero Dynamic Linker)    |
-|      +-- Validated via: %{SOURCE10} check "bin/<name>" "<version>"                    |
+|      +-- Validated via: bash %{_xg_tpl_src}/pkg-verify.sh check "bin/<name>" "<ver>"  |
 +---------------------------------------------------------------------------------------+
 ```
 
@@ -73,6 +80,16 @@ By utilizing **Zig 0.17+** as a static cross-compiler via the [`zig-musl.sh`](./
 
 Follow this exact blueprint when packaging any Go project that imports `mattn/go-sqlite3`.
 
+### Step 0: One-Time Build Host Prerequisite (`bootstrap/install.sh`)
+
+Before building any spec that includes shared framework macros from `%{_xg_tpl_src}`, run [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) once per build host:
+
+```bash
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+```
+
+This installs [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) to `/etc/rpm/macros.cs-template`, defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, and `%{_xg_tpl_spec}`. It also always removes any stale `/etc/rpm/includes/macros-cs.inc` copy and prints a warning if any file under `/etc/rpm/includes/*.inc` (for example `macros.perl-cs.inc`) still references `macros-cs.inc`. Shared helpers are loaded directly from `%{_xg_tpl_src}` — never copied into `TOPDIR/SOURCES/` or declared as `Source10..14`.
+
 ### Step 1: Ingest Common Includes & Validate Toolchains
 
 At the start of your spec file, load the toolchain definitions from [`go-toolchain.inc`](./SOURCES/go-toolchain.inc) (which automatically includes [`pkg-common.inc`](./SOURCES/pkg-common.inc)):
@@ -81,7 +98,7 @@ At the start of your spec file, load the toolchain definitions from [`go-toolcha
 # ------------------------------------------------------------------------------
 # 1. Toolchain Integration & Multi-Target Build Condition Flags
 # ------------------------------------------------------------------------------
-%include %{_sourcedir}/go-toolchain.inc
+%include %{_xg_tpl_src}/go-toolchain.inc
 
 # Distribution artifact build condition flags
 %bcond_without rpm
@@ -90,7 +107,11 @@ At the start of your spec file, load the toolchain definitions from [`go-toolcha
 %bcond_with    deb
 %bcond_without check
 %bcond_with    testsuite
+%bcond_without update_deps
 ```
+
+> [!NOTE]
+> `update_deps` defaults to enabled (`%bcond_without update_deps`); pass `--without update_deps` for hermetic/offline builds that keep upstream `go.mod`/`go.sum` pinned.
 
 > [!NOTE]
 > [`go-toolchain.inc`](./SOURCES/go-toolchain.inc) automatically includes [`pkg-common.inc`](./SOURCES/pkg-common.inc). Together, these enterprise includes provide:
@@ -134,15 +155,10 @@ Register the SQLite amalgamation archive as `Source1` and ensure `unzip` is list
 
 ```spec
 # ------------------------------------------------------------------------------
-# 6. Package Sources & Shared Pipeline Scripts
+# 6. Package Sources (Shared Helpers Load Directly from %%{_xg_tpl_src})
 # ------------------------------------------------------------------------------
 Source0:        %{name}-%{version}-%{gh_tag}-src.zip
 Source1:        sqlite-amalgamation-%{sqlitever}.zip
-Source10:       zig-musl.sh
-Source11:       pkg-deb.sh
-Source12:       go-toolchain.inc
-Source13:       pkg-common.inc
-Source14:       pkg-verify.sh
 
 # ------------------------------------------------------------------------------
 # 7. Build-Time Dependencies
@@ -199,12 +215,14 @@ Configure `%build` to locate the SQLite source files and compile the static libr
 # 9. Compilation & Multi-Target Packaging Phase
 # ------------------------------------------------------------------------------
 %build
-chmod +x %{SOURCE10} %{SOURCE11} %{SOURCE14} 2>/dev/null || :
+[ -x "%{_xg_tpl_src}/zig-musl.sh" ] || { echo "ERROR: %{_xg_tpl_src}/zig-musl.sh is not executable (+x)" >&2; exit 1; }
 export GOPROXY="%{go_proxy}"
 export CGO_ENABLED=1
 
-# Security compliance: auto-update Go dependencies within module constraints
+# Security compliance: auto-update Go dependencies within module constraints (default enabled; --without update_deps to skip)
+%if %{with update_deps}
 %{go_update_tree}
+%endif
 
 # Locate SQLite Amalgamation directory
 SQLITE_DIR="$(cd ../%{sqlitedir}/sqlite-amalgamation-* 2>/dev/null && pwd)"
@@ -244,18 +262,18 @@ build_target() {
 
     # 1. Compile SQLite Amalgamation into static object file via Zig
     echo "==> [${target_os}] Compiling static SQLite %{sqlitedotver} with Zig (target: ${cc_target})..."
-    %{SOURCE10} cc -target "${cc_target}" ${SQLITE_CFLAGS} \
+    bash %{_xg_tpl_src}/zig-musl.sh cc -target "${cc_target}" ${SQLITE_CFLAGS} \
         -c "${SQLITE_DIR}/sqlite3.c" -o "${target_libdir}/sqlite3.o"
 
     # 2. Archive object file into static library archive (libsqlite3.a)
-    %{SOURCE10} ar rcs "${target_libdir}/libsqlite3.a" "${target_libdir}/sqlite3.o"
+    bash %{_xg_tpl_src}/zig-musl.sh ar rcs "${target_libdir}/libsqlite3.a" "${target_libdir}/sqlite3.o"
 
     # 3. Compile Go binary with external CGO linking against libsqlite3.a
     echo "==> [${target_os}] Compiling static binary with Zig (target: ${cc_target})..."
     CGO_CFLAGS="${cgo_cflags}" \
     CGO_LDFLAGS="${cgo_ldflags}" \
-    CC="%{SOURCE10} cc -target ${cc_target}" \
-    CXX="%{SOURCE10} c++ -target ${cxx_target}" \
+    CC="%{_xg_tpl_src}/zig-musl.sh cc -target ${cc_target}" \
+    CXX="%{_xg_tpl_src}/zig-musl.sh c++ -target ${cxx_target}" \
     go build -tags "${tags}" %{go_opts} \
         -ldflags "-s -w ${extra_ldflags} %{go_ldflags}" \
         -o "bin/%{name}${ext}" .
@@ -283,15 +301,17 @@ Because the binary is statically linked against musl libc, `pkg-verify.sh check`
 # ------------------------------------------------------------------------------
 # 11. Validation Phase (Binary Wellness Integrity & Upstream Testsuite)
 # ------------------------------------------------------------------------------
-%if %{with check}
+%if %{with check} || %{with testsuite}
 %check
 # 1. Static ELF integrity inspection (asserts no PT_INTERP) and version execution
-bash %{SOURCE14} check "bin/%{name}" "%{version}" "%{version_flag}"
+%if %{with check}
+bash %{_xg_tpl_src}/pkg-verify.sh check "bin/%{name}" "%{version}" "%{version_flag}"
 %if %{with windows}
-bash %{SOURCE14} check-win "bin/windows/%{name}.exe"
+bash %{_xg_tpl_src}/pkg-verify.sh check-win "bin/windows/%{name}.exe"
+%endif
 %endif
 
-# 2. Optional: Upstream unit testsuite (DISABLED by default; enable with --with testsuite)
+# 2. Optional: Upstream unit testsuite (DISABLED by default; runs even with --without check --with testsuite)
 %if %{with testsuite}
 go test -short -tags "libsqlite3" ./...
 %endif
@@ -435,20 +455,20 @@ During `%check`, `pkg-verify.sh check <binary> [version] [version_flag]` (also r
 
 Review these production specs in the repository to observe the exact methodology in practice:
 
-1. **[`sftpgo-xg.spec`]**:
+1. **`sftpgo-xg.spec`** (in repository `SPECS/`):
    - Full enterprise daemon using SQLite for authentication and virtual filesystem metadata.
    - Combines SQLite amalgamation with bundled static `libxcrypt`.
-2. **[`sling-cli-xg.spec`]**:
+2. **`sling-cli-xg.spec`** (in repository `SPECS/`):
    - High-throughput database ETL and replication CLI tool.
    - Uses SQLite amalgamation alongside Apache Arrow ADBC and Databricks Zerobus FFI (with a musl glibc-compat shim and Go 1.27+ LTO section stripping).
-3. **[`sq-xg.spec`]**:
+3. **`sq-xg.spec`** (in repository `SPECS/`):
    - Multi-database data wrangling CLI.
-   - Links SQLite amalgamation while consuming static DuckDB from [`libduckdb-static-xg.spec`].
+   - Links SQLite amalgamation while consuming static DuckDB from `libduckdb-static-xg.spec`.
    - Generates native shell completions and man pages.
-4. **[`libduckdb-static-xg.spec`]**:
+4. **`libduckdb-static-xg.spec`** (in repository `SPECS/`):
    - Modular C++ static library package compiling DuckDB 2.0+ and all 7 bundled extensions for static musl CGO linking via Zig.
    - Decoupled from consuming Go packages to optimize build time and foster cross-toolchain reuse.
-5. **[`pkg-go-template-xg.spec`]**:
+5. **[`pkg-go-template-xg.spec`](./SPECS/pkg-go-template-xg.spec)**:
    - Master enterprise Go spec template implementing standard multi-target conditions, systemd macros, and staging pipelines.
 
 ---

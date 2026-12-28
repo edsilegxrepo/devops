@@ -1,0 +1,18 @@
+# ==============================================================================
+# File:        /etc/rpm/macros.cs-template
+# Source:      /usr/src/packages/TEMPLATE/SOURCES/bootstrap/macros.cs-template
+# Purpose:     Host prerequisite macro file defining canonical TEMPLATE paths so
+#              RPM specs can use `%include %{_xg_tpl_src}/...` without hardcoding
+#              /usr/src/packages/TEMPLATE everywhere.
+#
+# Install (as root on every build host):
+#   install -D -m 0644 /usr/src/packages/TEMPLATE/SOURCES/bootstrap/macros.cs-template \
+#       /etc/rpm/macros.cs-template
+#
+# Override per build if needed:
+#   rpmbuild --define '_xg_tpl_root /other/path' -ba SPECS/<name>.spec
+# ==============================================================================
+
+%_xg_tpl_root /usr/src/packages/TEMPLATE
+%_xg_tpl_src  %{_xg_tpl_root}/SOURCES
+%_xg_tpl_spec %{_xg_tpl_root}/SPECS

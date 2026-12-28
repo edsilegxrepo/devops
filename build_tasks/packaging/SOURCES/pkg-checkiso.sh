@@ -35,7 +35,7 @@
 #   pkg-checkiso.sh --buildroot <dir> [--srcbase <dir>] [--libdir <dir>]
 #                   [--preload-dir <dir>] [--libsubdir <name>] [--forbidden <ere>]
 #                   [--deps "<dep1> <dep2> ..."] [--stems "<stem1> <stem2> ..."]
-#                   [--no-allow-rpath]
+#                   [--allow-rpath-prefix <dir>]... [--no-allow-rpath]
 #
 # Options:
 #   --buildroot <dir>   : Staging buildroot to scan for dynamic ELF objects (required)
@@ -46,10 +46,13 @@
 #   --forbidden <ere>   : Extended regex of prohibited DT_NEEDED entries
 #   --deps "<list>"     : Space-separated isolated dependency directory names
 #   --stems "<list>"    : Additional library stems to guard against OS library leaks
-#   --no-allow-rpath    : Disable strict ${srcbase}/ + $ORIGIN RPATH allowlist check
+#   --allow-rpath-prefix <dir> : Additional allowed immutable DT_RPATH prefix (repeatable;
+#                                $JAVA_HOME and $ORACLE_HOME are allowed automatically when set)
+#   --no-allow-rpath    : Disable strict ${srcbase}/ + $ORIGIN/$JAVA_HOME/$ORACLE_HOME RPATH & DT_RUNPATH checks
 #   -h, --help          : Show usage summary and exit 0
 # ==============================================================================
 set -euo pipefail
+export LC_ALL=C
 
 # ------------------------------------------------------------------------------
 # 1. Defaults & CLI Option Parsing
@@ -63,6 +66,7 @@ FORBIDDEN_NEEDED=""
 DEPS=""
 STEMS=""
 ALLOW_RPATH=1
+ALLOW_RPATH_PREFIXES=()
 
 # Display CLI synopsis and options summary from header comments
 usage() {
@@ -87,8 +91,9 @@ while [ "$#" -gt 0 ]; do
     --libsubdir)      _require_arg "$1" "$#"; LIBSUBDIR="$2"; shift 2 ;;
     --forbidden)      _require_arg "$1" "$#"; FORBIDDEN_NEEDED="$2"; shift 2 ;;
     --deps)           _require_arg "$1" "$#"; DEPS="$2"; shift 2 ;;
-    --stems)          _require_arg "$1" "$#"; STEMS="$2"; shift 2 ;;
-    --no-allow-rpath) ALLOW_RPATH=0; shift ;;
+    --stems)              _require_arg "$1" "$#"; STEMS="$2"; shift 2 ;;
+    --allow-rpath-prefix) _require_arg "$1" "$#"; ALLOW_RPATH_PREFIXES+=("${2%/}"); shift 2 ;;
+    --no-allow-rpath)     ALLOW_RPATH=0; shift ;;
     -h|--help)        usage ;;
     *)
       echo "ERROR: Unknown argument '$1'" >&2
@@ -101,6 +106,14 @@ BUILDROOT="${BUILDROOT%/}"
 SRCBASE="${SRCBASE%/}"
 EXTRA_LIBDIR="${EXTRA_LIBDIR%/}"
 PRELOAD_DIR="${PRELOAD_DIR%/}"
+
+# Automatically whitelist $JAVA_HOME and $ORACLE_HOME as immutable DT_RPATH prefixes when set
+if [ -n "${JAVA_HOME:-}" ]; then
+  ALLOW_RPATH_PREFIXES+=("${JAVA_HOME%/}")
+fi
+if [ -n "${ORACLE_HOME:-}" ]; then
+  ALLOW_RPATH_PREFIXES+=("${ORACLE_HOME%/}")
+fi
 
 if [ -z "${BUILDROOT}" ] || [ ! -d "${BUILDROOT}" ]; then
   echo "ERROR: Valid --buildroot directory is required (got '${BUILDROOT}')" >&2
@@ -141,7 +154,7 @@ for _dep in ${DEPS}; do
 "
     _all_stems="${_all_stems}${_so_stem}
 "
-    _so_name="$(readelf -d "$_so_path" 2>/dev/null | sed -En 's/.*\(SONAME\).*\[(.*)\]/\1/p' | head -n1)"
+    _so_name="$({ readelf -d "$_so_path" 2>/dev/null || true; } | sed -En 's/.*\(SONAME\).*\[(.*)\]/\1/p' | head -n1 || true)"
     _iso_dep_sonames="${_iso_dep_sonames}${_so_name:-${_so_base}}
 "
   done
@@ -160,6 +173,11 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
   _phdrs="$(readelf -l "$_elf" 2>/dev/null || true)"
   grep -q "DYNAMIC" <<< "${_phdrs}" || continue
   _dyn_out="$(readelf -d "$_elf" 2>/dev/null || true)"
+  if [ "${ALLOW_RPATH}" -eq 1 ] && grep -q "(RUNPATH)" <<< "${_dyn_out}"; then
+    echo "ERROR: ${_elf} uses DT_RUNPATH instead of DT_RPATH (pass -Wl,--disable-new-dtags; check for --enable-new-dtags from ExtUtils::Embed/config tools):" >&2
+    grep "(RUNPATH)" <<< "${_dyn_out}" >&2
+    exit 1
+  fi
   _rpaths="$(printf '%s\n' "${_dyn_out}" | sed -En 's/.*\((RPATH|RUNPATH)\).*: \[(.*)\]/\2/p' | tr '\n' ':' | sed 's/:$//')"
   _needed="$(printf '%s\n' "${_dyn_out}" | sed -En 's/.*\(NEEDED\).*\[(.*)\]/\1/p')"
   _needed_inline="$(printf '%s\n' "${_needed}" | tr '\n' ' ' | sed 's/ *$//')"
@@ -174,20 +192,32 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
     _old_ifs="$IFS"
     IFS=:
     for _rp in ${_rpaths}; do
+      _rp_ok=0
       case "$_rp" in
         "${SRCBASE}/"*|\$ORIGIN|\$ORIGIN/*)
-          case "$_rp" in
-            */..|*/../*)
-              echo "ERROR: '..' traversal in RPATH/RUNPATH '${_rp}' of ${_elf}" >&2
-              exit 1
-              ;;
-          esac
+          _rp_ok=1
           ;;
         *)
-          echo "ERROR: Disallowed RPATH/RUNPATH '${_rp}' in ${_elf} (expected ${SRCBASE}/... or \$ORIGIN)" >&2
-          exit 1
+          for _ap in "${ALLOW_RPATH_PREFIXES[@]}"; do
+            [ -n "${_ap}" ] || continue
+            if [ "${_rp}" = "${_ap}" ] || [[ "${_rp}" == "${_ap}/"* ]]; then
+              _rp_ok=1
+              break
+            fi
+          done
           ;;
       esac
+      if [ "${_rp_ok}" -eq 1 ]; then
+        case "$_rp" in
+          */..|*/../*)
+            echo "ERROR: '..' traversal in RPATH '${_rp}' of ${_elf}" >&2
+            exit 1
+            ;;
+        esac
+      else
+        echo "ERROR: Disallowed RPATH '${_rp}' in ${_elf} (expected ${SRCBASE}/..., \$ORIGIN, \$JAVA_HOME, \$ORACLE_HOME, or --allow-rpath-prefix)" >&2
+        exit 1
+      fi
     done
     IFS="$_old_ifs"
   fi
@@ -219,7 +249,8 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
         if [ -n "${EXTRA_LIBDIR}" ] && [ "${_pdir}" = "${EXTRA_LIBDIR}" ]; then
           _extra_preloaded=1
         fi
-        if ! readelf -d "${_pdir}/${_n}" 2>/dev/null | grep -q "(SONAME)"; then
+        _p_dyn="$(readelf -d "${_pdir}/${_n}" 2>/dev/null || true)"
+        if ! grep -q "(SONAME)" <<< "${_p_dyn}"; then
           _nosoname_preload=1
         fi
       fi
@@ -231,7 +262,8 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
     # with host-executable callbacks (e.g. libc-client mm_dlog) never crash ldd's bash wrapper.
     _ldso="$(printf '%s\n' "${_phdrs}" | sed -En 's/.*\[Requesting program interpreter: (.*)\]/\1/p' | head -n1)"
     if [ -z "${_ldso}" ] || [ ! -x "${_ldso}" ]; then
-      if readelf -h "$_elf" 2>/dev/null | grep -q "ELF32"; then
+      _ehdr="$(readelf -h "$_elf" 2>/dev/null || true)"
+      if grep -q "ELF32" <<< "${_ehdr}"; then
         _ldso_cands="/lib/ld-linux.so.2 /lib/ld-linux-armhf.so.3"
       else
         _ldso_cands="/lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1"

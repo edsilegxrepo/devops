@@ -21,7 +21,8 @@ This guide documents the shared template, macro layer, naming rules, isolation a
 
 ## 1. Overview and Governance Policy
 
-- **`perl-cs-xg.spec` is mandatory isolated** (Perl 5.44.0 under `/opt/lib/perl5`, supplying `/etc/rpm/includes/macros.perl-cs.inc`).
+- **One-time host prerequisite:** Run `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh` once per build host to install `SOURCES/bootstrap/macros.cs-template` → `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, `%{_xg_tpl_spec}`). `bootstrap/install.sh` always removes stale `/etc/rpm/includes/macros-cs.inc` and warns if any `/etc/rpm/includes/*.inc` (e.g. `macros.perl-cs.inc`) still references it.
+- **`perl-xg.spec` is mandatory isolated** (Perl 5.44.0 under `/opt/lib/perl5`, supplying `/etc/rpm/includes/macros.perl-cs.inc`).
 - **Every Perl module spec** (`perl-<Dist>-xg.spec`) is **mandatory isolated** via [perl-common.inc](./SOURCES/perl-common.inc): it builds `perl-cs-<Dist>` against `/opt/lib/perl5` and emits a single `perl-cs-<Dist>-*.src.rpm` via plain `rpmbuild -ba`. Perl modules must **never** replace OS Perl modules.
 - **`mod_perl-xg.spec` is tied to `perl-cs`** (links `perl-cs`, `apr-cs`, `apr-util-cs`, `expat-cs`, `openldap-cs`, and `crypto-common.inc` into `/usr/lib64/httpd/modules/mod_perl.so`).
 
@@ -43,6 +44,7 @@ This guide documents the shared template, macro layer, naming rules, isolation a
 | Runtime Requires (`%perl_requires_runtime`) | `perl-cs-interpreter`, `perl-cs-libs` |
 | Namespace filtering | Appends `^%{perl_prefix}/.*$` to `__provides_exclude_from` and `^(perl\|libperl).*` to `__requires_exclude` (preserving any C-dep SONAME regexes) |
 | Standalone ELF/RPATH post-hooks | Installed when `iso-common.inc` is absent (`QA_RPATHS=0x0002`, `brp-strip`, EL10 exclusions) |
+| GCC 14+ toolset (`%{xg_enable_dts}`) | Called by `perl-common.inc` (from `macros-cs.inc`): uses deferred `___build_pre` inside `__spec_build_pre` (no eager freezing at `%include` time); safe no-op on EL10+ or when `gcc-toolset-14` is absent (e.g. pure-Perl/`noarch` specs) |
 
 ### Naming Convention & Side-by-Side Coexistence
 
@@ -56,7 +58,7 @@ This guide documents the shared template, macro layer, naming rules, isolation a
 
 ```mermaid
 flowchart TD
-    TOG["%bcond_with tests / docs\nFeature toggles (is_pure_perl, has_bins, has_mans, use_iso_deps, use_crypto)"]
+    TOG["%bcond_with tests\nFeature toggles (is_pure_perl, has_bins, has_mans, use_iso_deps, use_crypto)"]
     ISO["iso-common.inc\n(optional: XS linking /opt/lib C deps)"]
     PERL["perl-common.inc\n(loads macros.perl-cs.inc)"]
     CRY["crypto-common.inc\n(optional: aws-lc / openssl / openssl-cs)"]
@@ -69,8 +71,8 @@ flowchart TD
     PERL --> IS
 ```
 
-1. When `use_iso_deps=1` or `use_crypto=1`, include `iso-common.inc` **before** `perl-common.inc` so `iso_strip_elf` is defined and `perl-common.inc` skips standalone `__os_install_post`.
-2. `perl-common.inc` automatically clears `with_tests`/`with_docs` unless `--with tests`/`--with docs` was passed (preventing `iso-common.inc`'s `0` default from activating RPM's definedness-based `%{with ...}` checks).
+1. When `use_iso_deps=1` or `use_crypto=1`, include `%{_xg_tpl_src}/iso-common.inc` **before** `%{_xg_tpl_src}/perl-common.inc` so `iso_strip_elf` is defined and `perl-common.inc` skips standalone `__os_install_post`.
+2. `pkg-perl-template-xg.spec` uses only `%bcond_with tests` (dead `%bcond_with docs` was removed). `perl-common.inc` does **not** clear `with_tests`/`with_docs` — always check `%if %{with tests}` (not `%if %{with_tests}`).
 
 ---
 
@@ -78,13 +80,13 @@ flowchart TD
 
 | Spec | Mode | Type | Notes |
 | --- | --- | --- | --- |
-| `perl-cs-xg.spec` | **Mandatory isolated** | Core runtime (5.44.0) | Ships `/etc/rpm/includes/macros.perl-cs.inc`, uses `iso-common.inc` + `crypto-common.inc` |
+| `perl-xg.spec` | **Mandatory isolated** | Core runtime (5.44.0) | Ships `/etc/rpm/includes/macros.perl-cs.inc`, uses `iso-common.inc` + `crypto-common.inc` |
 | `perl-BSD-Resource-xg.spec` | **Mandatory isolated** (`perl-common.inc`) | XS (archful) | Required by `mod_perl` as `perl-cs-BSD-Resource` |
 | `perl-Linux-Pid-xg.spec` | **Mandatory isolated** (`perl-common.inc`) | XS (archful) | Required by `mod_perl` as `perl-cs-Linux-Pid` |
 | `perl-Image-ExifTool-xg.spec` | **Mandatory isolated** (`perl-common.inc`) | Pure-Perl (`noarch`) + CLI + mans | Isolates `exiftool` and man pages into `/opt/lib/perl5/{bin,share/man}` |
 | `mod_perl-xg.spec` | **Isolated `perl-cs`** | Apache module (`mod_perl.so`) | Links `perl-cs`, `apr-cs`, `apr-util-cs`, `expat-cs`, `openldap-cs`, `crypto-common.inc` |
 
-> **Stack orchestration:** Build order across the wider stack is managed by `/usr/src/redhat/rebuild-stack.sh` (a stack-wide tool, not Perl-specific). With `--scope perl`, it builds `perl-cs`, `perl-BSD-Resource-xg.spec`, `perl-Linux-Pid-xg.spec`, `mod_perl-xg.spec`, and `perl-Image-ExifTool-xg.spec` once each via `rpmbuild -ba` (5 steps).
+> **Stack orchestration:** Build order across the wider stack is managed by `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (a stack-wide tool, not Perl-specific). With `--scope perl`, it builds `perl-cs`, `perl-BSD-Resource-xg.spec`, `perl-Linux-Pid-xg.spec`, `mod_perl-xg.spec`, and `perl-Image-ExifTool-xg.spec` once each via `rpmbuild -ba` (5 steps).
 
 ---
 
@@ -93,14 +95,15 @@ flowchart TD
 | Path (under `/usr/src/packages/TEMPLATE/`) | Role |
 | --- | --- |
 | [`SPECS/pkg-perl-template-xg.spec`](./SPECS/pkg-perl-template-xg.spec) | Master mandatory-isolated `ExtUtils::MakeMaker` spec template |
-| [`SOURCES/perl-common.inc`](./SOURCES/perl-common.inc) | Shared mandatory-isolated Perl macro layer |
-| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Optional `/opt/lib` C isolation layer (XS modules with C deps) |
-| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Optional TLS/crypto selector (`aws-lc`, `openssl`, `openssl-cs`) |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | `Source98`: ELF stripper (`--extra-dir %{buildroot}%{perl_vendorarch}/auto`) |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | `Source99`: ELF `DT_NEEDED`/`DT_RPATH`/`ldd` verifier |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`SOURCES/bootstrap/macros.cs-template` → `/etc/rpm/macros.cs-template`, defines `%{_xg_tpl_root}`/`%{_xg_tpl_src}`/`%{_xg_tpl_spec}`, removes stale `/etc/rpm/includes/macros-cs.inc`) |
+| [`SOURCES/perl-common.inc`](./SOURCES/perl-common.inc) | Shared mandatory-isolated Perl macro layer (calls `%{xg_enable_dts}`) |
+| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Optional `/opt/lib` C isolation layer (XS modules with C deps; calls `%{xg_enable_dts}`) |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Optional TLS/crypto selector (`aws-lc`, `openssl` with `>= 3.5` BR/Requires, `openssl-cs` with stem `crypto_soname_regex=lib(ssl|crypto)%{crypto_soname}`) |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | ELF stripper (`--extra-dir %{buildroot}%{perl_vendorarch}/auto`, deletes `.la`/`.a` regular files **and** symlinks in both `--libdir` and `--extra-dir`; loaded via `%{_xg_tpl_src}/`) |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | ELF `DT_NEEDED`/`DT_RPATH`/`ldd` verifier (loaded via `%{_xg_tpl_src}/`) |
 | [`packaging_README_perl.md`](./packaging_README_perl.md) | This reference guide |
 
-> Keep all shared `SOURCES/*` files byte-for-byte identical between `/usr/src/packages/TEMPLATE/SOURCES/` and `/usr/src/redhat/SOURCES/`.
+> **Single source of truth:** Shared helpers (`perl-common.inc`, `iso-common.inc`, `crypto-common.inc`, `pkg-isostrip.sh`, `pkg-checkiso.sh`) are loaded directly via `%{_xg_tpl_src}/` (from `/etc/rpm/macros.cs-template`, installed by `SOURCES/bootstrap/install.sh`) — do **not** copy them into `SOURCES/` or declare `Source95`–`99` for them, so old `*.src.rpm` installs can never overwrite newer helpers. `pkg-lint.sh` Stage `[2/4]` enforces that no obsolete template copies remain in `TOPDIR/SOURCES`.
 
 ---
 
@@ -116,7 +119,7 @@ flowchart TD
 | `%perl_clean_buildroot` | Safely removes `%{buildroot}` (refuses critical system paths) |
 | `%perl_makefile_build [args]` | Prepends `%{perl_prefix}/bin`, runs `perl_ext_env_unset`, `Makefile.PL INSTALLDIRS=vendor OPTIMIZE="%{optflags}" NO_PACKLIST=1`, `%make_build` (forwarding `LDDLFLAGS="-shared ${LDFLAGS:-} -Wl,-rpath,%{perl_archlib}/CORE"` when `use_iso_deps=1` so `ExtUtils::MakeMaker` preserves `DT_RPATH`) |
 | `%perl_makefile_install` | Cleans buildroot, runs `make pure_install DESTDIR=%{buildroot}` (redirecting vendor bin/script/man dirs), removes `.packlist`/`perllocal.pod`/empty `*.bs`/empty dirs, pins Perl script shebangs to `#!%{perl_bin}`, symlinks `%{perl_bin_dir}/*` into `%{_prefix_local}/bin` via `symlinks.files` (ON by default; `perl_symlink_bins 0` disables), runs `gzip -9n` on man pages, runs `%{_fixperms}` |
-| `%perl_strip_xs` | Runs `bash %{SOURCE98} --extra-dir %{buildroot}%{perl_vendorarch}/auto` (+ `--bindir %{buildroot}%{perl_bin_dir}` when `has_bins=1`) `--remove-la --remove-a` |
+| `%perl_strip_xs` | Runs `bash %{_xg_tpl_src}/pkg-isostrip.sh --extra-dir %{buildroot}%{perl_vendorarch}/auto` (+ `--bindir %{buildroot}%{perl_bin_dir}` when `has_bins=1`) `--remove-la --remove-a` (deletes both regular files and symlinks matching `*.la`/`*.a` in `--extra-dir` and `--libdir`) |
 | `%perl_check_load Mod` | Smoke-loads `Mod` via `%{__perl} -I%{buildroot}%{perl_vendorarch} -I%{buildroot}%{perl_vendorlib} -MMod -e 1` |
 
 ### `pkg-perl-template-xg.spec` Toggles (`%{!?...}` supports in-file edits and `--define`)
@@ -128,8 +131,8 @@ flowchart TD
 | `perl_symlink_bins` | `1` | `1` = symlink `%{perl_bin_dir}/*` into `%{_prefix_local}/bin` (default ON); `0` = skip symlinks |
 | `has_mans` | `0` | `1` = package `man1`/`man3` pages under `%{perl_man_dir}` |
 | `use_iso_deps` | `0` | `1` = load `iso-common.inc`, enable `%perl_iso_setup_env`, `%perl_strip_xs`, `%iso_check_elf` |
-| `use_crypto` | `0` | `1` = enable `crypto-common.inc` (XS only; `crypto_lib=openssl` skips isolation steps when `use_iso_deps=0`) |
-| `with_iso_check` | `1` | Run `%iso_check_elf` in `%check` when `use_iso_deps=1` |
+| `use_crypto` | `0` | `1` = enable `crypto-common.inc` (XS only; promotes `use_iso_deps=1` when `crypto_is_iso=1`, emits `>= 3.5` BR/Requires for `openssl`, and appends `^%{crypto_soname_regex}\\.so.*` for `openssl-cs`). `pkg-perl-template-xg.spec` runs `%perl_strip_xs` and `%iso_check_elf` (guarded by `with_iso_check`) whenever `(use_iso_deps \|\| use_crypto) && ! is_pure_perl`. |
+| `with_iso_check` | `1` | Run `%iso_check_elf` in `%check` when `(use_iso_deps \|\| use_crypto) && ! is_pure_perl` |
 
 ---
 
@@ -145,9 +148,11 @@ flowchart TD
 ## 7. Step-by-Step Packaging & Verification Examples
 
 ```bash
-# Scaffold a new module spec
+# One-time host prerequisite (once per build host):
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+
+# Scaffold a new module spec (shared helpers load via %{_xg_tpl_src}/)
 cp /usr/src/packages/TEMPLATE/SPECS/pkg-perl-template-xg.spec SPECS/perl-My-Mod-xg.spec
-cp /usr/src/packages/TEMPLATE/SOURCES/perl-common.inc SOURCES/
 
 # Build isolated package (perl-cs-My-Mod) and single perl-cs-My-Mod-*.src.rpm
 rpmbuild -ba SPECS/perl-My-Mod-xg.spec

@@ -20,10 +20,11 @@
 # Functionality & Data Flows:
 #   1. Parses --libdir, --bindir, --sbindir, repeatable --extra-dir, --remove-la,
 #      and --remove-a flags.
-#   2. Optionally deletes *.la and *.a files inside --libdir (if directory exists).
-#   3. Normalizes permissions (0755) and runs `strip --strip-unneeded` on every
-#      verified ELF shared object (`*.so*`) in --libdir (and --extra-dir) and
-#      every verified regular non-symlink ELF binary in --bindir / --sbindir.
+#   2. Optionally deletes *.la and *.a files/symlinks inside --libdir and --extra-dir.
+#   3. Verifies ELF headers via readelf -h before normalizing permissions (0755)
+#      and running `strip --strip-unneeded` on every verified ELF shared object
+#      (`*.so*`) in --libdir (and --extra-dir) and every verified regular
+#      non-symlink ELF binary in --bindir / --sbindir.
 #
 # Synopsis:
 #   pkg-isostrip.sh [--libdir <dir>] [--bindir <dir>] [--sbindir <dir>]
@@ -34,8 +35,8 @@
 #   --bindir <dir>      : Directory containing installed user binaries
 #   --sbindir <dir>     : Directory containing installed admin binaries
 #   --extra-dir <dir>   : Additional directory to scan for ELF binaries / .so files
-#   --remove-la         : Remove libtool *.la files under --libdir
-#   --remove-a          : Remove static *.a archives under --libdir
+#   --remove-la         : Remove libtool *.la files/symlinks under --libdir and --extra-dir
+#   --remove-a          : Remove static *.a archives/symlinks under --libdir and --extra-dir
 #   -h, --help          : Show usage summary and exit 0
 # ==============================================================================
 set -euo pipefail
@@ -85,14 +86,40 @@ if [ -z "${LIBDIR}" ] && [ -z "${BINDIR}" ] && [ -z "${SBINDIR}" ] && [ "${#EXTR
   exit 2
 fi
 
+# Remove libtool/static artifacts (regular files and symlinks) from a target directory
+_remove_archives() {
+  local dir="$1"
+  [ -n "${dir}" ] && [ -d "${dir}" ] || return 0
+  if [ "${REMOVE_LA}" -eq 1 ]; then
+    find "${dir}" \( -type f -o -type l \) -name '*.la' -delete
+  fi
+  if [ "${REMOVE_A}" -eq 1 ]; then
+    find "${dir}" \( -type f -o -type l \) -name '*.a' -delete
+  fi
+}
+
+# Strip an ELF file cleanly, temporarily adding u+w only if read-only
+_strip_elf_file() {
+  local f="$1"
+  local fix_mode="${2:-0}"
+  readelf -h "$f" >/dev/null 2>&1 || return 0
+  if [ "${fix_mode}" -eq 1 ]; then
+    chmod 0755 "$f"
+  elif [ ! -w "$f" ]; then
+    chmod u+w "$f"
+    strip --strip-unneeded "$f"
+    chmod u-w "$f"
+    return 0
+  fi
+  strip --strip-unneeded "$f"
+}
+
 # Strip regular non-symlink ELF executables in a binary directory while preserving scripts
 _strip_bin_dir() {
   local dir="$1"
   [ -n "${dir}" ] && [ -d "${dir}" ] || return 0
   find "${dir}" -maxdepth 1 -type f -print0 | while IFS= read -r -d '' _f; do
-    if readelf -h "$_f" >/dev/null 2>&1; then
-      strip --strip-unneeded "$_f"
-    fi
+    _strip_elf_file "$_f" 0
   done
 }
 
@@ -100,17 +127,9 @@ _strip_bin_dir() {
 # 2. Optional Archive Cleanup & ELF Stripping
 # ------------------------------------------------------------------------------
 if [ -n "${LIBDIR}" ] && [ -d "${LIBDIR}" ]; then
-  if [ "${REMOVE_LA}" -eq 1 ]; then
-    find "${LIBDIR}" -type f -name '*.la' -delete
-  fi
-  if [ "${REMOVE_A}" -eq 1 ]; then
-    find "${LIBDIR}" -type f -name '*.a' -delete
-  fi
+  _remove_archives "${LIBDIR}"
   find "${LIBDIR}" -type f -name '*.so*' -print0 | while IFS= read -r -d '' _so; do
-    chmod 0755 "$_so"
-    if readelf -h "$_so" >/dev/null 2>&1; then
-      strip --strip-unneeded "$_so"
-    fi
+    _strip_elf_file "$_so" 1
   done
 fi
 
@@ -119,9 +138,8 @@ _strip_bin_dir "${SBINDIR}"
 
 for _edir in "${EXTRA_DIRS[@]}"; do
   [ -n "${_edir}" ] && [ -d "${_edir}" ] || continue
+  _remove_archives "${_edir}"
   find "${_edir}" -type f -print0 | while IFS= read -r -d '' _ef; do
-    if readelf -h "$_ef" >/dev/null 2>&1; then
-      strip --strip-unneeded "$_ef"
-    fi
+    _strip_elf_file "$_ef" 0
   done
 done

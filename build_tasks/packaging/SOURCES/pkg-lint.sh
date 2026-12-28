@@ -10,8 +10,8 @@
 #
 # Core Components:
 #   - Check helpers (`fail`, `warn`, `check_rpmspec`) with clean mktemp trap.
-#   - Stage [1/4]: bash -n, +x mode, and shellcheck on TEMPLATE/SOURCES and TOPDIR/SOURCES.
-#   - Stage [2/4]: Byte-for-byte sync check (cmp -s) of shared helpers/includes.
+#   - Stage [1/4]: bash -n, +x mode, and shellcheck on TEMPLATE/SOURCES (incl. bootstrap/) and TOPDIR/SOURCES.
+#   - Stage [2/4]: Verify TOPDIR/SOURCES has no obsolete copies of TEMPLATE helpers and check /etc/rpm/macros.cs-template.
 #   - Stage [3/4-3d]: rpmspec -P across live specs + Go, Rust & C isolation smoke specs.
 #   - Stage [4/4]: rpmlint on specs, lintian on STAGING/*.deb, optional --go-dir/--rust-dir/--scan.
 #
@@ -46,8 +46,8 @@ usage() {
 Usage: $(basename "$0") [--topdir <path>] [--strict] [--go-dir <path>] [--rust-dir <path>] [--deb <file.deb>] [--scan <path>] [specfile ...]
 
 Validates:
-  1. Bash syntax (bash -n), +x mode, and shellcheck (when installed) on helper scripts in TEMPLATE/SOURCES and TOPDIR/SOURCES.
-  2. File synchronization (cmp -s) of shared helpers/includes between TEMPLATE and TOPDIR.
+  1. Bash syntax (bash -n), +x mode, and shellcheck (when installed) on helper scripts in TEMPLATE/SOURCES (incl. bootstrap/) and TOPDIR/SOURCES.
+  2. Verify TOPDIR/SOURCES has no obsolete copies of TEMPLATE helpers and verify /etc/rpm/macros.cs-template host prerequisite.
   3. RPM macro expansion (rpmspec -P) on concrete specs and pkg-make.sh rendered templates.
   4. Package lint checks via rpmlint (when installed) and Debian package checks via lintian (--deb or STAGING/*.deb, when installed).
   5. Go module lint/security checks (--go-dir, repeatable: go vet, gofumpt, golangci-lint, staticcheck, gosec, govulncheck).
@@ -57,14 +57,21 @@ EOF
   exit 0
 }
 
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --topdir) TOPDIR="$2"; shift 2 ;;
+    --topdir) _require_arg "$1" "$#"; TOPDIR="$2"; shift 2 ;;
     --strict) STRICT=1; shift ;;
-    --go-dir) GO_DIRS+=("$2"); shift 2 ;;
-    --rust-dir) RUST_DIRS+=("$2"); shift 2 ;;
-    --deb) DEB_FILES+=("$2"); shift 2 ;;
-    --scan) SCAN_PATHS+=("$2"); shift 2 ;;
+    --go-dir) _require_arg "$1" "$#"; GO_DIRS+=("$2"); shift 2 ;;
+    --rust-dir) _require_arg "$1" "$#"; RUST_DIRS+=("$2"); shift 2 ;;
+    --deb) _require_arg "$1" "$#"; DEB_FILES+=("$2"); shift 2 ;;
+    --scan) _require_arg "$1" "$#"; SCAN_PATHS+=("$2"); shift 2 ;;
     -h|--help) usage ;;
     -*)
       echo "ERROR: Unknown option '$1'" >&2
@@ -108,8 +115,8 @@ check_rpmspec() {
       continue
     fi
     for sec in prep build install check clean; do
-      sec_script="$(awk -v s="%${sec}" '
-        $0 == s { in_sec=1; next }
+      sec_script="$(awk -v s="^%${sec}([[:space:]]|\$)" '
+        $0 ~ s { in_sec=1; next }
         /^%(prep|build|install|check|clean|files|pre|post|preun|postun|changelog|description|package)([[:space:]]|$)/ { in_sec=0 }
         in_sec { print }
       ' <<< "$expanded")"
@@ -125,7 +132,7 @@ check_rpmspec() {
 # ------------------------------------------------------------------------------
 
 echo "==> [1/4] Checking shell script syntax (bash -n / shellcheck)..."
-for dir in "${TEMPLATE_ROOT}/SOURCES" "${TOPDIR}/SOURCES"; do
+for dir in "${TEMPLATE_ROOT}/SOURCES" "${TEMPLATE_ROOT}/SOURCES/bootstrap" "${TOPDIR}/SOURCES"; do
   [ -d "$dir" ] || continue
   for sh in "$dir"/*.sh; do
     [ -e "$sh" ] || continue
@@ -144,12 +151,17 @@ for dir in "${TEMPLATE_ROOT}/SOURCES" "${TOPDIR}/SOURCES"; do
 done
 
 # ------------------------------------------------------------------------------
-# 4. Stage [2/4]: TEMPLATE <-> TOPDIR Synchronization Check
+# 4. Stage [2/4]: Ensure No Obsolete Template Copies Exist in TOPDIR/SOURCES
 # ------------------------------------------------------------------------------
-echo "==> [2/4] Checking TEMPLATE <-> ${TOPDIR}/SOURCES synchronization..."
+echo "==> [2/4] Checking ${TOPDIR}/SOURCES has no obsolete copies of TEMPLATE helpers..."
 SHARED_FILES=(
   "pkg-common.inc"
   "iso-common.inc"
+  "crypto-common.inc"
+  "php-common.inc"
+  "perl-common.inc"
+  "python-common.inc"
+  "macros-cs.inc"
   "go-toolchain.inc"
   "rust-toolchain.inc"
   "pkg-deb.sh"
@@ -157,22 +169,37 @@ SHARED_FILES=(
   "pkg-apxs.sh"
   "pkg-isostrip.sh"
   "pkg-checkiso.sh"
+  "pkg-pybuild.sh"
+  "pkg-pydeps.py"
+  "pkg-pymatrix.sh"
+  "pkg-pyverify.sh"
   "zig-musl.sh"
   "pkg-make.sh"
+  "pkg-lint.sh"
   "pkg-fetch-src.sh"
 )
 for f in "${SHARED_FILES[@]}"; do
   tmpl="${TEMPLATE_ROOT}/SOURCES/${f}"
   live="${TOPDIR}/SOURCES/${f}"
   [ -f "$tmpl" ] || { fail "Missing template helper: $tmpl"; continue; }
-  if [ -f "$live" ]; then
-    if ! cmp -s "$tmpl" "$live"; then
-      fail "Out of sync: $live differs from $tmpl"
-    fi
-  else
-    echo "    (skipped optional absent live helper: $live)"
+  if [ -e "$live" ]; then
+    fail "Obsolete template copy present (should load from ${TEMPLATE_ROOT}/SOURCES): $live"
   fi
 done
+
+_boot_src="${TEMPLATE_ROOT}/SOURCES/bootstrap/macros.cs-template"
+_boot_dst="/etc/rpm/macros.cs-template"
+if [ ! -f "$_boot_dst" ]; then
+  warn "Host macro prerequisite missing: $_boot_dst (run ${TEMPLATE_ROOT}/SOURCES/bootstrap/install.sh)"
+elif [ -f "$_boot_src" ] && ! cmp -s "$_boot_src" "$_boot_dst"; then
+  warn "Host macro file $_boot_dst differs from $_boot_src"
+fi
+if command -v rpm >/dev/null 2>&1; then
+  _eval_tpl_src="$(rpm --eval '%{_xg_tpl_src}' 2>/dev/null || true)"
+  if [ -z "$_eval_tpl_src" ] || [ ! -d "$_eval_tpl_src" ]; then
+    warn "%{_xg_tpl_src} did not resolve to an existing directory (got '${_eval_tpl_src}')"
+  fi
+fi
 
 if [ ${#SPECS[@]} -eq 0 ]; then
   for s in "${TOPDIR}/SPECS"/*.spec; do
@@ -201,33 +228,36 @@ trap cleanup_tmp_render EXIT
 mkdir -p "${TMP_RENDER}/SPECS" "${TMP_RENDER}/SOURCES"
 if command -v go >/dev/null 2>&1; then
   echo "==> [3b/4] Smoke-testing pkg-make.sh rendering + rpmspec -P (Go pure + daemon + completions + exclude)..."
-  if RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
+  if _pm_out="$(RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
       --platform go --name lintgo --version 1.0.0 --git-hash abc1234 --daemon \
       --bin-name lintgobin --license-file COPYING --completion-cmd completion \
-      --exclude windows --repo-url https://github.com/example/lintgo --deb-section net >/dev/null 2>&1; then
+      --exclude windows --repo-url https://github.com/example/lintgo --deb-section net 2>&1)"; then
     check_rpmspec "${TMP_RENDER}/SPECS/lintgo-xg.spec" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
   else
+    echo "${_pm_out}" >&2
     fail "pkg-make.sh failed rendering Go daemon test spec"
   fi
 fi
 if command -v zig >/dev/null 2>&1 || [ -x /var/opt/zig/zig ] || [ -x /u01/zig/zig ] || [ -x /usr/local/bin/zig ] || [ -x /opt/zig/zig ]; then
   if command -v go >/dev/null 2>&1; then
     echo "==> [3b2/4] Smoke-testing pkg-make.sh rendering + rpmspec -P (Go CGO + SQLite)..."
-    if RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
+    if _pm_out="$(RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
         --platform go --name lintgocgo --version 1.0.0 --git-hash abc1234 \
-        --cgo --sqlite --exclude deb --repo-url https://github.com/example/lintgocgo >/dev/null 2>&1; then
+        --cgo --sqlite --exclude deb --repo-url https://github.com/example/lintgocgo 2>&1)"; then
       check_rpmspec "${TMP_RENDER}/SPECS/lintgocgo-xg.spec" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
     else
+      echo "${_pm_out}" >&2
       fail "pkg-make.sh failed rendering Go CGO+SQLite test spec"
     fi
   fi
   if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
     echo "==> [3c/4] Smoke-testing pkg-make.sh rendering + rpmspec -P (Rust CLI)..."
-    if RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
+    if _pm_out="$(RPM_TOPDIR="$TMP_RENDER" bash "${TEMPLATE_ROOT}/SOURCES/pkg-make.sh" \
         --platform rust --name lintrs --version 1.0.0 --git-hash abc1234 --sqlite \
-        --completion-cmd "completions" --repo-url https://github.com/example/lintrs >/dev/null 2>&1; then
+        --completion-cmd "completions" --repo-url https://github.com/example/lintrs 2>&1)"; then
       check_rpmspec "${TMP_RENDER}/SPECS/lintrs-xg.spec" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
     else
+      echo "${_pm_out}" >&2
       fail "pkg-make.sh failed rendering Rust test spec"
     fi
   fi
@@ -237,17 +267,14 @@ fi
 
 C_ISO_TMPL="${TEMPLATE_ROOT}/SPECS/pkg-c-isolation-template-xg.spec"
 if [ -f "$C_ISO_TMPL" ]; then
-  if [ -f /etc/rpm/includes/macros-cs.inc ]; then
+  if [ -f "${TEMPLATE_ROOT}/SOURCES/macros-cs.inc" ]; then
     echo "==> [3d/4] Smoke-testing pkg-c-isolation-template-xg.spec (library + dependent-libs binary)..."
-    cp -af "${TEMPLATE_ROOT}/SOURCES/iso-common.inc" "${TMP_RENDER}/SOURCES/iso-common.inc"
-    cp -af "${TEMPLATE_ROOT}/SOURCES/pkg-isostrip.sh" "${TMP_RENDER}/SOURCES/pkg-isostrip.sh"
-    cp -af "${TEMPLATE_ROOT}/SOURCES/pkg-checkiso.sh" "${TMP_RENDER}/SOURCES/pkg-checkiso.sh"
     C_ISO_LIB="${TMP_RENDER}/SPECS/lintcisolib-xg.spec"
     C_ISO_BIN="${TMP_RENDER}/SPECS/lintcisobin-xg.spec"
     sed \
-      -e 's/^%global has_bins        1/%global has_bins        0/' \
-      -e 's/^%global has_mans        1/%global has_mans        0/' \
-      -e 's/^%global use_bsymbolic   0/%global use_bsymbolic   1/' \
+      -e 's|^%{!?has_bins:%global has_bins               1}|%{!?has_bins:%global has_bins               0}|' \
+      -e 's|^%{!?has_mans:%global has_mans               1}|%{!?has_mans:%global has_mans               0}|' \
+      -e 's|^%{!?use_bsymbolic:%global use_bsymbolic     0}|%{!?use_bsymbolic:%global use_bsymbolic     1}|' \
       -e 's/<name>/lintcisolib/g' \
       -e 's/<version>/1.0.0/g' \
       -e 's/<release_num>/10/g' \
@@ -256,21 +283,21 @@ if [ -f "$C_ISO_TMPL" ]; then
       -e 's/<license>/MIT/g' \
       -e 's|<url>|https://example.org/lintcisolib|g' \
       -e 's/<libsoname_regex>/%{nil}/g' \
-      -e 's/<libdep1>/%{nil}/g' \
-      -e 's/<libpkg1>/%{nil}/g' \
-      -e 's/<libdep2>/%{nil}/g' \
-      -e 's/<libpkg2>/%{nil}/g' \
       -e 's/<changelog_date>/Tue Dec 01 2026/g' \
       -e 's/<maintainer>/Test Maintainer <test@example.org>/g' \
       "$C_ISO_TMPL" > "$C_ISO_LIB"
     check_rpmspec "$C_ISO_LIB" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
     sed \
-      -e 's/^%global is_library      1/%global is_library      0/' \
-      -e 's/^%global use_iso_deps    0/%global use_iso_deps    1/' \
-      -e 's/^# %%define with_symlink 1/%define with_symlink 1/' \
-      -e 's/^%global with_static     0/%global with_static     1/' \
-      -e 's/^%global with_docs       0/%global with_docs       1/' \
-      -e 's/^%global with_tests      0/%global with_tests      1/' \
+      -e 's|^%{!?is_library:%global is_library           1}|%{!?is_library:%global is_library           0}|' \
+      -e 's|^%{!?use_iso_deps:%global use_iso_deps       0}|%{!?use_iso_deps:%global use_iso_deps       1}|' \
+      -e 's|^# %%define with_symlink 1|%define with_symlink 1|' \
+      -e 's|^%{!?with_static:%global with_static         0}|%{!?with_static:%global with_static         1}|' \
+      -e 's|^%{!?with_docs:%global with_docs             0}|%{!?with_docs:%global with_docs             1}|' \
+      -e 's|^%{!?with_tests:%global with_tests           0}|%{!?with_tests:%global with_tests           1}|' \
+      -e 's|^%global libdep1         %{nil}|%global libdep1         sqlite|' \
+      -e 's|^%global libpkg1         %{nil}|%global libpkg1         sqlite3|' \
+      -e 's|^%global libdep2         %{nil}|%global libdep2         openssl|' \
+      -e 's|^%global libpkg2         %{nil}|%global libpkg2         openssl|' \
       -e 's/<name>/lintcisobin/g' \
       -e 's/<version>/1.0.0/g' \
       -e 's/<release_num>/10/g' \
@@ -279,16 +306,12 @@ if [ -f "$C_ISO_TMPL" ]; then
       -e 's/<license>/MIT/g' \
       -e 's|<url>|https://example.org/lintcisobin|g' \
       -e 's/<libsoname_regex>/libsqlite3.*|libssl.*|libcrypto.*/g' \
-      -e 's/<libdep1>/sqlite/g' \
-      -e 's/<libpkg1>/sqlite3/g' \
-      -e 's/<libdep2>/openssl/g' \
-      -e 's/<libpkg2>/openssl/g' \
       -e 's/<changelog_date>/Tue Dec 01 2026/g' \
       -e 's/<maintainer>/Test Maintainer <test@example.org>/g' \
       "$C_ISO_TMPL" > "$C_ISO_BIN"
     check_rpmspec "$C_ISO_BIN" "$TMP_RENDER" "${TMP_RENDER}/SOURCES"
   else
-    echo "    (/etc/rpm/includes/macros-cs.inc not present; skipped C isolation template smoke test)"
+    echo "    (${TEMPLATE_ROOT}/SOURCES/macros-cs.inc not present; skipped C isolation template smoke test)"
   fi
 fi
 
@@ -322,6 +345,7 @@ if [ ${#RUST_DIRS[@]} -gt 0 ]; then
       continue
     fi
     echo "    -> ${rust_dir}"
+    set +e
     (
       cd "$rust_dir" || exit 1
       if cargo fmt --version >/dev/null 2>&1; then
@@ -331,6 +355,7 @@ if [ ${#RUST_DIRS[@]} -gt 0 ]; then
       fi
     )
     rc=$?
+    set -e
     if [ "$rc" -eq 10 ]; then
       fail "cargo fmt --check failed in ${rust_dir}"
     elif [ "$rc" -ne 0 ]; then

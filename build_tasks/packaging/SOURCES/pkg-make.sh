@@ -6,23 +6,24 @@
 #
 # Objectives:
 #   Generate ready-to-build <topdir>/SPECS/<name>-xg.spec files, canonical
-#   -src.zip source archives, synced toolchain helpers, and systemd daemon files
-#   from master TEMPLATE/ templates with zero manual boilerplate.
+#   -src.zip source archives, and systemd daemon files from master TEMPLATE/
+#   templates with zero manual boilerplate (shared helpers load directly from
+#   TEMPLATE/SOURCES via %{_xg_tpl_src}).
 #
 # Core Components:
 #   - Section 1 (CLI Parser)         : Collects platform, metadata, CGO/SQLite, exclusion & daemon options.
-#   - Section 2 (Validation)         : Normalizes platform, --exclude targets, goipath, git hash & Debian deps.
+#   - Section 2 (Validation)         : Normalizes & validates platform, names, paths, --exclude targets, goipath & git hash.
 #   - Section 3 (Source Repackaging) : Repackages arbitrary source tarballs/zips into canonical `<name>-main/` zips.
-#   - Section 4 (Helper Sync)        : Copies required *.inc/*.sh helpers into TOPDIR/SOURCES/ via sync_helper().
+#   - Section 4 (Daemon Setup)       : Shared helpers load directly from TEMPLATE/SOURCES/; sets daemon output paths.
 #   - Section 5 (Python Renderer)    : Substitutes template placeholders, renders daemon configs & target gates.
-#   - Section 6 (rpmlint & Summary)  : Runs initial rpmlint validation and prints build instructions.
+#   - Section 6 (rpmlint & Summary)  : Runs rpmspec/rpmlint validation and prints build instructions.
 #
 # Functionality & Data Flows:
 #   1. Parses CLI flags -> validates required args and normalizes derived metadata.
 #   2. Optionally converts `--source-arch` to `<topdir>/SOURCES/<name>-<ver>-<hash>-src.zip`.
-#   3. Syncs shared helpers -> exports normalized PKG_* env vars -> inline Python renders
-#      TEMPLATE/SPECS/pkg-<platform>-template-xg.spec and template.{service,sysusers.conf,tmpfiles.conf,env}.
-#   4. Validates generated spec with `rpmlint` and outputs ready-to-run `rpmbuild` commands.
+#   3. Exports normalized PKG_* env vars -> inline Python renders TEMPLATE/SPECS/pkg-<platform>-template-xg.spec
+#      and template.{service,sysusers.conf,tmpfiles.conf,env}.
+#   4. Validates generated spec with `rpmspec` / `rpmlint` and outputs ready-to-run `rpmbuild` commands.
 #
 # Synopsis:
 #   pkg-make.sh --platform <rust|go|python> --name <pkg> --version <ver> [options]
@@ -94,6 +95,7 @@ RELEASE="1"
 REPO_URL=""
 SOURCE_ARCH=""
 SUMMARY=""
+SUMMARY_SET=0
 DESC=""
 LICENSE="Apache-2.0"
 GROUP="Applications/System"
@@ -141,6 +143,7 @@ SOURCE_BASENAME=""
 
 # Show detailed CLI help message and exit non-zero
 usage() {
+  local rc="${1:-1}"
   cat << EOF
 Usage: $(basename "$0") --platform <rust|go|python> --name <package> --version <version> [options]
 
@@ -207,7 +210,14 @@ Python Specific Options:
 Help:
   -h, --help                  Show this help message
 EOF
-  exit 1
+  exit "$rc"
+}
+
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -215,63 +225,20 @@ EOF
 # ------------------------------------------------------------------------------
 while [ $# -gt 0 ]; do
   case "$1" in
-    --platform)
-      PLATFORM="$2"
-      shift 2
-      ;;
-    --name)
-      NAME="$2"
-      shift 2
-      ;;
-    --version)
-      VERSION="$2"
-      shift 2
-      ;;
-    --release)
-      RELEASE="$2"
-      shift 2
-      ;;
-    --repo-url)
-      REPO_URL="$2"
-      shift 2
-      ;;
-    --source-arch)
-      SOURCE_ARCH="$2"
-      shift 2
-      ;;
-    --git-hash)
-      GIT_HASH="$2"
-      shift 2
-      ;;
-    --summary)
-      SUMMARY="$2"
-      shift 2
-      ;;
-    --description)
-      DESC="$2"
-      shift 2
-      ;;
-    --license)
-      LICENSE="$2"
-      shift 2
-      ;;
-    --group)
-      GROUP="$2"
-      GROUP_SET=1
-      shift 2
-      ;;
-    --deb-depends)
-      DEB_DEPENDS="$2"
-      shift 2
-      ;;
-    --deb-section)
-      DEB_SECTION="$2"
-      shift 2
-      ;;
-    --check-version)
-      CHECK_VERSION="$2"
-      shift 2
-      ;;
+    --platform) _require_arg "$1" "$#"; PLATFORM="$2"; shift 2 ;;
+    --name) _require_arg "$1" "$#"; NAME="$2"; shift 2 ;;
+    --version) _require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
+    --release) _require_arg "$1" "$#"; RELEASE="$2"; shift 2 ;;
+    --repo-url) _require_arg "$1" "$#"; REPO_URL="$2"; shift 2 ;;
+    --source-arch) _require_arg "$1" "$#"; SOURCE_ARCH="$2"; shift 2 ;;
+    --git-hash) _require_arg "$1" "$#"; GIT_HASH="$2"; shift 2 ;;
+    --summary) _require_arg "$1" "$#"; SUMMARY="$2"; SUMMARY_SET=1; shift 2 ;;
+    --description) _require_arg "$1" "$#"; DESC="$2"; shift 2 ;;
+    --license) _require_arg "$1" "$#"; LICENSE="$2"; shift 2 ;;
+    --group) _require_arg "$1" "$#"; GROUP="$2"; GROUP_SET=1; shift 2 ;;
+    --deb-depends) _require_arg "$1" "$#"; DEB_DEPENDS="$2"; shift 2 ;;
+    --deb-section) _require_arg "$1" "$#"; DEB_SECTION="$2"; shift 2 ;;
+    --check-version) _require_arg "$1" "$#"; CHECK_VERSION="$2"; shift 2 ;;
     --exclude)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
@@ -283,130 +250,49 @@ while [ $# -gt 0 ]; do
         shift
       done
       ;;
-    --daemon)
-      IS_DAEMON=1
-      shift
-      ;;
-    --cgo)
-      USE_CGO=1
-      shift
-      ;;
-    --sqlite)
-      USE_SQLITE=1
-      USE_CGO=1
-      shift
-      ;;
-    --bundled-c-lib)
-      USE_BUNDLED_C_LIB=1
-      USE_CGO=1
-      shift
-      ;;
-    --goipath)
-      GOIPATH="$2"
-      shift 2
-      ;;
-    --cmd-path)
-      CMD_PATH="$2"
-      shift 2
-      ;;
-    --tags)
-      BUILD_TAGS="$2"
-      shift 2
-      ;;
-    --features)
-      CARGO_FEATURES="$2"
-      shift 2
-      ;;
-    --pyver)
-      PYVER="$2"
-      shift 2
-      ;;
-    --py-isolated)
-      PY_ISOLATED=1
-      shift
-      ;;
-    --py-prefix)
-      PY_PREFIX="$2"
-      PY_ISOLATED=1
-      shift 2
-      ;;
-    --py-owner)
-      PY_OWNER="$2"
-      shift 2
-      ;;
-    --py-group)
-      PY_GROUP="$2"
-      shift 2
-      ;;
-    --bundled-app)
-      IS_BUNDLED_APP=1
-      shift
-      ;;
-    --allow-isolated-build)
-      ALLOW_ISOLATED_BUILD=1
-      ALLOW_ISOLATED_SET=1
-      shift
-      ;;
-    --iso-deps)
-      USE_ISO_DEPS=1
-      shift
-      ;;
-    --libdep1)
-      PY_LIBDEP1="$2"
-      USE_ISO_DEPS=1
-      shift 2
-      ;;
-    --libpkg1)
-      PY_LIBPKG1="$2"
-      USE_ISO_DEPS=1
-      shift 2
-      ;;
-    --version-flag)
-      VERSION_FLAG="$2"
-      shift 2
-      ;;
-    --version-ldflags)
-      VERSION_LDFLAGS="$2"
-      shift 2
-      ;;
-    --src-root)
-      SRC_ROOT="$2"
-      shift 2
-      ;;
-    --bin-name)
-      BIN_NAME="$2"
-      shift 2
-      ;;
-    --license-file)
-      LICENSE_FILE="$2"
-      shift 2
-      ;;
-    --completion-cmd)
-      COMPLETION_CMD="$2"
-      shift 2
-      ;;
-    --doclist)
-      DOCLIST="$2"
-      shift 2
-      ;;
+    --daemon) IS_DAEMON=1; shift ;;
+    --cgo) USE_CGO=1; shift ;;
+    --sqlite) USE_SQLITE=1; USE_CGO=1; shift ;;
+    --bundled-c-lib) USE_BUNDLED_C_LIB=1; USE_CGO=1; shift ;;
+    --goipath) _require_arg "$1" "$#"; GOIPATH="$2"; shift 2 ;;
+    --cmd-path) _require_arg "$1" "$#"; CMD_PATH="$2"; shift 2 ;;
+    --tags) _require_arg "$1" "$#"; BUILD_TAGS="$2"; shift 2 ;;
+    --features) _require_arg "$1" "$#"; CARGO_FEATURES="$2"; shift 2 ;;
+    --pyver) _require_arg "$1" "$#"; PYVER="$2"; shift 2 ;;
+    --py-isolated) PY_ISOLATED=1; shift ;;
+    --py-prefix) _require_arg "$1" "$#"; PY_PREFIX="$2"; PY_ISOLATED=1; shift 2 ;;
+    --py-owner) _require_arg "$1" "$#"; PY_OWNER="$2"; shift 2 ;;
+    --py-group) _require_arg "$1" "$#"; PY_GROUP="$2"; shift 2 ;;
+    --bundled-app) IS_BUNDLED_APP=1; shift ;;
+    --allow-isolated-build) ALLOW_ISOLATED_BUILD=1; ALLOW_ISOLATED_SET=1; shift ;;
+    --iso-deps) USE_ISO_DEPS=1; shift ;;
+    --libdep1) _require_arg "$1" "$#"; PY_LIBDEP1="$2"; USE_ISO_DEPS=1; shift 2 ;;
+    --libpkg1) _require_arg "$1" "$#"; PY_LIBPKG1="$2"; USE_ISO_DEPS=1; shift 2 ;;
+    --version-flag) _require_arg "$1" "$#"; VERSION_FLAG="$2"; shift 2 ;;
+    --version-ldflags) _require_arg "$1" "$#"; VERSION_LDFLAGS="$2"; shift 2 ;;
+    --src-root) _require_arg "$1" "$#"; SRC_ROOT="$2"; shift 2 ;;
+    --bin-name) _require_arg "$1" "$#"; BIN_NAME="$2"; shift 2 ;;
+    --license-file) _require_arg "$1" "$#"; LICENSE_FILE="$2"; shift 2 ;;
+    --completion-cmd) _require_arg "$1" "$#"; COMPLETION_CMD="$2"; shift 2 ;;
+    --doclist) _require_arg "$1" "$#"; DOCLIST="$2"; shift 2 ;;
     --buildrequires)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do BUILD_REQUIRES+=("$item"); done
+        BUILD_REQUIRES+=("$1")
         shift
       done
       ;;
     --requires)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do REQUIRES+=("$item"); done
+        REQUIRES+=("$1")
         shift
       done
       ;;
-    -h | --help) usage ;;
+    -h | --help) usage 0 ;;
     *)
       echo "ERROR: Unknown option: $1" >&2
-      usage
+      usage 1
       ;;
   esac
 done
@@ -416,8 +302,22 @@ done
 # ------------------------------------------------------------------------------
 if [ -z "$PLATFORM" ] || [ -z "$NAME" ] || [ -z "$VERSION" ]; then
   echo "ERROR: --platform, --name, and --version are required." >&2
-  usage
+  usage 1
 fi
+if [[ ! "$NAME" =~ ^[a-z0-9][a-z0-9._+-]*$ ]]; then
+  echo "ERROR: Invalid --name '${NAME}' (must match ^[a-z0-9][a-z0-9._+-]*$)." >&2
+  exit 1
+fi
+for _field_val in "version:${VERSION}" "release:${RELEASE}" "git-hash:${GIT_HASH}" "src-root:${SRC_ROOT}" "bin-name:${BIN_NAME}"; do
+  _fn="${_field_val%%:*}"
+  _fv="${_field_val#*:}"
+  case "$_fv" in
+    */*|*..*)
+      echo "ERROR: Invalid --${_fn} '${_fv}' (must not contain '/' or '..')." >&2
+      exit 1
+      ;;
+  esac
+done
 
 PLATFORM="$(echo "$PLATFORM" | tr '[:upper:]' '[:lower:]')"
 if [ "$PLATFORM" != "rust" ] && [ "$PLATFORM" != "go" ] && [ "$PLATFORM" != "python" ]; then
@@ -427,6 +327,43 @@ fi
 
 if [ "$PLATFORM" = "python" ] && [ "$GROUP_SET" -eq 0 ] && [ "$IS_DAEMON" -eq 0 ] && [ "$IS_BUNDLED_APP" -eq 0 ]; then
   GROUP="Development/Libraries"
+fi
+
+# Validate Python version requirement (strictly Python 3.13+)
+if [ "$PLATFORM" = "python" ]; then
+  if [[ ! "$PYVER" =~ ^3\.([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" -lt 13 ]; then
+    echo "ERROR: --pyver '${PYVER}' is unsupported; Python 3.13+ is required." >&2
+    exit 1
+  fi
+fi
+
+# Locate a Python 3.13+ interpreter for TEMPLATE tooling
+_find_python313() {
+  local _cand
+  for _cand in "$@"; do
+    [ -n "$_cand" ] || continue
+    if command -v "$_cand" >/dev/null 2>&1; then
+      if "$_cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)' >/dev/null 2>&1; then
+        command -v "$_cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+PYTHON_TOOL="$(_find_python313 \
+  "/opt/lib/python${PYVER//.}/bin/python${PYVER}" \
+  "python${PYVER}" \
+  python3.15 python3.14 python3.13 \
+  "/opt/lib/python315/bin/python3.15" \
+  "/opt/lib/python314/bin/python3.14" \
+  "/opt/lib/python313/bin/python3.13" \
+  "/opt/lib/python3/bin/python${PYVER}" \
+  python3 || true)"
+if [ -z "$PYTHON_TOOL" ]; then
+  echo "ERROR: Python 3.13+ interpreter is required to run $(basename "$0"), but none was found." >&2
+  exit 1
 fi
 
 for item in "${EXCLUDES[@]}"; do
@@ -550,17 +487,9 @@ if [ "$PLATFORM" = "python" ]; then
     [ -z "$DOCLIST" ] && DOCLIST="$(cd "$_insp_dir" && ls -1 README* CHANGELOG* 2>/dev/null | tr '\n' ' ' | xargs || true)"
     [ -z "$DOCLIST" ] && DOCLIST="README.md"
     if [ -x "${TEMPLATE_SOURCES_DIR}/pkg-pydeps.py" ]; then
-      _py_runner=""
-      _py_pkgver="${PYVER//./}"
-      _iso_pref="${PY_PREFIX:-/opt/lib/python${_py_pkgver}}"
-      for _cand in "${_iso_pref}/bin/python${PYVER}" "python${PYVER}" python3.13 python3.14 python3.15 "/opt/lib/python3/bin/python${PYVER}" python3; do
-        if command -v "$_cand" >/dev/null 2>&1; then
-          _py_runner="$_cand"
-          break
-        fi
-      done
-      if [ -n "$_py_runner" ]; then
-        PY_PREVIEW_JSON="$("$_py_runner" "${TEMPLATE_SOURCES_DIR}/pkg-pydeps.py" --src-dir "$_insp_dir" --pyver "$PYVER" --mode spec-preview --json || true)"
+      if ! PY_PREVIEW_JSON="$("$PYTHON_TOOL" "${TEMPLATE_SOURCES_DIR}/pkg-pydeps.py" --src-dir "$_insp_dir" --pyver "$PYVER" --mode spec-preview --json)"; then
+        echo "WARNING: pkg-pydeps.py failed analyzing '${_insp_dir}'; proceeding with manual Python defaults" >&2
+        PY_PREVIEW_JSON=""
       fi
     fi
     cleanup_tmp_src
@@ -605,53 +534,9 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 4. Sync Shared Helpers & Optional Daemon Scaffolding Setup
+# 4. Optional Daemon Scaffolding Setup (Shared helpers load from TEMPLATE/SOURCES)
 # ------------------------------------------------------------------------------
 mkdir -p "${SPECS_DIR}" "${SOURCES_DIR}"
-
-# Copy a shared helper from TEMPLATE/SOURCES into TOPDIR/SOURCES if distinct
-sync_helper() {
-  local fname="$1"
-  local src_file=""
-  if [ -f "${TEMPLATE_SOURCES_DIR}/${fname}" ]; then
-    src_file="${TEMPLATE_SOURCES_DIR}/${fname}"
-  fi
-  if [ -n "$src_file" ] && [ "$src_file" != "${SOURCES_DIR}/${fname}" ]; then
-    cp -af "$src_file" "${SOURCES_DIR}/${fname}"
-  fi
-}
-
-if [ "$PLATFORM" = "python" ]; then
-  sync_helper "python-common.inc"
-  sync_helper "pkg-pydeps.py"
-  sync_helper "pkg-pybuild.sh"
-  sync_helper "pkg-pyverify.sh"
-  sync_helper "pkg-pymatrix.sh"
-  if [ "$USE_ISO_DEPS" -eq 1 ] || [ "$PY_ISOLATED" -eq 1 ]; then
-    sync_helper "iso-common.inc"
-    sync_helper "pkg-isostrip.sh"
-    sync_helper "pkg-checkiso.sh"
-  fi
-else
-  sync_helper "pkg-common.inc"
-  sync_helper "iso-common.inc"
-  sync_helper "pkg-verify.sh"
-  sync_helper "pkg-apxs.sh"
-  sync_helper "pkg-isostrip.sh"
-  sync_helper "pkg-checkiso.sh"
-  if [ "$PLATFORM" = "rust" ]; then
-    sync_helper "rust-toolchain.inc"
-    sync_helper "zig-musl.sh"
-  else
-    sync_helper "go-toolchain.inc"
-    if [ "$USE_CGO" -eq 1 ] || [ -f "${SOURCES_DIR}/zig-musl.sh" ]; then
-      sync_helper "zig-musl.sh"
-    fi
-  fi
-  if [[ ! " ${EXCLUDES[*]} " =~ " deb " ]] && [[ ! " ${EXCLUDES[*]} " =~ " debian " ]]; then
-    sync_helper "pkg-deb.sh"
-  fi
-fi
 
 if [ "$IS_DAEMON" -eq 1 ]; then
   SVC_OUT="${SOURCES_DIR}/${NAME}.service"
@@ -713,8 +598,10 @@ export PKG_USE_CGO="${USE_CGO}"
 export PKG_USE_SQLITE="${USE_SQLITE}"
 export PKG_USE_BUNDLED_C_LIB="${USE_BUNDLED_C_LIB}"
 export PKG_IS_DAEMON="${IS_DAEMON}"
-export PKG_EXTRA_BUILD_REQUIRES="${BUILD_REQUIRES[*]}"
-export PKG_EXTRA_REQUIRES="${REQUIRES[*]}"
+PKG_EXTRA_BUILD_REQUIRES="$(printf '%s\n' "${BUILD_REQUIRES[@]}")"
+PKG_EXTRA_REQUIRES="$(printf '%s\n' "${REQUIRES[@]}")"
+export PKG_EXTRA_BUILD_REQUIRES PKG_EXTRA_REQUIRES
+export PKG_SUMMARY_SET="${SUMMARY_SET}"
 export PKG_DEB_DEPENDS="${DEB_DEPENDS}"
 export PKG_EXCLUDES="${EXCLUDES[*]}"
 export PKG_PYVER="${PYVER}"
@@ -731,7 +618,7 @@ export PKG_PY_LIBPKG1="${PY_LIBPKG1}"
 export PKG_SOURCE_BASENAME="${SOURCE_BASENAME}"
 export PKG_PY_PREVIEW_JSON="${PY_PREVIEW_JSON}"
 
-python3 << 'PYEOF'
+"$PYTHON_TOOL" << 'PYEOF'
 import json, os, re, sys
 
 template_file = os.environ["PKG_TEMPLATE_FILE"]
@@ -764,14 +651,15 @@ use_cgo       = os.environ["PKG_USE_CGO"]
 use_sqlite    = os.environ["PKG_USE_SQLITE"]
 use_clib      = os.environ["PKG_USE_BUNDLED_C_LIB"]
 is_daemon     = int(os.environ["PKG_IS_DAEMON"])
-b_reqs        = os.environ["PKG_EXTRA_BUILD_REQUIRES"].split()
-reqs          = os.environ["PKG_EXTRA_REQUIRES"].split()
+summary_set   = os.environ.get("PKG_SUMMARY_SET", "0") == "1"
+b_reqs        = [ln for ln in os.environ.get("PKG_EXTRA_BUILD_REQUIRES", "").splitlines() if ln.strip()]
+reqs          = [ln for ln in os.environ.get("PKG_EXTRA_REQUIRES", "").splitlines() if ln.strip()]
 deb_depends   = os.environ["PKG_DEB_DEPENDS"]
 raw_excludes  = os.environ.get("PKG_EXCLUDES", "").split()
 
 # Read maintainer from pkg-common.inc if present
 maintainer = "Mis Center <support@criticalsys.net>"
-common_inc = os.path.join(os.environ["PKG_SOURCES_DIR"], "pkg-common.inc")
+common_inc = os.path.join(os.environ["PKG_TEMPLATE_SOURCES_DIR"], "pkg-common.inc")
 if os.path.exists(common_inc):
     with open(common_inc, "r") as cf:
         m = re.search(r"^%global\s+maintainer\s+(.+)$", cf.read(), re.MULTILINE)
@@ -825,7 +713,7 @@ py_preview_raw = os.environ.get("PKG_PY_PREVIEW_JSON", "").strip()
 py_preview = json.loads(py_preview_raw) if (platform == "python" and py_preview_raw) else {}
 
 if platform == "python" and py_preview:
-    if (not summary or summary.startswith("Python ")) and py_preview.get("summary"):
+    if (not summary_set) and py_preview.get("summary"):
         summary = py_preview["summary"]
     if license_str == "Apache-2.0" and py_preview.get("license"):
         license_str = py_preview["license"]
@@ -892,7 +780,7 @@ content = must_sub(
 if platform == "rust":
     feat_repl = f"--features \"{cargo_feat}\"" if cargo_feat else "%{nil}"
     content = content.replace("<cargo_features>", feat_repl)
-    content = must_sub(r"%global use_sqlite\s+\d+", f"%global use_sqlite         {use_sqlite}", content, "use_sqlite")
+    content = must_sub(r"(?:%\{\!\?use_sqlite:)?%global use_sqlite\s+\d+\}?", f"%{{!?use_sqlite:%global use_sqlite         {use_sqlite}}}", content, "use_sqlite")
 elif platform == "python":
     pyver_cfg = os.environ.get("PKG_PYVER", "3.13")
     py_iso = os.environ.get("PKG_PY_ISOLATED", "0")
@@ -925,8 +813,8 @@ elif platform == "python":
         content = must_sub(r"%bcond_with\s+isolated\b", "%bcond_without  isolated", content, "isolated")
     content = must_sub(r"(?:%\{\!\?py_owner:)?%global py_owner\s+\S+\}?", f"%{{!?py_owner:%global py_owner             {py_own}}}", content, "py_owner")
     content = must_sub(r"(?:%\{\!\?py_group:)?%global py_group\s+\S+\}?", f"%{{!?py_group:%global py_group             {py_grp}}}", content, "py_group")
-    content = must_sub(r"%global is_bundled_app\s+\d+", f"%global is_bundled_app       {py_bundled}", content, "is_bundled_app")
-    content = must_sub(r"%global use_iso_deps\s+\d+", f"%global use_iso_deps         {py_iso_deps}", content, "use_iso_deps")
+    content = must_sub(r"(?:%\{\!\?is_bundled_app:)?%global is_bundled_app\s+\d+\}?", f"%{{!?is_bundled_app:%global is_bundled_app       {py_bundled}}}", content, "is_bundled_app")
+    content = must_sub(r"(?:%\{\!\?use_iso_deps:)?%global use_iso_deps\s+\d+\}?", f"%{{!?use_iso_deps:%global use_iso_deps         {py_iso_deps}}}", content, "use_iso_deps")
     if pyver_cfg != "3.13":
         content = must_sub(
             r"(%\{!\?py_owner:[^\n]+\n)",
@@ -958,9 +846,9 @@ else:
     content = content.replace("<cmd_path>", cmd_path)
     content = content.replace("<build_tags>", build_tags if build_tags else "%{nil}")
     content = content.replace("<version_ldflags>", ver_ldflags if ver_ldflags else "%{nil}")
-    content = must_sub(r"%global use_cgo\s+\d+", f"%global use_cgo            {use_cgo}", content, "use_cgo")
-    content = must_sub(r"%global use_sqlite\s+\d+", f"%global use_sqlite         {use_sqlite}", content, "use_sqlite")
-    content = must_sub(r"%global use_bundled_c_lib\s+\d+", f"%global use_bundled_c_lib  {use_clib}", content, "use_bundled_c_lib")
+    content = must_sub(r"(?:%\{\!\?use_cgo:)?%global use_cgo\s+\d+\}?", f"%{{!?use_cgo:%global use_cgo            {use_cgo}}}", content, "use_cgo")
+    content = must_sub(r"(?:%\{\!\?use_sqlite:)?%global use_sqlite\s+\d+\}?", f"%{{!?use_sqlite:%global use_sqlite         {use_sqlite}}}", content, "use_sqlite")
+    content = must_sub(r"(?:%\{\!\?use_bundled_c_lib:)?%global use_bundled_c_lib\s+\d+\}?", f"%{{!?use_bundled_c_lib:%global use_bundled_c_lib  {use_clib}}}", content, "use_bundled_c_lib")
 
 # Inject extra BuildRequires / Requires
 extra_deps = []
@@ -998,8 +886,8 @@ if is_daemon == 1:
         f.write(svc_txt)
     os.chmod(svc_out, 0o644)
 
-    # Render template.sysusers.conf (sanitize quotes inside GECOS)
-    gecos_summary = summary.replace('"', "'")
+    # Render template.sysusers.conf (sanitize newlines and quotes inside GECOS)
+    gecos_summary = re.sub(r"[\r\n]+", " ", summary).replace('"', "'")
     with open(find_tmpl("template.sysusers.conf"), "r") as f:
         sys_txt = f.read()
     sys_txt = sys_txt.replace("<name>", name).replace("<summary_description>", gecos_summary).replace("<description_of_daemon>", gecos_summary)
@@ -1028,20 +916,20 @@ if is_daemon == 1:
     os.chmod(env_out, 0o644)
 
     # Activate daemon toggle in specfile
-    content = must_sub(r"%global is_daemon\s+\d+", "%global is_daemon          1", content, "is_daemon")
+    content = must_sub(r"(?:%\{\!\?is_daemon:)?%global is_daemon\s+\d+\}?", "%{!?is_daemon:%global is_daemon          1}", content, "is_daemon")
 
 # ------------------------------------------------------------------------------
 # Handle Packaging Exclusions (--exclude windows,deb,rpm,archive) for Go / Rust
 # ------------------------------------------------------------------------------
 if platform != "python":
     if "windows" in excludes:
-        content = must_sub(r"%global enable_windows\s+\d+", "%global enable_windows     0", content, "enable_windows")
+        content = must_sub(r"(?:%\{\!\?enable_windows:)?%global enable_windows\s+\d+\}?", "%{!?enable_windows:%global enable_windows     0}", content, "enable_windows")
 
     if "deb" in excludes:
-        content = must_sub(r"%global enable_deb\s+\d+", "%global enable_deb         0", content, "enable_deb")
+        content = must_sub(r"(?:%\{\!\?enable_deb:)?%global enable_deb\s+\d+\}?", "%{!?enable_deb:%global enable_deb         0}", content, "enable_deb")
 
     if "archive" in excludes:
-        content = must_sub(r"%global enable_archive\s+\d+", "%global enable_archive     0", content, "enable_archive")
+        content = must_sub(r"(?:%\{\!\?enable_archive:)?%global enable_archive\s+\d+\}?", "%{!?enable_archive:%global enable_archive     0}", content, "enable_archive")
 
     if "rpm" in excludes:
         if "%bcond_without rpm\n" not in content:

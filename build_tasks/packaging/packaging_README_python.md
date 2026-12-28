@@ -73,7 +73,7 @@ Maintaining enterprise Python RPMs across modern Python releases (`3.13`, `3.14`
 This framework solves all four through a **DRY, hermetic, template-driven Python RPM stack** built around:
 
 1. **Unified Shared Macros ([`python-common.inc`](./SOURCES/python-common.inc))**:
-   Single `%include %{_sourcedir}/python-common.inc` engine calculating `pyver`, `py_prefix`, `python3_sitelib`/`sitearch`, `QA_RPATHS`, `BuildRequires`, `%generate_buildrequires`, `%py_pep517_build`, `%py_pep517_install`, and systemd daemon lifecycle macros from declarative toggles.
+   Single `%include %{_xg_tpl_src}/python-common.inc` engine calculating `pyver`, `py_prefix`, `python3_sitelib`/`sitearch`, `QA_RPATHS`, `BuildRequires`, `%generate_buildrequires`, `%py_pep517_build`, `%py_pep517_install`, and systemd daemon lifecycle macros from declarative toggles. (Requires the one-time host bootstrap: `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh`.)
 2. **Dual Runtime & Deployment Topologies (Non-Isolated, Isolated, Bundled)**:
    - **Shared `/usr` (`pythonXXX-<pkg>`)**: Installs into `/usr/lib*/pythonX.Y/site-packages` cleanly alongside other Python versions (`--define "pyver 3.14"`).
    - **Isolated `/opt/lib/pythonXXX` (`pythonXXX-cs-<pkg>`, `--with isolated`)**: Installs into `/opt/lib/pythonXXX` with optional non-root admin ownership (`py_owner` / `py_group`), custom `compileall` stripping, and `%__pythondist_path` integration.
@@ -113,6 +113,7 @@ This framework solves all four through a **DRY, hermetic, template-driven Python
 
 ### Assumptions & System Prerequisites
 
+* **One-Time Host Bootstrap Prerequisite**: Run [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) once per build host to install [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) to `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, and `%{_xg_tpl_spec}`). The script also always removes stale `/etc/rpm/includes/macros-cs.inc` and warns if any `/etc/rpm/includes/*.inc` (e.g., `macros.perl-cs.inc`) still references it. Shared helpers load directly from `%{_xg_tpl_src}` and must not be copied into `TOPDIR/SOURCES/` (enforced by `pkg-lint.sh` Stage `[2/4]`, which also checks `pkg-lint.sh` itself and validates `/etc/rpm/macros.cs-template`; Stage `[1/4]` checks `bootstrap/install.sh`).
 * **Operating System**: Enterprise Linux 8, 9, or 10+ with `rpm-build`, `rpmlint`, `file`, `binutils`, `sed`, and `findutils`.
 * **Target Python Runtime**:
   - **Non-isolated (`/usr`)**: `python<pkgver>-devel` and `python<pkgver>-pip` installed (e.g., `python313-devel`, `python313-pip`).
@@ -121,7 +122,7 @@ This framework solves all four through a **DRY, hermetic, template-driven Python
   - `gcc` (auto-required whenever `is_pure_python 0` or `is_bundled_app 1`).
   - `libffi-devel` + `python<pkgver>-cffi` when `use_cffi 1`.
   - `python<pkgver>-Cython` when `use_cython 1`.
-  - `rust` and `cargo` when `use_rust 1` (skipped from `BuildRequires` when non-RPM `cargo`/`rustc` already exist in `$PATH`).
+  - `rust` and `cargo` when `use_rust 1` (always emitted as `BuildRequires: rust cargo` in `python-common.inc`).
 * **Dynamic BuildRequires (`%generate_buildrequires`)**: Supported natively on RHEL 9+ (`rpm >= 4.16`). On RHEL 8, [`python-common.inc`](./SOURCES/python-common.inc) runs `%py_check_buildrequires` inside `%prep` to enforce a hard show-stopper check via `pkg-pydeps.py --mode check-installed`.
 
 ### Edge Cases Handled
@@ -139,7 +140,7 @@ This framework solves all four through a **DRY, hermetic, template-driven Python
 5. **EL8 `pythondistdeps.py` Missing `--normalized-names-format pep503`**:
    When host `/usr/lib/rpm/pythondistdeps.py` lacks PEP 503 normalization (EL8), [`pkg-pydeps.py`](./SOURCES/pkg-pydeps.py) transparently falls back to a built-in PEP 440 to RPM rich-boolean translator (`~=`, `==.*`, `!=`, compound specifiers).
 6. **Non-Blocking System Shell Isolation & `pipefail` Safety**:
-   Shebang probing in [`pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) avoids `head | grep -q` pipelines (preventing `SIGPIPE` aborts under `set -eo pipefail`), and `pkg-pybuild.sh` / `pkg-pyverify.sh` / `pkg-pymatrix.sh` pass `/var/opt/tools/shellcheck` with zero warnings.
+   Python shebang rewriting in [`pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) delegates to `pathfix3.13.py -n -p -k -o 0 -t '*'` (atomic `os.replace`, flag preservation, zero `sed` escaping issues), and `pkg-pybuild.sh` / `pkg-pyverify.sh` / `pkg-pymatrix.sh` avoid `head | grep -q` pipelines (preventing `SIGPIPE` aborts under `set -eo pipefail`).
 
 ### Architecture Diagram
 
@@ -172,7 +173,7 @@ flowchart TD
     PM -->|"Reads & instantiates"| TPL
     PM -.->|"Uses metadata preview"| DEPS
     PM -.->|"If --daemon"| SYS
-    PM -->|"Syncs helpers into TOPDIR/SOURCES"| INC & DEPS & BLD & VER
+    PM -->|"Loads helpers from %{_xg_tpl_src}"| INC & DEPS & BLD & VER
 
     INC -->|"Included by specs"| TPL
     TPL -->|"Driven across pyvers"| MAT
@@ -195,25 +196,25 @@ flowchart TD
 1. **Preprocessing (`%py_init` in [`python-common.inc`](./SOURCES/python-common.inc))**:
    - Resolves `%bcond` CLI flags (`--with isolated`, `--with tests`, `--with docs`, `--without auto_br`, `--without auto_req`) over spec defaults.
    - Queries target interpreter `sysconfig` (`purelib`, `platlib`) to populate `py_prefix`, `py_target_prefix`, `py_subpkg_name`, `py_devel_pkg`, `__python3`, `python3_sitelib`, and `python3_sitearch`.
-   - When `py_isolated 1`, `use_iso_deps 1`, or `is_bundled_app 1` is active: extends `__pythondist_path` for `/opt/lib/python*`, injects `QA_RPATHS=0x0002` into `__brp_check_rpaths` allowing `${srcbase}/` & `${py_target_prefix}/` RPATHs, and excludes `/opt/lib` / `/opt/<app>` private `.so` providers.
+   - When `py_isolated 1`, `use_iso_deps 1`, or `is_bundled_app 1` is active: extends `__pythondist_path` for `/opt/lib/python*`, injects `QA_RPATHS=0x0002` into `__brp_check_rpaths` allowing `${srcbase}/` (and `${py_target_prefix}/` when `!= /usr`), excludes `^%{srcbase}/.*$` (and `^%{py_target_prefix}/.*$` only when `py_target_prefix != /usr`) from `__libsymlink_exclude_path` / `__perlcompat_exclude_path`, excludes private `.so` providers, and appends double-escaped `perl(:MODULE_COMPAT_.*)` to `__requires_exclude` without clobbering existing entries.
 2. **Preparation & BuildRequires (`%prep` + `%generate_buildrequires`)**:
    - Extracts upstream source archive via `%autosetup`.
    - On EL8 (`0%{?rhel} == 8`): `%py_check_buildrequires` runs `pkg-pydeps.py --mode check-installed` using `%{__python3}` and aborts if any build or runtime distribution dependency is missing.
    - On EL9+ (`0%{?rhel} >= 9`): `%generate_buildrequires` invokes `pkg-pydeps.py --mode rpm-br` emitting exact `pythonX.Ydist(...)` requirements (delegating to `/usr/lib/rpm/pythondistdeps.py`).
 3. **Compilation (`%build` via `%py_pep517_build`)**:
-   - `%py_setup_env` exports distro `CFLAGS`/`LDFLAGS`, prepends `%{py_prefix}/bin` in isolated mode, injects `/opt/lib/<dep>` `PKG_CONFIG_PATH` + `-Wl,-rpath` + linker hardening flags when `use_iso_deps 1`, and maps `LDFLAGS` into `RUSTFLAGS` when `use_rust 1`.
+   - `%py_setup_env` exports distro `CFLAGS`/`LDFLAGS`, prepends `%{py_prefix}/bin` in isolated mode, injects `/opt/lib/<dep>` (`libdep1`/`libdep2`/`libdep3`/`iso_extra_deps`) `PKG_CONFIG_PATH` (validated with `pkg-config --exists`), exports `CFLAGS`/`CXXFLAGS`/`CPPFLAGS`, applies `%{iso_ld_hardening}` + `-Wl,-rpath` when `use_iso_deps 1`, and maps `LDFLAGS` into `RUSTFLAGS` when `use_rust 1`.
    - Calls `pkg-pybuild.sh build`:
      - `allow_isolated_build 0` (default): `python -m pip wheel --no-deps --no-index --no-build-isolation` into `.rpm-wheels/`.
      - `allow_isolated_build 1`: uses local `/opt/py-wheelhouse/<pyver>` (`--no-index --find-links`) if populated, or ephemeral `/tmp` PEP 517 isolation for build-only backends.
 4. **Staging & Manifest Generation (`%install` via `%py_pep517_install`)**:
    - In shared/isolated mode: `pip install <wheel> --root %{buildroot} --prefix %{py_target_prefix} --no-deps --no-index --no-build-isolation --ignore-installed`.
-   - In bundled mode (`is_bundled_app 1`): creates `python -m venv --without-pip %{buildroot}%{py_target_prefix}`, normalizes `python*` symlinks and `pyvenv.cfg`/`activate*` paths (no buildroot leaks), installs closure cleanly, and rewrites venv bin shebangs.
+   - In bundled mode (`is_bundled_app 1`): creates `python -m venv --without-pip %{buildroot}%{py_target_prefix}`, normalizes `python*` symlinks and `pyvenv.cfg`/`activate*` paths (no buildroot leaks), installs closure cleanly, and rewrites venv bin Python shebangs via `pathfix3.13.py -n -p -k -o 0 -t '*' -i <prefix>/bin/python<pyver>`.
    - Compiles `-o 0 -o 1` bytecode with `-s %{buildroot}` for non-`/usr` trees, stamps `INSTALLER=rpm`, strips `direct_url.json`/`REQUESTED`, sets `.so` permissions to `0755`, optionally cleans `.c`/`.pyx` sources (pruning `RECORD`), versions binaries `<tool>-<pyver>` + `<tool><pyver>`, and writes `python_pkg.files`.
-   - If `use_iso_deps 1` and `is_pure_python 0`: runs `pkg-isostrip.sh` (`Source98`).
+   - If (`use_iso_deps 1` or `__strip = /bin/true`) and `is_pure_python 0`: runs `pkg-isostrip.sh` from `%{_xg_tpl_src}`.
    - If `is_daemon 1`: `%py_install_daemon` installs systemd unit (rewriting `ExecStart=` to versioned/bundled path), sysusers, tmpfiles, and `.env`.
 5. **Verification (`%check` via `%py_verify_install`)**:
    - Runs `pkg-pyverify.sh`: fails on `direct_url.json`, `REQUESTED`, leaked `%{buildroot}` strings in `.dist-info` or `.pyc` `co_filename`, or compiled `.so` files in `is_pure_python 1` builds, then smoke-imports installed modules from `/`.
-   - If `use_iso_deps 1` and `is_pure_python 0`: runs `pkg-checkiso.sh` (`Source99`) verifying `DT_NEEDED`, `RPATH` allowlist, forbidden SONAMEs, and hermetic `ldd` resolution.
+   - If `use_iso_deps 1` and `is_pure_python 0`: runs `pkg-checkiso.sh` from `%{_xg_tpl_src}` verifying `DT_NEEDED`, `RPATH` allowlist, forbidden SONAMEs, and hermetic `ldd` resolution.
    - Runs `%py_run_tests` when `--with tests` is passed.
 
 ### Complete Python `TEMPLATE` Objects Catalog
@@ -227,10 +228,10 @@ flowchart TD
 | [`SOURCES/pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh) | Build/Install Script | PEP 517 builder & `%files` manifest engine | Executes `build` and `install`, builds `/opt/<app>` bundled venvs, compiles `-s buildroot` bytecode, versions console scripts + `RECORD`, and outputs `python_pkg.files`. |
 | [`SOURCES/pkg-pyverify.sh`](./SOURCES/pkg-pyverify.sh) | Verification Script | Buildroot hygiene & import verifier | Validates absent `direct_url.json`/`REQUESTED`/buildroot leaks in `.dist-info` & `.pyc` `co_filename`, rejects `.so` in pure packages, and smoke-imports modules cleanly from `/`. |
 | [`SOURCES/pkg-pymatrix.sh`](./SOURCES/pkg-pymatrix.sh) | Runner Script | Multi-version Python build orchestrator | Iterates `rpmbuild -ba` sequentially over Python versions (e.g., `3.13 3.14 3.15`) with optional `--isolated`, `--py-prefix`, and `--rpmbuild-flags`. |
-| [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | CLI Helper Script | Python spec & daemon scaffold generator | Inspects source archives with `pkg-pydeps.py --mode spec-preview`, auto-populates toggles & native deps, renders `pkg-python-template-xg.spec`, syncs helpers, and runs `rpmlint`. |
-| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector (`Source93`) | Active when `use_crypto 1` and `is_pure_python 0`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Cleanup Script | Isolated ELF strip helper (`Source98`) | Strips ELF shared objects (`*.so*`) cleanly inside `%{python3_sitearch}` or bundled `/opt/<app>` when `use_iso_deps 1` and `is_pure_python 0`. |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF RPATH/ldd verifier (`Source99`) | Audits `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, forbidden SONAMEs, and hermetic `ldd` resolution when `use_iso_deps 1` and `is_pure_python 0`. |
+| [`SOURCES/pkg-make.sh`](./SOURCES/pkg-make.sh) | CLI Helper Script | Python spec & daemon scaffold generator | Inspects source archives with `pkg-pydeps.py --mode spec-preview` (surfacing analyzer errors instead of ignoring them), validates `--name`/`--version`/`--git-hash`/`--src-root`/`--bin-name`, preserves versioned `--buildrequires` (e.g. `"openssl-devel >= 3.0"`), renders `pkg-python-template-xg.spec`, and runs `rpmlint`. |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | RPM Macro Include | Opt-in multi-backend TLS selector (`%{_xg_tpl_src}`) | Active when `use_crypto 1` and `is_pure_python 0`; selects `aws-lc` *(default)*, `openssl` (OS 3.5.x), or `openssl-cs` (`/opt/lib/openssl`, default `crypto_soname=41`, `crypto_pc=openssl41`) and provides `%crypto_buildrequires` / `%crypto_requires`. |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | Install Cleanup Script | Isolated ELF strip helper (`%{_xg_tpl_src}`) | Strips ELF shared objects (`*.so*`) cleanly inside `%{python3_sitearch}` or bundled `/opt/<app>` whenever (`use_iso_deps 1` or `__strip = /bin/true`) and `is_pure_python 0`. |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | Verification Script | Isolated ELF RPATH/ldd verifier (`%{_xg_tpl_src}`) | Audits `DT_NEEDED`, `${srcbase}/`/`$ORIGIN` RPATH allowlist, forbidden SONAMEs, and hermetic `ldd` resolution when `use_iso_deps 1` and `is_pure_python 0`. |
 | [`SOURCES/template.*`](./SOURCES/template.service) | Daemon Templates | Systemd service, sysusers, tmpfiles & `.env` | Reused verbatim via `Source20`–`Source23` (`%py_install_daemon`, `%py_files_daemon`, `%py_systemd_scriptlets`). |
 
 ### New Python RPM Implementation Flow (Sequence Diagram)
@@ -250,8 +251,8 @@ sequenceDiagram
     PM->>PD: pkg-pydeps.py --src-dir tmp --pyver pyver --mode spec-preview --json
     PD-->>PM: JSON hints (pure/arch, cffi/cython/rust, native C deps, isolated_build_rec)
     PM->>TPL: Read pkg-python-template-xg.spec (+ template.* if --daemon)
-    PM->>TOPDIR: Sync python-common.inc & pkg-py*.{py,sh} to SOURCES/
     PM->>TOPDIR: Write SPECS/python-pkg-xg.spec (or SPECS/pkg-xg.spec if bundled)
+    Note over PM,TPL: Shared helpers load directly from %{_xg_tpl_src} (never copied)
     PM->>TOPDIR: Run rpmspec -P and rpmlint checks
     PM-->>Dev: Ready to build
 
@@ -289,7 +290,7 @@ sequenceDiagram
     RPM->>Bld: %install -> pkg-pybuild.sh install (site-packages or /opt/app venv)
     Bld->>Bld: compileall -s buildroot (if /opt/*), strip metadata, version bin/*, emit python_pkg.files
     opt If use_iso_deps=1 and is_pure_python=0
-        Inc->>RPM: Run Source98 pkg-isostrip.sh & Source99 pkg-checkiso.sh
+        Inc->>RPM: Run %{_xg_tpl_src}/pkg-isostrip.sh & pkg-checkiso.sh
     end
     RPM->>Ver: %check -> pkg-pyverify.sh (leaks, .pyc marshal scan, import smoke test)
     opt If --with tests
@@ -402,7 +403,7 @@ Examples:
 | Component | EL8 (`RPM 4.14.3`) | EL9 (`RPM 4.16.1.3`) | EL10 (`RPM 4.19+`) |
 | :--- | :--- | :--- | :--- |
 | **Dynamic `BuildRequires`** | `%generate_buildrequires` disabled; `%prep` runs `%py_check_buildrequires` (`--mode check-installed`) as a hard show-stopper. | Native `%generate_buildrequires` (`rpmbuild -br` / `-ba`). | Native `%generate_buildrequires`. |
-| **`tomllib` & `packaging`** | `pip._vendor.tomli` + `pip._vendor.packaging` fallbacks for `< 3.11`; `3.13+` uses stdlib `tomllib`. | Built-in `tomllib` (`3.13+`); `pip._vendor` fallback for `3.9`/`3.10`. | Built-in `tomllib` + `packaging`. |
+| **`tomllib` & `packaging`** | Requires Python `3.13+` (fails fast on `< 3.13` and uses stdlib `tomllib`; `pip._vendor.packaging` fallback only if `packaging` is absent). Source-root checks use `Path.is_relative_to()`. | Stdlib `tomllib` (`3.13+` required). | Built-in `tomllib` + `packaging`. |
 | **`pythondistdeps.py` CLI** | Probes `-n pep503` support; falls back to built-in PEP 440 `SpecifierSet` translator when absent. | Native `pythondistdeps.py -R -n pep503`. | Native `pythondistdeps.py -R -n pep503`. |
 | **PEP 668 / `libsymlink.attr`** | `PIP_BREAK_SYSTEM_PACKAGES=1` safely ignored. | `PIP_BREAK_SYSTEM_PACKAGES=1` supported. | `PIP_BREAK_SYSTEM_PACKAGES=1` bypasses `EXTERNALLY-MANAGED`; `__libsymlink_exclude_path` protects `/opt/*`. |
 | **Daemon `sysusers`** | `%sysusers_create_compat` scriptlet (`%if 0%{?rhel} < 10`). | Same (`< 10` scriptlet). | Handled natively by RPM `sysusers.attr`. |
@@ -470,6 +471,8 @@ When building Python bindings that must avoid OS OpenSSL or link custom isolated
 When `is_daemon 1`, [`python-common.inc`](./SOURCES/python-common.inc) wires [`template.service`](./SOURCES/template.service), [`template.sysusers.conf`](./SOURCES/template.sysusers.conf), [`template.tmpfiles.conf`](./SOURCES/template.tmpfiles.conf), and [`template.env`](./SOURCES/template.env) identically to Go/Rust templates:
 - Rewrites `ExecStart=/usr/bin/<name>` to `%{py_target_prefix}/bin/<name>-<pyver>` (or `<app_prefix>/bin/<name>` for bundled apps) and normalizes `/etc/<name>/<py_subpkg_name>.env`.
 - Enforces `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, and `StateDirectory=` / `LogsDirectory=` / `RuntimeDirectory=` (`0750`).
+- `RestrictSUIDSGID=true` is commented out in `template.service` for EL8 (systemd v239) compatibility — uncomment/opt in on EL9+ (systemd v242+).
+- **Multi-version Python daemons**: Override `StateDirectory=`, `LogsDirectory=`, and `RuntimeDirectory=` with versioned names (e.g., `<name>-py313`) so co-installed Python versions do not share mutable state.
 
 ### Security Architecture Diagram
 
@@ -587,7 +590,7 @@ Optional overrides read by `python-common.inc`:
 | `py_exclude_imports` | `%{nil}` | Comma-separated modules skipped during `pkg-pyverify.sh` import smoke test. |
 | `py_extras` | `%{nil}` | Extra optional dependency names evaluated by `pkg-pydeps.py` (`--extras`). |
 | `extra_br` | `%{nil}` | Additional RPM dependencies emitted inside `%generate_buildrequires`. |
-| `libdep{1,2}` / `libpkg{1,2}` / `iso_extra_*` | `%{nil}` | Isolated `/opt/lib/<dep>` library dirs and `pkg-config` names when `use_iso_deps 1`. |
+| `libdep{1,2,3}` / `libpkg{1,2,3}` / `iso_extra_*` | `%{nil}` | Isolated `/opt/lib/<dep>` library dirs and `pkg-config` names when `use_iso_deps 1` (`pkg-config --exists` validated, `%{iso_ld_hardening}` applied, `CXXFLAGS`/`CPPFLAGS` exported). |
 | `iso_forbidden_needed` / `iso_check_stems` | `%{nil}` | Passed to `pkg-checkiso.sh --forbidden` and `--stems`. |
 | `libsoname_regex` | `%{nil}` | Appended to `__requires_exclude` to mask isolated SONAMEs from RPM auto-requires. |
 | `crypto_lib` / `crypto_soname` / `crypto_pc` | `aws-lc` / `41` (`openssl-cs`) / `openssl41` | Active when `use_crypto 1` and `is_pure_python 0` (setting `use_crypto 1` with `is_pure_python 1` errors). Appends `crypto_soname_regex` to `__requires_exclude` **after** `%py_init`. |
@@ -645,8 +648,11 @@ Sequentially runs `rpmbuild --define "pyver <ver>" ... -ba <specfile>` across al
     ├── pkg-pybuild.sh                     # Offline PEP 517 builder, script versioner & manifest generator
     ├── pkg-pyverify.sh                    # Buildroot hygiene, .pyc marshal & import smoke verifier
     ├── pkg-pymatrix.sh                    # Multi-version sequential RPM builder
-    ├── pkg-isostrip.sh                    # Optional isolated ELF stripping helper (Source98)
-    ├── pkg-checkiso.sh                    # Optional isolated ELF DT_NEEDED/RPATH/ldd verifier (Source99)
+    ├── bootstrap/
+    │   ├── install.sh                     # One-time host prerequisite installer (/etc/rpm/macros.cs-template)
+    │   └── macros.cs-template             # Defines %{_xg_tpl_root}, %{_xg_tpl_src}, %{_xg_tpl_spec}
+    ├── pkg-isostrip.sh                    # Optional isolated ELF stripping helper (loaded from %{_xg_tpl_src})
+    ├── pkg-checkiso.sh                    # Optional isolated ELF DT_NEEDED/RPATH/ldd verifier (loaded from %{_xg_tpl_src})
     ├── pkg-make.sh                        # CLI scaffold generator (--platform python)
     └── template.{service,sysusers.conf,tmpfiles.conf,env}
 ```
@@ -655,7 +661,7 @@ Sequentially runs `rpmbuild --define "pyver <ver>" ... -ba <specfile>` across al
 
 * **[`pkg-python-template-xg.spec`](./SPECS/pkg-python-template-xg.spec)**: Master Python RPM spec template replacing legacy `setup.py`/host-mutating specs with declarative toggles and `%py_*` macros.
 * **[`python-common.inc`](./SOURCES/python-common.inc)**: Core macro engine shared by all Python specs (including non-isolated `pythonXXX`, isolated `pythonXXX-cs`, and bundled `/opt/<app>` daemons).
-* **[`pkg-pydeps.py`](./SOURCES/pkg-pydeps.py)**, **[`pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh)**, **[`pkg-pyverify.sh`](./SOURCES/pkg-pyverify.sh)**, **[`pkg-pymatrix.sh`](./SOURCES/pkg-pymatrix.sh)**: Out-of-spec helpers synced cleanly into `$TOPDIR/SOURCES/` (`Source90`–`Source92`) so specs stay concise and uniform.
+* **[`pkg-pydeps.py`](./SOURCES/pkg-pydeps.py)**, **[`pkg-pybuild.sh`](./SOURCES/pkg-pybuild.sh)**, **[`pkg-pyverify.sh`](./SOURCES/pkg-pyverify.sh)**, **[`pkg-pymatrix.sh`](./SOURCES/pkg-pymatrix.sh)**: Out-of-spec helpers loaded directly from `%{_xg_tpl_src}` (never copied into `$TOPDIR/SOURCES/` or declared as `Source90`–`Source92`) so specs stay concise and uniform.
 
 #### Scaffold Generation Workflow Diagram
 
@@ -669,16 +675,16 @@ flowchart TD
     TPL["pkg-python-template-xg.spec"] --> RENDER
     DAEMON["template.{service,sysusers.conf,tmpfiles.conf,env}"] -.->|"If --daemon"| RENDER
     RENDER --> SPEC["SPECS/python-&lt;name&gt;-xg.spec\n(or SPECS/&lt;name&gt;-xg.spec if --bundled-app)"]
-    RENDER --> SYNC["Sync python-common.inc & pkg-py* helpers to SOURCES/"]
+    RENDER --> NOTE["Shared helpers stay in %{_xg_tpl_src}\n(verified by pkg-lint.sh Stage [2/4])"]
 ```
 
 #### `pkg-make.sh` Python Options Table
 
 | Option | Argument | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `--platform` | `python` | *(Required)* | Selects `pkg-python-template-xg.spec` and syncs Python helpers. |
-| `--name` | String | *(Required)* | Upstream module/package name (outputs `SPECS/python-<name>-xg.spec`, or `SPECS/<name>-xg.spec` with `--bundled-app`). |
-| `--version` | String | *(Required)* | Upstream package version. |
+| `--platform` | `python` | *(Required)* | Selects `pkg-python-template-xg.spec` (shared helpers load directly from `%{_xg_tpl_src}`). |
+| `--name` | String | *(Required)* | Upstream module/package name (validated against `^[a-z0-9][a-z0-9._+-]*$`; outputs `SPECS/python-<name>-xg.spec`, or `SPECS/<name>-xg.spec` with `--bundled-app`). |
+| `--version` | String | *(Required)* | Upstream package version (validated against `/` and `..`, as are `--release`, `--git-hash`, `--src-root`, `--bin-name`). |
 | `--source-arch` | Path | `""` | Copies source archive into `SOURCES/` and auto-detects `src_root`, `license_file`, `doclist`, `is_pure_python`, `use_cffi`/`cython`/`rust`, `allow_isolated_build`, and native C `BuildRequires`. |
 | `--repo-url` | URL | Auto | Upstream URL (or auto-filled from archive `pyproject.toml`/`setup.py`). |
 | `--pyver` | `X.Y` | `3.13` | Default target Python version injected when different from `3.13`. |
@@ -689,7 +695,7 @@ flowchart TD
 | `--allow-isolated-build` | Flag | Auto | Overrides auto-detected `allow_isolated_build` (`0` or `1`). |
 | `--iso-deps` / `--libdep1` / `--libpkg1` | Flags | Disabled | Enables `use_iso_deps 1` and configures `/opt/lib/<dep>` linking. |
 | `--daemon` | Flag | Disabled | Enables `is_daemon 1` and renders `.service`, `.sysusers.conf`, `.tmpfiles.conf`, `.env`. |
-| `--buildrequires` / `--requires` | List | `""` | Injects extra RPM `BuildRequires:` / `Requires:` lines. |
+| `--buildrequires` / `--requires` | List | `""` | Injects extra RPM `BuildRequires:` / `Requires:` lines (preserves versioned constraints such as `"openssl-devel >= 3.0"`). |
 
 ---
 

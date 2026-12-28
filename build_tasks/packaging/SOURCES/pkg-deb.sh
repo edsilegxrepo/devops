@@ -119,186 +119,189 @@ COMPLETIONS_ZSH=()
 COMPLETIONS_FISH=()
 MANPAGES=()
 
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
+}
+
+_usage_short() {
+  echo "Usage: $(basename "$0") --name <name> --version <ver> --arch <arch> --out <file.deb> [options]" >&2
+  exit "${1:-1}"
+}
+
+_no_newlines() {
+  local field="$1" val="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "ERROR: Control header field '${field}' must not contain newlines" >&2
+      exit 1
+      ;;
+  esac
+}
+
+_safe_rel_path() {
+  local raw="$1" label="$2"
+  local rel="${raw#/}"
+  case "$rel" in
+    ""|"/"|".."|../*|*/..|*/../*)
+      echo "ERROR: Refusing unsafe ${label} destination path '${raw}'" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s' "$rel"
+}
+
 # Argument Parsing
 while [ $# -gt 0 ]; do
   case "$1" in
+    -h|--help)
+      _usage_short 0
+      ;;
     --name)
-      NAME="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; NAME="$2"; shift 2 ;;
     --version)
-      VERSION="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
     --arch)
-      ARCH="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; ARCH="$2"; shift 2 ;;
     --maintainer)
-      MAINTAINER="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; MAINTAINER="$2"; shift 2 ;;
     --summary)
-      SUMMARY="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; SUMMARY="$2"; shift 2 ;;
     --desc)
-      DESC="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; DESC="$2"; shift 2 ;;
     --homepage)
-      HOMEPAGE="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; HOMEPAGE="$2"; shift 2 ;;
     --section)
-      SECTION="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; SECTION="$2"; shift 2 ;;
     --priority)
-      PRIORITY="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; PRIORITY="$2"; shift 2 ;;
     --depends)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && DEPENDS="${DEPENDS:+${DEPENDS}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --recommends)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && RECOMMENDS="${RECOMMENDS:+${RECOMMENDS}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --suggests)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && SUGGESTS="${SUGGESTS:+${SUGGESTS}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --provides)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && PROVIDES="${PROVIDES:+${PROVIDES}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --conflicts)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && CONFLICTS="${CONFLICTS:+${CONFLICTS}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --replaces)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && REPLACES="${REPLACES:+${REPLACES}, }$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --changelog)
-      CHANGELOG="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; CHANGELOG="$2"; shift 2 ;;
     --preinst)
-      PREINST="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; PREINST="$2"; shift 2 ;;
     --postinst)
-      POSTINST="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; POSTINST="$2"; shift 2 ;;
     --prerm)
-      PRERM="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; PRERM="$2"; shift 2 ;;
     --postrm)
-      POSTRM="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; POSTRM="$2"; shift 2 ;;
     --lintian)
-      LINTIAN_MODE="strict"
-      shift
-      ;;
+      LINTIAN_MODE="strict"; shift ;;
     --no-lintian)
-      LINTIAN_MODE="off"
-      shift
-      ;;
+      LINTIAN_MODE="off"; shift ;;
     --lintian-suppress)
+      _require_arg "$1" "$#"
       [ -n "$2" ] && LINTIAN_SUPPRESS="${LINTIAN_SUPPRESS:+${LINTIAN_SUPPRESS},}$2"
-      shift 2
-      ;;
+      shift 2 ;;
     --out)
-      OUTPUT="$2"
-      shift 2
-      ;;
+      _require_arg "$1" "$#"; OUTPUT="$2"; shift 2 ;;
     --bin)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do BINARIES+=("$item"); done
+        BINARIES+=("$1")
         shift
       done
       ;;
     --conffile)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do CONFFILES+=("$item"); done
+        CONFFILES+=("$1")
         shift
       done
       ;;
     --doc)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do DOCS+=("$item"); done
+        DOCS+=("$1")
         shift
       done
       ;;
     --data)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do DATA_ITEMS+=("$item"); done
+        DATA_ITEMS+=("$1")
         shift
       done
       ;;
     --service)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do SERVICES+=("$item"); done
+        SERVICES+=("$1")
         shift
       done
       ;;
     --sysusers)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do SYSUSERS+=("$item"); done
+        SYSUSERS+=("$1")
         shift
       done
       ;;
     --tmpfiles)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do TMPFILES+=("$item"); done
+        TMPFILES+=("$1")
         shift
       done
       ;;
     --completion-bash)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do COMPLETIONS_BASH+=("$item"); done
+        COMPLETIONS_BASH+=("$1")
         shift
       done
       ;;
     --completion-zsh)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do COMPLETIONS_ZSH+=("$item"); done
+        COMPLETIONS_ZSH+=("$1")
         shift
       done
       ;;
     --completion-fish)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do COMPLETIONS_FISH+=("$item"); done
+        COMPLETIONS_FISH+=("$1")
         shift
       done
       ;;
     --man)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do MANPAGES+=("$item"); done
+        MANPAGES+=("$1")
         shift
       done
       ;;
     --dir)
       shift
       while [ $# -gt 0 ] && [[ "$1" != --* ]]; do
-        for item in $1; do DIRS+=("$item"); done
+        DIRS+=("$1")
         shift
       done
       ;;
@@ -314,9 +317,26 @@ done
 # ------------------------------------------------------------------------------
 # Basic Validation
 if [ -z "$NAME" ] || [ -z "$VERSION" ] || [ -z "$ARCH" ] || [ -z "$OUTPUT" ]; then
-  echo "Usage: $(basename "$0") --name <name> --version <ver> --arch <arch> --out <file.deb> [options]" >&2
+  _usage_short 1
+fi
+if [[ ! "$NAME" =~ ^[a-z0-9][a-z0-9.+-]*$ ]]; then
+  echo "ERROR: Invalid Debian package name '${NAME}'" >&2
   exit 1
 fi
+_no_newlines "Package" "$NAME"
+_no_newlines "Version" "$VERSION"
+_no_newlines "Architecture" "$ARCH"
+_no_newlines "Maintainer" "$MAINTAINER"
+_no_newlines "Description" "$SUMMARY"
+_no_newlines "Homepage" "$HOMEPAGE"
+_no_newlines "Section" "$SECTION"
+_no_newlines "Priority" "$PRIORITY"
+_no_newlines "Depends" "$DEPENDS"
+_no_newlines "Recommends" "$RECOMMENDS"
+_no_newlines "Suggests" "$SUGGESTS"
+_no_newlines "Provides" "$PROVIDES"
+_no_newlines "Conflicts" "$CONFLICTS"
+_no_newlines "Replaces" "$REPLACES"
 
 if ! command -v dpkg-deb > /dev/null 2>&1; then
   echo "ERROR: dpkg-deb not found in PATH. Please install dpkg (BuildRequires: dpkg)." >&2
@@ -361,7 +381,7 @@ for d in "${DIRS[@]}"; do
     path="$d"
     mode="0755"
   fi
-  path_rel="${path#/}"
+  path_rel="$(_safe_rel_path "$path" "--dir")"
   mkdir -p "${STAGING_DIR}/${path_rel}"
   chmod "$mode" "${STAGING_DIR}/${path_rel}"
 done
@@ -371,7 +391,7 @@ for b in "${BINARIES[@]}"; do
   if [[ "$b" == *:* ]]; then
     src="${b%%:*}"
     dest="${b#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--bin")"
     if [ -d "$src" ]; then
       mkdir -p "${STAGING_DIR}/${dest_rel}"
       cp -af "${src}/." "${STAGING_DIR}/${dest_rel}/"
@@ -422,7 +442,7 @@ for c in "${CONFFILES[@]}"; do
       dest="/etc/${NAME}/$(basename "$c")"
     fi
   fi
-  dest_rel="${dest#/}"
+  dest_rel="$(_safe_rel_path "$dest" "--conffile")"
   if [ -f "$src" ]; then
     mkdir -p "$(dirname "${STAGING_DIR}/${dest_rel}")"
     cp -af "$src" "${STAGING_DIR}/${dest_rel}"
@@ -439,7 +459,7 @@ for d in "${DATA_ITEMS[@]}"; do
   if [[ "$d" == *:* ]]; then
     src="${d%%:*}"
     dest="${d#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--data")"
     if [ -d "$src" ]; then
       mkdir -p "${STAGING_DIR}/${dest_rel}"
       cp -af "${src}/." "${STAGING_DIR}/${dest_rel}/"
@@ -469,7 +489,7 @@ for s in "${SERVICES[@]}"; do
   if [[ "$s" == *:* ]]; then
     src="${s%%:*}"
     dest="${s#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--service")"
   else
     src="$s"
     dest_rel="usr/lib/systemd/system/$(basename "$s")"
@@ -489,7 +509,7 @@ for u in "${SYSUSERS[@]}"; do
   if [[ "$u" == *:* ]]; then
     src="${u%%:*}"
     dest="${u#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--sysusers")"
   else
     src="$u"
     base_u="$(basename "$u")"
@@ -511,7 +531,7 @@ for t in "${TMPFILES[@]}"; do
   if [[ "$t" == *:* ]]; then
     src="${t%%:*}"
     dest="${t#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--tmpfiles")"
   else
     src="$t"
     base_t="$(basename "$t")"
@@ -533,7 +553,7 @@ for cb in "${COMPLETIONS_BASH[@]}"; do
   if [[ "$cb" == *:* ]]; then
     src="${cb%%:*}"
     dest="${cb#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--completion-bash")"
   else
     src="$cb"
     dest_rel="usr/share/bash-completion/completions/${NAME}"
@@ -542,6 +562,8 @@ for cb in "${COMPLETIONS_BASH[@]}"; do
     mkdir -p "$(dirname "${STAGING_DIR}/${dest_rel}")"
     cp -af "$src" "${STAGING_DIR}/${dest_rel}"
     chmod 0644 "${STAGING_DIR}/${dest_rel}"
+  else
+    echo "WARNING: Bash completion '$src' not found; skipping" >&2
   fi
 done
 
@@ -549,7 +571,7 @@ for cz in "${COMPLETIONS_ZSH[@]}"; do
   if [[ "$cz" == *:* ]]; then
     src="${cz%%:*}"
     dest="${cz#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--completion-zsh")"
   else
     src="$cz"
     dest_rel="usr/share/zsh/vendor-completions/_${NAME}"
@@ -558,6 +580,8 @@ for cz in "${COMPLETIONS_ZSH[@]}"; do
     mkdir -p "$(dirname "${STAGING_DIR}/${dest_rel}")"
     cp -af "$src" "${STAGING_DIR}/${dest_rel}"
     chmod 0644 "${STAGING_DIR}/${dest_rel}"
+  else
+    echo "WARNING: Zsh completion '$src' not found; skipping" >&2
   fi
 done
 
@@ -565,7 +589,7 @@ for cf in "${COMPLETIONS_FISH[@]}"; do
   if [[ "$cf" == *:* ]]; then
     src="${cf%%:*}"
     dest="${cf#*:}"
-    dest_rel="${dest#/}"
+    dest_rel="$(_safe_rel_path "$dest" "--completion-fish")"
   else
     src="$cf"
     dest_rel="usr/share/fish/vendor_completions.d/${NAME}.fish"
@@ -574,6 +598,8 @@ for cf in "${COMPLETIONS_FISH[@]}"; do
     mkdir -p "$(dirname "${STAGING_DIR}/${dest_rel}")"
     cp -af "$src" "${STAGING_DIR}/${dest_rel}"
     chmod 0644 "${STAGING_DIR}/${dest_rel}"
+  else
+    echo "WARNING: Fish completion '$src' not found; skipping" >&2
   fi
 done
 
@@ -763,11 +789,12 @@ EOF
       u_installed="$(basename "$u")"
       [[ "$u_installed" == *.sysusers.conf ]] && u_installed="${NAME}.conf"
     fi
+    _u_inst_sq="$(_deb_sq "$u_installed")"
     _u_fallback="$(_deb_emit_sysusers_fallback "$u_src")"
     cat << EOF >> "${STAGING_DIR}/DEBIAN/postinst"
     # Create dedicated system user/group idempotently (with fallback when systemd-sysusers is absent)
     if command -v systemd-sysusers >/dev/null 2>&1; then
-        systemd-sysusers "${u_installed}" >/dev/null 2>&1 || :
+        systemd-sysusers '${_u_inst_sq}' >/dev/null 2>&1 || :
 EOF
     if [ -n "$_u_fallback" ]; then
       printf "    else\n%s\n" "$_u_fallback" >> "${STAGING_DIR}/DEBIAN/postinst"
@@ -783,11 +810,12 @@ EOF
       t_installed="$(basename "$t")"
       [[ "$t_installed" == *.tmpfiles.conf ]] && t_installed="${NAME}.conf"
     fi
+    _t_inst_sq="$(_deb_sq "$t_installed")"
     _t_fallback="$(_deb_emit_tmpfiles_fallback "$t_src")"
     cat << EOF >> "${STAGING_DIR}/DEBIAN/postinst"
     # Ensure runtime dirs exist and enforce safe permissions without modifying config/data contents
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
-        systemd-tmpfiles --create "${t_installed}" >/dev/null 2>&1 || :
+        systemd-tmpfiles --create '${_t_inst_sq}' >/dev/null 2>&1 || :
 EOF
     if [ -n "$_t_fallback" ]; then
       printf "    else\n%s\n" "$_t_fallback" >> "${STAGING_DIR}/DEBIAN/postinst"
@@ -805,12 +833,13 @@ EOF
       else
         s_installed="$(basename "$s")"
       fi
+      _s_inst_sq="$(_deb_sq "$s_installed")"
       cat << EOF >> "${STAGING_DIR}/DEBIAN/postinst"
         # Fresh install (-z "\$2"): apply unit preset; upgrade (-n "\$2"): restart only if active
         if [ -z "\$2" ]; then
-            systemctl preset '${s_installed}' >/dev/null 2>&1 || :
+            systemctl preset '${_s_inst_sq}' >/dev/null 2>&1 || :
         else
-            systemctl try-restart '${s_installed}' >/dev/null 2>&1 || :
+            systemctl try-restart '${_s_inst_sq}' >/dev/null 2>&1 || :
         fi
 EOF
     done
@@ -837,7 +866,8 @@ EOF
     else
       s_installed="$(basename "$s")"
     fi
-    echo "    systemctl --no-reload disable --now '${s_installed}' >/dev/null 2>&1 || :" >> "${STAGING_DIR}/DEBIAN/prerm"
+    _s_inst_sq="$(_deb_sq "$s_installed")"
+    echo "    systemctl --no-reload disable --now '${_s_inst_sq}' >/dev/null 2>&1 || :" >> "${STAGING_DIR}/DEBIAN/prerm"
   done
   cat << 'EOF' >> "${STAGING_DIR}/DEBIAN/prerm"
 fi
@@ -908,7 +938,8 @@ for d in "${DIRS[@]}"; do
     path="$d"
     mode="0755"
   fi
-  chmod "$mode" "${STAGING_DIR}/${path#/}" 2> /dev/null || :
+  path_rel="$(_safe_rel_path "$path" "--dir")"
+  chmod "$mode" "${STAGING_DIR}/${path_rel}" 2> /dev/null || :
 done
 
 # Generate md5sums for non-conffile payload files (matches dh_md5sums best practice)
@@ -930,10 +961,11 @@ done
 # ------------------------------------------------------------------------------
 # 5. Archive Assembly (dpkg-deb) & Post-Build Lintian Verification
 # ------------------------------------------------------------------------------
-# 16. Build .deb package
-rm -f "$OUTPUT"
+# 16. Build .deb package atomically
 mkdir -p "$(dirname "$OUTPUT")"
-dpkg-deb --build --root-owner-group "${STAGING_DIR}" "$OUTPUT"
+_deb_tmp="$(mktemp "${OUTPUT}.tmp.XXXXXX")"
+dpkg-deb --build --root-owner-group "${STAGING_DIR}" "$_deb_tmp"
+mv -f -- "$_deb_tmp" "$OUTPUT"
 echo "==> Successfully created Debian package: $OUTPUT"
 
 # 17. Run Lintian verification unless disabled (--no-lintian)

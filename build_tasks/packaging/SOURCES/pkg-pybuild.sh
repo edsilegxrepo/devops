@@ -19,15 +19,88 @@ set -eo pipefail
 export PIP_BREAK_SYSTEM_PACKAGES=1
 
 usage() {
+  local rc="${1:-1}"
   cat >&2 << 'EOF'
 Usage:
   pkg-pybuild.sh build   --python <bin> --pyver <X.Y> --wheel-dir <dir> [--src-dir <dir>] [--isolated-build 0|1] [--wheelhouse <dir>]
   pkg-pybuild.sh install --python <bin> --pyver <X.Y> --buildroot <dir> --prefix <prefix> --wheel-dir <dir> --files-out <file> [options]
 EOF
-  exit 1
+  exit "$rc"
 }
 
-[ $# -lt 1 ] && usage
+_require_python313() {
+  local py="$1"
+  if [ ! -x "$py" ]; then
+    echo "ERROR: Python interpreter '$py' not found or not executable." >&2
+    exit 1
+  fi
+  if ! "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)' >/dev/null 2>&1; then
+    echo "ERROR: Python 3.13+ is required (got '$py': $("$py" --version 2>&1 || echo unknown))." >&2
+    exit 1
+  fi
+}
+
+_require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "ERROR: Missing value for option '$1'" >&2
+    exit 2
+  fi
+}
+
+_safe_rm_dir() {
+  local d="$1" label="$2"
+  local real
+  real="$(realpath -m -- "$d")"
+  case "$real" in
+    ""|"/"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/u01"|"/usr"|"/var")
+      echo "ERROR: Refusing unsafe ${label} path '${d}' (resolved: '${real}')" >&2
+      exit 1
+      ;;
+  esac
+  [ -d "$real" ] && rm -rf -- "$real" || :
+}
+
+_record_filter() {
+  local br="$1" mode="$2" needle="$3" repl="${4:-}"
+  "$PYTHON_BIN" - "$br" "$mode" "$needle" "$repl" << 'PYREC'
+import sys
+from pathlib import Path
+
+br, mode, needle, repl = sys.argv[1:5]
+for rec in Path(br).rglob("RECORD"):
+    lines = rec.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    new_lines = []
+    changed = False
+    for ln in lines:
+        if mode == "drop_exact":
+            if ln.startswith(needle + ","):
+                changed = True
+                continue
+        elif mode == "drop_suffix":
+            path_part = ln.split(",", 1)[0]
+            if path_part == needle or path_part.endswith("/" + needle):
+                changed = True
+                continue
+        elif mode == "replace_prefix":
+            if ln.startswith(needle + ","):
+                ln = repl + ln[len(needle):]
+                changed = True
+        elif mode == "replace_suffix":
+            path_part, sep, rest = ln.partition(",")
+            if sep and (path_part == needle or path_part.endswith("/" + needle)):
+                ln = path_part[:-len(needle)] + repl + "," + rest
+                changed = True
+        new_lines.append(ln)
+    if changed:
+        rec.write_text("".join(new_lines), encoding="utf-8")
+PYREC
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage 0
+fi
+
+[ $# -lt 1 ] && usage 1
 SUBCMD="$1"
 shift
 
@@ -42,27 +115,29 @@ case "$SUBCMD" in
 
     while [ $# -gt 0 ]; do
       case "$1" in
-        --python)         PYTHON_BIN="$2"; shift 2 ;;
-        --pyver)          PYVER="$2"; shift 2 ;;
-        --wheel-dir)      WHEEL_DIR="$2"; shift 2 ;;
-        --src-dir)        SRC_DIR="$2"; shift 2 ;;
-        --isolated-build) ISOLATED_BUILD="$2"; shift 2 ;;
-        --wheelhouse)     WHEELHOUSE_DIR="$2"; shift 2 ;;
-        *) echo "ERROR: Unknown build option: $1" >&2; usage ;;
+        --python)         _require_arg "$1" "$#"; PYTHON_BIN="$2"; shift 2 ;;
+        --pyver)          _require_arg "$1" "$#"; PYVER="$2"; shift 2 ;;
+        --wheel-dir)      _require_arg "$1" "$#"; WHEEL_DIR="$2"; shift 2 ;;
+        --src-dir)        _require_arg "$1" "$#"; SRC_DIR="$2"; shift 2 ;;
+        --isolated-build) _require_arg "$1" "$#"; ISOLATED_BUILD="$2"; shift 2 ;;
+        --wheelhouse)     _require_arg "$1" "$#"; WHEELHOUSE_DIR="$2"; shift 2 ;;
+        -h|--help)        usage 0 ;;
+        *) echo "ERROR: Unknown build option: $1" >&2; usage 1 ;;
       esac
     done
 
-    [ -n "$PYTHON_BIN" ] && [ -n "$WHEEL_DIR" ] || usage
-    if [ ! -x "$PYTHON_BIN" ]; then
-      echo "ERROR: Python interpreter '$PYTHON_BIN' not found or not executable." >&2
-      exit 1
-    fi
+    [ -n "$PYTHON_BIN" ] && [ -n "$WHEEL_DIR" ] || usage 1
+    _require_python313 "$PYTHON_BIN"
 
-    rm -rf -- "$WHEEL_DIR"
+    _safe_rm_dir "$WHEEL_DIR" "--wheel-dir"
     mkdir -p -- "$WHEEL_DIR"
 
     if [ "$ISOLATED_BUILD" = "1" ]; then
       _wh="${WHEELHOUSE_DIR:-/opt/py-wheelhouse/${PYVER}}"
+      if [ -n "$WHEELHOUSE_DIR" ] && { [ ! -d "$_wh" ] || [ -z "$(ls -A "$_wh" 2>/dev/null)" ]; }; then
+        echo "ERROR: Specified --wheelhouse '${_wh}' does not exist or is empty." >&2
+        exit 1
+      fi
       if [ -d "$_wh" ] && [ -n "$(ls -A "$_wh" 2>/dev/null)" ]; then
         echo "==> Building PEP 517 wheel (ephemeral venv, offline wheelhouse: $_wh)..."
         "$PYTHON_BIN" -m pip wheel \
@@ -110,33 +185,31 @@ case "$SUBCMD" in
 
     while [ $# -gt 0 ]; do
       case "$1" in
-        --python)          PYTHON_BIN="$2"; shift 2 ;;
-        --pyver)           PYVER="$2"; shift 2 ;;
-        --buildroot)       BUILDROOT="$2"; shift 2 ;;
-        --prefix)          PREFIX="$2"; shift 2 ;;
-        --wheel-dir)       WHEEL_DIR="$2"; shift 2 ;;
-        --src-dir)         SRC_DIR="$2"; shift 2 ;;
-        --files-out)       FILES_OUT="$2"; shift 2 ;;
-        --pure)            IS_PURE="$2"; shift 2 ;;
-        --bundled)         IS_BUNDLED="$2"; shift 2 ;;
-        --isolated)        PY_ISOLATED="$2"; shift 2 ;;
-        --owner)           PKG_OWNER="$2"; shift 2 ;;
-        --group)           PKG_GROUP="$2"; shift 2 ;;
-        --modname)         PKG_MODNAME="$2"; shift 2 ;;
-        --binary-name)     BIN_ALIAS_NAME="$2"; shift 2 ;;
-        --global-default)  IS_GLOBAL_DEFAULT="$2"; shift 2 ;;
-        --clean-c-sources) CLEAN_C_SOURCES="$2"; shift 2 ;;
-        --wheelhouse)      WHEELHOUSE_DIR="$2"; shift 2 ;;
-        --allow-binary)    ALLOW_BINARY="$2"; shift 2 ;;
-        *) echo "ERROR: Unknown install option: $1" >&2; usage ;;
+        --python)          _require_arg "$1" "$#"; PYTHON_BIN="$2"; shift 2 ;;
+        --pyver)           _require_arg "$1" "$#"; PYVER="$2"; shift 2 ;;
+        --buildroot)       _require_arg "$1" "$#"; BUILDROOT="$2"; shift 2 ;;
+        --prefix)          _require_arg "$1" "$#"; PREFIX="$2"; shift 2 ;;
+        --wheel-dir)       _require_arg "$1" "$#"; WHEEL_DIR="$2"; shift 2 ;;
+        --src-dir)         _require_arg "$1" "$#"; SRC_DIR="$2"; shift 2 ;;
+        --files-out)       _require_arg "$1" "$#"; FILES_OUT="$2"; shift 2 ;;
+        --pure)            _require_arg "$1" "$#"; IS_PURE="$2"; shift 2 ;;
+        --bundled)         _require_arg "$1" "$#"; IS_BUNDLED="$2"; shift 2 ;;
+        --isolated)        _require_arg "$1" "$#"; PY_ISOLATED="$2"; shift 2 ;;
+        --owner)           _require_arg "$1" "$#"; PKG_OWNER="$2"; shift 2 ;;
+        --group)           _require_arg "$1" "$#"; PKG_GROUP="$2"; shift 2 ;;
+        --modname)         _require_arg "$1" "$#"; PKG_MODNAME="$2"; shift 2 ;;
+        --binary-name)     _require_arg "$1" "$#"; BIN_ALIAS_NAME="$2"; shift 2 ;;
+        --global-default)  _require_arg "$1" "$#"; IS_GLOBAL_DEFAULT="$2"; shift 2 ;;
+        --clean-c-sources) _require_arg "$1" "$#"; CLEAN_C_SOURCES="$2"; shift 2 ;;
+        --wheelhouse)      _require_arg "$1" "$#"; WHEELHOUSE_DIR="$2"; shift 2 ;;
+        --allow-binary)    _require_arg "$1" "$#"; ALLOW_BINARY="$2"; shift 2 ;;
+        -h|--help)         usage 0 ;;
+        *) echo "ERROR: Unknown install option: $1" >&2; usage 1 ;;
       esac
     done
 
-    [ -n "$PYTHON_BIN" ] && [ -n "$BUILDROOT" ] && [ -n "$WHEEL_DIR" ] && [ -n "$FILES_OUT" ] || usage
-    if [ ! -x "$PYTHON_BIN" ]; then
-      echo "ERROR: Python interpreter '$PYTHON_BIN' not found or not executable." >&2
-      exit 1
-    fi
+    [ -n "$PYTHON_BIN" ] && [ -n "$BUILDROOT" ] && [ -n "$WHEEL_DIR" ] && [ -n "$FILES_OUT" ] || usage 1
+    _require_python313 "$PYTHON_BIN"
 
     mapfile -t BUILT_WHEELS < <(find "$WHEEL_DIR" -maxdepth 1 -type f -name '*.whl' | sort)
     if [ "${#BUILT_WHEELS[@]}" -ne 1 ]; then
@@ -158,14 +231,29 @@ case "$SUBCMD" in
       ln -sf "python3" "${VENV_ROOT}/bin/python"
 
       # Strip buildroot prefix from pyvenv.cfg and activate* scripts so RPM check-buildroot passes
-      if [ -f "${VENV_ROOT}/pyvenv.cfg" ]; then
-        _py_home="$(dirname "$PYTHON_BIN")"
-        sed -i -e "s|^home = .*|home = ${_py_home}|" -e "s|${BUILDROOT}||g" "${VENV_ROOT}/pyvenv.cfg"
-      fi
-      if [ -d "${VENV_ROOT}/bin" ]; then
-        find "${VENV_ROOT}/bin" -maxdepth 1 -type f \( -name 'activate*' -o -name 'Activate*' \) \
-          -exec sed -i "s|${BUILDROOT}||g" {} +
-      fi
+      _py_home="$(dirname "$PYTHON_BIN")"
+      "$PYTHON_BIN" - "$VENV_ROOT" "$BUILDROOT" "$_py_home" << 'PYSTRIP'
+import sys
+from pathlib import Path
+
+venv_root, br, py_home = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+cfg = venv_root / "pyvenv.cfg"
+if cfg.is_file():
+    out = []
+    for ln in cfg.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+        if ln.startswith("home = "):
+            out.append(f"home = {py_home}\n")
+        else:
+            out.append(ln.replace(br, ""))
+    cfg.write_text("".join(out), encoding="utf-8")
+bin_dir = venv_root / "bin"
+if bin_dir.is_dir():
+    for entry in bin_dir.iterdir():
+        if entry.is_file() and not entry.is_symlink() and entry.name.lower().startswith("activate"):
+            txt = entry.read_text(encoding="utf-8", errors="replace")
+            if br in txt:
+                entry.write_text(txt.replace(br, ""), encoding="utf-8")
+PYSTRIP
 
       PIP_ARGS=(--python "${VENV_ROOT}/bin/python" install --no-compile --no-warn-script-location --ignore-installed)
       _wh="${WHEELHOUSE_DIR:-/opt/py-wheelhouse/${PYVER}}"
@@ -179,15 +267,14 @@ case "$SUBCMD" in
       fi
       "$PYTHON_BIN" -m pip "${PIP_ARGS[@]}" "$WHEEL_FILE"
 
-      # Rewrite buildroot python shebangs inside bundled venv bin/ (leave non-python scripts untouched)
+      # Rewrite buildroot python shebangs inside bundled venv bin/ via pathfix3.13.py
       if [ -d "${VENV_ROOT}/bin" ]; then
-        for f in "${VENV_ROOT}/bin/"*; do
-          [ -f "$f" ] && [ ! -L "$f" ] || continue
-          IFS= read -r _shebang < "$f" || true
-          if [[ "$_shebang" =~ ^#!.*python ]]; then
-            sed -i "1s|^#!.*|#!${PREFIX}/bin/python${PYVER}|" "$f"
-          fi
-        done
+        _pathfix="$(command -v pathfix3.13.py || command -v /usr/bin/pathfix3.13.py || true)"
+        if [ -z "$_pathfix" ] || [ ! -x "$_pathfix" ]; then
+          echo "ERROR: pathfix3.13.py is required to rewrite Python shebangs in '${VENV_ROOT}/bin'." >&2
+          exit 1
+        fi
+        "$_pathfix" -n -p -k -o 0 -t '*' -i "${PREFIX}/bin/python${PYVER}" "${VENV_ROOT}/bin"
       fi
     else
       echo "==> Installing wheel '${WHEEL_FILE}' into '${BUILDROOT}' (prefix: '${PREFIX}')..."
@@ -212,7 +299,7 @@ case "$SUBCMD" in
         if [ -f "${di}/${drop_f}" ]; then
           rm -f -- "${di}/${drop_f}"
           if [ -f "${di}/RECORD" ]; then
-            sed -i "/\/${drop_f},/d" "${di}/RECORD"
+            _record_filter "${di}" drop_suffix "${drop_f}"
           fi
         fi
       done
@@ -233,7 +320,7 @@ case "$SUBCMD" in
         _rel_sp="${_cfile#*site-packages/}"
         rm -f -- "$_cfile"
         if [ -n "$_rel_sp" ] && [ "$_rel_sp" != "$_cfile" ]; then
-          find "$BUILDROOT" -name RECORD -exec sed -i "\|^${_rel_sp//./\\.},|d" {} +
+          _record_filter "$BUILDROOT" drop_exact "${_rel_sp}"
         fi
       done < <(find "$BUILDROOT" -path "*/site-packages${_target_mod}/*" \( -name '*.c' -o -name '*.pyx' \) -type f -print0)
     fi
@@ -258,8 +345,7 @@ case "$SUBCMD" in
         fi
         if [ -n "$_base" ] && [ -f "$_base" ]; then
           rm -f -- "$f"
-          _f_re="${f//./\\.}"
-          find "$BUILDROOT" -name RECORD -exec sed -i "\|bin/${_f_re},|d" {} +
+          _record_filter "$BUILDROOT" drop_suffix "bin/${f}"
         fi
       done
 
@@ -269,8 +355,7 @@ case "$SUBCMD" in
         [[ "$f" == *"-${PYVER}" || "$f" == *"${PYVER}" ]] && continue
         mv -f -- "$f" "${f}-${PYVER}"
         ln -sf "${f}-${PYVER}" "${f}${PYVER}"
-        _f_re="${f//./\\.}"
-        find "$BUILDROOT" -name RECORD -exec sed -i "s|bin/${_f_re},|bin/${f}-${PYVER},|g" {} +
+        _record_filter "$BUILDROOT" replace_suffix "bin/${f}" "bin/${f}-${PYVER}"
 
         if [ "$IS_GLOBAL_DEFAULT" = "1" ]; then
           if [ -z "$BIN_ALIAS_NAME" ] || [ "$BIN_ALIAS_NAME" = "$f" ]; then

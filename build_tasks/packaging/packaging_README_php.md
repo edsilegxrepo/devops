@@ -59,7 +59,7 @@ This framework eliminates all five through a **DRY, dual-mode, template-driven a
 
 - **Shared Macro Layer ([`SOURCES/php-common.inc`](./SOURCES/php-common.inc)):** Single `%include` that leaves OS `/usr` mode intact by default and transparently remaps all standard Remi/Fedora PHP macros to `macros.php%{php_vertag}` under `--with isolated`.
 - **Master Spec Template ([`SPECS/pkg-php-template-xg.spec`](./SPECS/pkg-php-template-xg.spec)):** Copy-and-customize spec covering pure PECL, `-devel` / PDO / GitHub-forge tarballs, isolated `/opt/lib` C dependencies, and multi-backend cryptography (`aws-lc`, `openssl`, `openssl-cs`).
-- **Seamless Integration with C & Crypto Isolation Layers:** Pairs directly with [`iso-common.inc`](./SOURCES/iso-common.inc), [`crypto-common.inc`](./SOURCES/crypto-common.inc), [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh), and [`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) — kept byte-for-byte identical between `/usr/src/packages/TEMPLATE/SOURCES/` and `/usr/src/redhat/SOURCES/`.
+- **Seamless Integration with C & Crypto Isolation Layers:** Pairs directly with [`iso-common.inc`](./SOURCES/iso-common.inc), [`crypto-common.inc`](./SOURCES/crypto-common.inc), [`pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh), and [`pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) — all loaded directly via `%{_xg_tpl_src}/` (never copied into `SOURCES/` or declared as `Source95`–`99`).
 
 ---
 
@@ -88,13 +88,14 @@ A single spec file builds **two completely independent package families** with z
 - **Isolated mode prerequisites:**
   - `php86-cs-devel` installed (supplies `/usr/lib/rpm/macros.d/macros.php86`, defining `php86_*`, `__php*86`, and `pecl86_xmldir`). If missing, `php-common.inc` **fails fast** with `%{error:macros.php%{php_vertag} not found; install php%{php_vertag}%{_suffix}-devel}` instead of expanding empty macros.
   - `php86-cs-common` owns the shared directories `/opt/lib/php86/{etc/php*.d,lib64/php*/modules,share/{doc,tests}/pecl,var/lib/php/peclxml}`.
-  - `/etc/rpm/includes/macros-cs.inc` installed (loaded automatically by `iso-common.inc` or by `php-common.inc` if `%{srcbase}` is undefined).
+  - Run the one-time host bootstrap `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh` on each build host: it installs [`SOURCES/bootstrap/macros.cs-template`](./SOURCES/bootstrap/macros.cs-template) → `/etc/rpm/macros.cs-template` (defining `%{_xg_tpl_root}`, `%{_xg_tpl_src}`, `%{_xg_tpl_spec}`), always removes stale `/etc/rpm/includes/macros-cs.inc`, and warns if any `/etc/rpm/includes/*.inc` (e.g. `macros.perl-cs.inc`) still references it.
+  - `%{_xg_tpl_src}/macros-cs.inc` (loaded automatically by `iso-common.inc` or by `php-common.inc` if `%{srcbase}` is undefined).
 - **C-dependency extensions (`use_iso_deps=1` / `use_crypto=1`):** Corresponding `<dep>-cs-devel` packages installed under `/opt/lib/<dep>` (and `aws-lc-devel` or `openssl-cs-devel` when `use_crypto=1`).
 
 ### Edge Cases & Pitfalls Handled
 
 1. **Include Ordering (`%bcond_with isolated` & `iso-common.inc`):**
-   - `%bcond_with isolated` **must** appear **above** `%include %{_sourcedir}/php-common.inc`, or `%{with isolated}` evaluates false during include expansion.
+   - `%bcond_with isolated` **must** appear **above** `%include %{_xg_tpl_src}/php-common.inc`, or `%{with isolated}` evaluates false during include expansion.
    - `iso-common.inc` **must** be included **before** `php-common.inc`. `php-common.inc` detects `iso-common.inc` via `iso_strip_elf`: when absent (pure PECL), `php-common.inc` supplies standalone `__brp_check_rpaths` (`QA_RPATHS=0x0002`), `__os_install_post` (`brp-compress %{php_prefix_dir}`, `brp-strip`, `brp-strip-comment-note`, `__brp_check_rpaths`), and `__libsymlink_exclude_path` (appending `^%{srcbase}/.*$` with `|`). Unconditionally (for both OS and isolated PHP, and also directly in `php86-xg.spec`), `%__perlcompat_exclude_path` is set to `.*` so EL10's `perlcompat.attr` never emits empty `perl(:MODULE_COMPAT_)` requires on `/usr/lib64/httpd/modules/libphp*.so` or extension DSOs.
 2. **`%{name}` Inside `Source0:` / `Patch*:` Filenames:**
    - In isolated mode, `%{name}` expands to `php86-cs-*`. Specs **must** use literal `php-pecl-%{pecl_name}` (or `pkg_name` hardcoded to `php-lz4` / `php-snappy`, never `%global pkg_name %{name}`) for `Source0:` and `Patch*:` filenames.
@@ -117,12 +118,12 @@ flowchart TD
         BC["%bcond_with isolated\n%bcond_with tests / docs\nFeature toggles"]
     end
 
-    subgraph Shared["TEMPLATE/SOURCES/ (synced byte-for-byte to redhat/SOURCES/)"]
+    subgraph Shared["%{_xg_tpl_src}/ (via /etc/rpm/macros.cs-template)"]
         ISO["iso-common.inc\n(optional: C deps / crypto)"]
         PHP["php-common.inc\n(dual-mode PHP macro layer)"]
         CRY["crypto-common.inc\n(optional: aws-lc / openssl / openssl-cs)"]
-        STR["pkg-isostrip.sh (Source98)\n(strip DSOs, drop .la/.a)"]
-        CHK["pkg-checkiso.sh (Source99)\n(DT_NEEDED/RPATH/ldd gate)"]
+        STR["pkg-isostrip.sh\n(strip DSOs, drop .la/.a)"]
+        CHK["pkg-checkiso.sh\n(DT_NEEDED/RPATH/ldd gate)"]
     end
 
     subgraph Targets["Build Output Target"]
@@ -148,7 +149,7 @@ flowchart TD
 
 ### Build Lifecycle Flow
 
-1. **Header & Toggles:** Define `_build_id_links none`, `debug_package %{nil}`, `__channel xg`, `%bcond_with isolated` (plus `tests`, `docs`), and feature toggles (`has_devel`, `has_pdo`, `has_pecl_xml`, `use_iso_deps`, `use_crypto`, `with_iso_check`).
+1. **Header & Toggles:** Define `%bcond_with isolated` (plus `tests`, `docs`) and feature toggles (`has_devel`, `has_pdo`, `has_pecl_xml`, `use_iso_deps`, `use_crypto`, `with_iso_check`). (`_build_id_links none` and `debug_package %{nil}` are set by `php-common.inc`; `__channel` comes from `macros-cs.inc`.)
 2. **Macro Includes:** Conditionally include `iso-common.inc` (setting `is_library 0`, `has_bins 0`, `has_mans 0`, `with_static 0`, `iso_check_libdir %{nil}`), then `php-common.inc`, then conditionally `crypto-common.inc`.
 3. **Metadata & Dependencies:** Define `Name: %{php_pkg_prefix}-pecl-%{pecl_name}`, `Release: <N>.php%{__phptag}%{?dist}.%{__channel}`, `Source0` (never using `%{name}`), `%php_buildrequires`, `%php_requires_abi` (plus optional `%php_requires_pdo_abi`), isolated C-dep `BuildRequires`/`Requires`, and namespaced virtual `Provides`.
 4. **`%prep`:** Unpack tarball (`%setup -qc` for PECL tarballs with `package.xml`, or `%autosetup -p1 -n %{src_dir}` for GitHub forge tarballs), verify header version macro against `%{version}`, generate `40-%{pecl_name}.ini`, create `NTS/` (and `ZTS/` if `%{with_zts}`).
@@ -162,14 +163,15 @@ flowchart TD
 | Path (under `/usr/src/packages/TEMPLATE/`) | Role |
 | --- | --- |
 | [`SPECS/pkg-php-template-xg.spec`](./SPECS/pkg-php-template-xg.spec) | Master dual-mode RPM spec template for PHP PECL/extension packages |
-| [`SOURCES/php-common.inc`](./SOURCES/php-common.inc) | Dual-mode PHP macro layer (`php_vertag`, `php_pkg_prefix`, `php_prefix_dir`, macro remapping, standalone ELF/RPATH defaults, helper macros) |
-| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Shared `/opt/lib` isolation layer (`%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, `QA_RPATHS=0x0002`, EL10 exclusions) |
-| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Opt-in TLS/crypto backend selector (`aws-lc`, `openssl`, `openssl-cs`) |
-| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | `Source98`: ELF stripper with `--extra-dir` support for `%{php_extdir}` / `%{php_ztsextdir}` and `.la`/`.a` cleanup |
-| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | `Source99`: ELF `DT_NEEDED`/`DT_RPATH`/`ldd` leak verifier |
+| [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`SOURCES/bootstrap/macros.cs-template` → `/etc/rpm/macros.cs-template`, defines `%{_xg_tpl_root}`/`%{_xg_tpl_src}`/`%{_xg_tpl_spec}`, removes stale `/etc/rpm/includes/macros-cs.inc`) |
+| [`SOURCES/php-common.inc`](./SOURCES/php-common.inc) | Dual-mode PHP macro layer (`php_vertag`, `php_pkg_prefix`, `php_prefix_dir`, macro remapping, `%{xg_enable_dts}`, standalone ELF/RPATH defaults, helper macros) |
+| [`SOURCES/iso-common.inc`](./SOURCES/iso-common.inc) | Shared `/opt/lib` isolation layer (`%iso_setup_env`, `%iso_strip_elf`, `%iso_check_elf`, `QA_RPATHS=0x0002`, `%{xg_enable_dts}`, EL10 exclusions) |
+| [`SOURCES/crypto-common.inc`](./SOURCES/crypto-common.inc) | Opt-in TLS/crypto backend selector (`aws-lc`, `openssl` with `>= 3.5` BR/Requires, `openssl-cs` with stem `crypto_soname_regex=lib(ssl|crypto)%{crypto_soname}`) |
+| [`SOURCES/pkg-isostrip.sh`](./SOURCES/pkg-isostrip.sh) | ELF stripper with `--extra-dir` support for `%{php_extdir}` / `%{php_ztsextdir}` and `.la`/`.a` cleanup (deletes both regular files and symlinks in both `--libdir` and `--extra-dir`; loaded via `%{_xg_tpl_src}/`) |
+| [`SOURCES/pkg-checkiso.sh`](./SOURCES/pkg-checkiso.sh) | ELF `DT_NEEDED`/`DT_RPATH`/`ldd` leak verifier (loaded via `%{_xg_tpl_src}/`) |
 | [`packaging_README_php.md`](./packaging_README_php.md) | This reference guide |
 
-> **Sync requirement:** Keep `php-common.inc`, `iso-common.inc`, `crypto-common.inc`, `pkg-isostrip.sh`, and `pkg-checkiso.sh` byte-for-byte identical between `/usr/src/packages/TEMPLATE/SOURCES/` and `/usr/src/redhat/SOURCES/`.
+> **Single source of truth:** Shared helpers (`php-common.inc`, `iso-common.inc`, `crypto-common.inc`, `pkg-isostrip.sh`, `pkg-checkiso.sh`) are loaded directly via `%{_xg_tpl_src}/` (from `/etc/rpm/macros.cs-template`, installed by `SOURCES/bootstrap/install.sh`) — do **not** copy them into `SOURCES/` or declare `Source95`–`99` for them, so old `*.src.rpm` installs can never overwrite newer helpers. `pkg-lint.sh` Stage `[2/4]` enforces that no obsolete template copies remain in `TOPDIR/SOURCES`.
 
 ### Include Ordering & Macro Precedence (Sequence Diagram)
 
@@ -217,7 +219,7 @@ sequenceDiagram
 
 ### 49-Spec Stack Inventory & Build Layers
 
-All 49 PHP specs (`php86-xg.spec` + 48 extensions) are built in strict topological order (orchestrated across the wider stack by `/usr/src/redhat/rebuild-stack.sh`, a stack-wide build tool not specific to PHP):
+All 49 PHP specs (`php86-xg.spec` + 48 extensions) are built in strict topological order (orchestrated across the wider stack by `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh`, a stack-wide build tool not specific to PHP):
 
 | Layer | Count | Specs |
 | --- | ---: | --- |
@@ -271,9 +273,9 @@ rpmbuild -bb --with isolated --define 'php_vertag 85' SPECS/php-pecl-<pecl_name>
 ### Core Toolchain & Helper Scripts
 
 - **Build basics:** `rpm-build`, `make`, `%{?dtsprefix}gcc` (and `%{?dtsprefix}gcc-c++` when needed — `gcc-toolset-14-*` on EL8/EL9, native GCC 14+ on EL10+), `autoconf`, `automake`, `libtool` (when running `phpize`), `binutils`, `pkgconfig`.
-  - `php-common.inc` defines `dtsprefix` (`gcc-toolset-14-` on EL8/EL9, empty on EL10+), `dtsenable`, and appends `; source scl_source enable gcc-toolset-14 || :` to `%___build_pre` on EL8/EL9 so every scriptlet uses GCC 14+ automatically (no per-spec `%{?dtsenable}` boilerplate needed). `php86-xg.spec` applies the same GCC 14+ block directly (with `dtsenable %{nil}`).
+  - `php-common.inc` invokes `%{xg_enable_dts}` (shared with `iso-common.inc` and `perl-common.inc` from `macros-cs.inc`): defines `dtsprefix` (`gcc-toolset-14-` on EL8/EL9, empty on EL10+), `dtsenable`, and appends `gcc-toolset-14` activation via deferred `___build_pre` inside `__spec_build_pre` (no eager freezing at `%include` time; safe no-op on EL10+ or when `gcc-toolset-14` is absent) so no per-spec `%{?dtsenable}` boilerplate is needed.
 - **PHP runtime devel:** `php-devel` + `php-pear` (OS mode), or `php%{php_vertag}-cs-devel` (isolated mode).
-- **Shared helpers:** `pkg-isostrip.sh` (`Source98`) and `pkg-checkiso.sh` (`Source99`) for extensions with `use_iso_deps=1` or `use_crypto=1`.
+- **Shared helpers:** `pkg-isostrip.sh` and `pkg-checkiso.sh` (loaded via `%{_xg_tpl_src}/`) for extensions with `use_iso_deps=1` or `use_crypto=1`.
 
 ### Macro Remapping Reference (`php-common.inc`)
 
@@ -304,7 +306,7 @@ In `--with isolated` mode, `php-common.inc` remaps every standard Remi/Fedora PH
 | `%changelog` strictness | Strict date/order/desc | Strict | Strict | Day-of-week required, descending order, non-empty bullet |
 | `libsymlink.attr` | N/A | N/A | Active | Excluded via `__libsymlink_exclude_path` (`^%{srcbase}/.*$`) |
 | `perlcompat.attr` | N/A | N/A | Empty `MODULE_COMPAT_` bug | Set `__perlcompat_exclude_path .*` unconditionally in `php-common.inc` and `php86-xg.spec` (covers `/usr/lib64/httpd/modules/libphp*.so` too) |
-| Compiler (GCC 14+) | `gcc-toolset-14` via `dtsprefix` + `%___build_pre` | `gcc-toolset-14` via `dtsprefix` + `%___build_pre` | Native GCC 14+ | Use `BuildRequires: %{?dtsprefix}gcc` (and `gcc-c++`); `php-common.inc` and `php86-xg.spec` handle SCL enablement automatically |
+| Compiler (GCC 14+) | `gcc-toolset-14` via `%{xg_enable_dts}` (deferred `__spec_build_pre`) | `gcc-toolset-14` via `%{xg_enable_dts}` (deferred `__spec_build_pre`) | Native GCC 14+ | Use `BuildRequires: %{?dtsprefix}gcc` (and `gcc-c++`); `%{xg_enable_dts}` handles SCL enablement safely (no-op on EL10+ or when `gcc-toolset-14` is absent) |
 | Same-NEVRA reinstall digest check | Strict | Strict | Strict | Pass `--replacepkgs --replacefiles` to `rpm -Uvh` when reinstalling same-NEVRA RPMs |
 
 ---
@@ -327,13 +329,13 @@ In `--with isolated` mode, `php-common.inc` remaps every standard Remi/Fedora PH
 
 Extensions with `use_crypto 1` (`crypto`, `event`, `grpc`, `http`, `imap`, `mongodb`) support three profiles via `--define 'crypto_lib <profile>'`:
 
-| Profile | Library Path | Default `pkg-config` | Forbidden OS Needed | `iso_check_stems` |
+| Profile | Library Path | Default `pkg-config` | Forbidden OS / Cross-Stack Needed | `iso_check_stems` |
 | --- | --- | --- | --- | --- |
-| `aws-lc` *(default)* | `/opt/lib/aws-lc` | `aws-lc` | `libssl\.so\.[0-9]+\|libcrypto\.so\.[0-9]+` | `libssl libcrypto` |
-| `openssl` | `/usr` (OS 3.5.x) | `openssl` | *(none)* | *(none)* |
-| `openssl-cs` | `/opt/lib/openssl` | `openssl41` | *(none)* | `libssl libcrypto` |
+| `aws-lc` *(default)* | `/opt/lib/aws-lc` | `aws-lc` | `libssl\.so\.[0-9]+\|libcrypto\.so\.[0-9]+\|libssl41\.so.*\|libcrypto41\.so.*` | `libssl libcrypto` |
+| `openssl` | `/usr` (OS 3.5.x, `>= 3.5` BR/Requires) | `openssl` | `libssl-awslc\.so.*\|libcrypto-awslc\.so.*\|libssl41\.so.*\|libcrypto41\.so.*` | *(none)* |
+| `openssl-cs` | `/opt/lib/openssl` (stem `crypto_soname_regex=lib(ssl|crypto)%{crypto_soname}`) | `openssl41` | `libssl\.so\.[0-9]+\|libcrypto\.so\.[0-9]+\|libssl-awslc\.so.*\|libcrypto-awslc\.so.*` | `libssl libcrypto` |
 
-In [pkg-php-template-xg.spec](./SPECS/pkg-php-template-xg.spec), `%iso_setup_env`, `pkg-isostrip.sh`, and `%iso_check_elf` are gated on `%{use_iso_deps}` (which `crypto-common.inc` promotes to `1` whenever `crypto_is_iso=1`). Choosing `--define 'crypto_lib openssl'` with `use_iso_deps=0` skips those isolation steps automatically.
+In [pkg-php-template-xg.spec](./SPECS/pkg-php-template-xg.spec), `%php_iso_setup_env` is gated on `%{use_iso_deps}` (promoted to `1` whenever `crypto_is_iso=1`), while `%php_strip_ext` (`pkg-isostrip.sh`) and `%iso_check_elf` (`pkg-checkiso.sh`, guarded by `%{with_iso_check}`) run whenever `%{use_iso_deps} || %{use_crypto}` — so even `--define 'crypto_lib openssl'` builds get stripped and checked against forbidden `aws-lc`/`openssl-cs` leaks.
 
 ### ELF Verification & Stripping Pipeline
 
@@ -344,7 +346,7 @@ In [pkg-php-template-xg.spec](./SPECS/pkg-php-template-xg.spec), `%iso_setup_env
 
 ## 7. Code Quality & Best Practices Checklist
 
-- [ ] `%bcond_with isolated` is placed **before** `%include %{_sourcedir}/php-common.inc`.
+- [ ] `%bcond_with isolated` is placed **before** `%include %{_xg_tpl_src}/php-common.inc`.
 - [ ] When `use_iso_deps=1` or `use_crypto=1`, `iso-common.inc` is included **before** `php-common.inc`, with `is_library 0` and `iso_check_libdir %{nil}`.
 - [ ] `Source0:` and `Patch*:` filenames do **not** contain `%{name}` (use literal `php-pecl-%{pecl_name}` or `%{pecl_name}`).
 - [ ] No `%{?filter_setup}` (would disable internal dependency generator and break `%__requires_exclude`).
@@ -352,9 +354,9 @@ In [pkg-php-template-xg.spec](./SPECS/pkg-php-template-xg.spec), `%iso_setup_env
 - [ ] No hardcoded `/etc/php.d`, `/usr/lib64/php`, `/usr/include/php`, `/usr/share/{doc,tests}/pecl`, or `/var/lib/php/peclxml`.
 - [ ] `php-pear` and `%post`/`%postun` (`%{pecl_install}`/`%{pecl_uninstall}`) are guarded by `%if %{without isolated}`.
 - [ ] All literal `%` inside `#` comments are escaped as `%%`.
-- [ ] `with_zts` is defined **after** `%include %{_sourcedir}/php-common.inc`.
+- [ ] `with_zts` is defined **after** `%include %{_xg_tpl_src}/php-common.inc`.
 - [ ] `%check` runs both NTS and ZTS `--no-php-ini` module load tests (plus `%iso_check_elf` when linking `/opt/lib` C libs).
-- [ ] Use `BuildRequires: %{?dtsprefix}gcc` (and `%{?dtsprefix}gcc-c++` for C++ extensions) so EL8/EL9 pull `gcc-toolset-14-*` and EL10+ uses native GCC 14+ (enabled automatically by `php-common.inc` via `%___build_pre`).
+- [ ] Use `BuildRequires: %{?dtsprefix}gcc` (and `%{?dtsprefix}gcc-c++` for C++ extensions) so EL8/EL9 pull `gcc-toolset-14-*` and EL10+ uses native GCC 14+ (enabled automatically by `%{xg_enable_dts}` via deferred `__spec_build_pre`).
 - [ ] Emit a single non-`-cs` `.src.rpm` per spec: run OS pass with `rpmbuild -ba --without isolated` and isolated pass with `rpmbuild -bb --with isolated`.
 - [ ] `%changelog` has day-of-week, descending chronological order, and non-empty descriptions.
 
@@ -393,7 +395,7 @@ All six feature toggles use `%{!?<flag>:%global <flag> <default>}`, supporting b
 
 ### Helper Macro Reference (`php-common.inc`)
 
-`php-common.inc` unconditionally sets `_build_id_links none`, `debug_package %{nil}`, `__channel xg`, `__perlcompat_exclude_path .*`, GCC 14+ (`dtsprefix`, `dtsenable`, and `%___build_pre` on EL8/EL9), `with_zts` (evaluated after `__ztsphp` is finalized), and clears `with_tests`/`with_docs` unless `--with tests`/`--with docs` was passed (preventing `iso-common.inc`'s `0` default from activating RPM's definedness-based `%{with ...}` checks).
+`php-common.inc` unconditionally sets `_build_id_links none`, `debug_package %{nil}`, `__perlcompat_exclude_path .*`, `%{xg_enable_dts}` (shared `gcc-toolset-14` activation via deferred `__spec_build_pre`, safe no-op on EL10+ or when `gcc-toolset-14` is absent), `php_vertag` (defaulting to `%{iso_php_vertag}`), and `with_zts` (evaluated after `__ztsphp` is finalized). `__channel` (`xg`) is supplied by `macros-cs.inc` rather than `php-common.inc`, and `php-common.inc` does **not** clear `with_tests`/`with_docs`.
 
 | Macro | Expansion / Purpose |
 | --- | --- |
@@ -403,20 +405,20 @@ All six feature toggles use `%{!?<flag>:%global <flag> <default>}`, supporting b
 | `%php_iso_setup_env` | Runs `%iso_setup_env`, `unset LIBS`, appends system `PKG_CONFIG_PATH` |
 | `%php_prep_makefile` | Rewrites `INSTALL_ROOT` → `DESTDIR` in `Makefile.global` or `build/Makefile.global` |
 | `%php_clean_buildroot` | Safely removes `%{buildroot}` (refuses critical system paths) |
-| `%php_strip_ext` | Runs `bash %{SOURCE98} --extra-dir %{buildroot}%{php_extdir}` (+ ZTS when `%{with_zts}`) `--remove-la --remove-a` |
+| `%php_strip_ext` | Runs `bash %{_xg_tpl_src}/pkg-isostrip.sh --extra-dir %{buildroot}%{php_extdir}` (+ ZTS when `%{with_zts}`) `--remove-la --remove-a` (deletes both regular files and symlinks matching `*.la`/`*.a` in `--extra-dir` and `--libdir`) |
 | `%php_check_load [mod]` | Minimal `--no-php-ini` load smoke test for NTS (and ZTS when `%{with_zts}`); defaults to `%{pecl_name}` |
 | `%php_check_version hdr mac` | Verifies `#define <mac>` in `<hdr>` matches `%{version}` (space or tab delimited) |
 | `%php_install_pecl_docs [dir]` | Installs `role="doc"` files from `package.xml` into `%{pecl_docdir}/%{pecl_name}` |
 | `%php_install_pecl_tests [dir]` | Installs `role="test"` files from `package.xml` into `%{pecl_testdir}/%{pecl_name}` |
 
-> **Note:** Specs should use `%if %{with tests}` / `%if %{with docs}` (not `%if %{with_tests}` / `%if %{with_docs}`), since `php-common.inc` undefines `with_tests`/`with_docs` unless explicitly passed.
+> **Note:** Specs should use `%if %{with tests}` / `%if %{with docs}` (not `%if %{with_tests}` / `%if %{with_docs}`), because RPM `%bcond_with` defines `with_*` only when `--with` is passed on the command line (and `php-common.inc` does not clear them).
 
 ### `pkg-isostrip.sh` & `pkg-checkiso.sh` Options
 
-- **`pkg-isostrip.sh` (`Source98`):** `--libdir <dir>`, `--bindir <dir>`, `--sbindir <dir>`, `--extra-dir <dir>` *(repeatable — pass `%{buildroot}%{php_extdir}` and `%{buildroot}%{php_ztsextdir}`)*, `--remove-la`, `--remove-a`.
-- **`pkg-checkiso.sh` (`Source99`):** `--buildroot <dir>`, `--srcbase <dir>`, `--libdir <dir>`, `--preload-dir <dir>`, `--libsubdir <dir>`, `--forbidden <regex>`, `--deps <list>`, `--stems <list>`, `--no-allow-rpath`.
+- **`pkg-isostrip.sh`:** `--libdir <dir>`, `--bindir <dir>`, `--sbindir <dir>`, `--extra-dir <dir>` *(repeatable — pass `%{buildroot}%{php_extdir}` and `%{buildroot}%{php_ztsextdir}`)*, `--remove-la`, `--remove-a` *(both delete regular files and symlinks via `-type f -o -type l` in both `--libdir` and `--extra-dir`)*.
+- **`pkg-checkiso.sh`:** `--buildroot <dir>`, `--srcbase <dir>`, `--libdir <dir>`, `--preload-dir <dir>`, `--libsubdir <dir>`, `--forbidden <regex>`, `--deps <list>`, `--stems <list>`, `--no-allow-rpath`.
 
-> **Stack orchestration:** Batch builds across the full stack (including PHP via `--scope php`) are handled by `/usr/src/redhat/rebuild-stack.sh`, which runs `-ba --without isolated` (emitting the single non-`-cs` `.src.rpm`) followed by `-bb --with isolated` (binary `-cs` RPMs only) for every PHP spec. Because it is a stack-wide tool covering non-PHP tiers as well, it is not documented in detail here.
+> **Stack orchestration:** Batch builds across the full stack (including PHP via `--scope php`) are handled by `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh`, which runs `-ba --without isolated` (emitting the single non-`-cs` `.src.rpm`) followed by `-bb --with isolated` (binary `-cs` RPMs only) for every PHP spec. Because it is a stack-wide tool covering non-PHP tiers as well, it is not documented in detail here.
 
 ---
 
@@ -425,9 +427,12 @@ All six feature toggles use `%{!?<flag>:%global <flag> <default>}`, supporting b
 ### Scenario A: Pure PECL Extension (Zero `/opt/lib` C Deps)
 
 ```bash
+# One-time host prerequisite (once per build host):
+/usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+
 cp /usr/src/packages/TEMPLATE/SPECS/pkg-php-template-xg.spec SPECS/php-pecl-myext-xg.spec
-cp /usr/src/packages/TEMPLATE/SOURCES/php-common.inc SOURCES/
 ```
+*(Shared helpers load directly via `%{_xg_tpl_src}/`.)*
 Keep `use_iso_deps 0` and `use_crypto 0`, replace `<placeholder>` fields, and build:
 ```bash
 rpmbuild -ba --without isolated SPECS/php-pecl-myext-xg.spec    # OS /usr PHP + single non-cs .src.rpm
@@ -436,7 +441,7 @@ rpmbuild -bb --with isolated SPECS/php-pecl-myext-xg.spec       # /opt/lib/php86
 
 ### Scenario B: Extension Linking Isolated `/opt/lib` C Libraries
 
-Copy `iso-common.inc`, `pkg-isostrip.sh`, and `pkg-checkiso.sh` into `SOURCES/`, then set:
+Set:
 ```rpm
 %global use_iso_deps         1
 %global libdep1              libssh2
@@ -449,7 +454,7 @@ Copy `iso-common.inc`, `pkg-isostrip.sh`, and `pkg-checkiso.sh` into `SOURCES/`,
 
 ### Scenario C: Crypto-Backed Extension (`crypto-common.inc`)
 
-Copy `crypto-common.inc` alongside `iso-common.inc`, `pkg-isostrip.sh`, and `pkg-checkiso.sh`, set `%global use_crypto 1`, and select any backend at build time:
+Set `%global use_crypto 1` and select any backend at build time:
 ```bash
 rpmbuild -bb --with isolated SPECS/php-pecl-crypto-xg.spec                               # aws-lc (default)
 rpmbuild -bb --with isolated --define 'crypto_lib openssl' SPECS/php-pecl-crypto-xg.spec

@@ -2,14 +2,13 @@
 # RPM Spec Template for Dual-Mode PHP PECL/Extension Packages (EL8+)
 # ==============================================================================
 #
+# PREREQUISITE (once per build host):
+#   /usr/src/packages/TEMPLATE/SOURCES/bootstrap/install.sh
+#   (installs /etc/rpm/macros.cs-template defining %%{_xg_tpl_root} / %%{_xg_tpl_src})
+#
 # INSTRUCTIONS FOR CREATING A NEW PHP EXTENSION PACKAGE:
-#   1. Copy this template and shared helpers into SPECS/ and SOURCES/:
+#   1. Copy this template into SPECS/ (shared helpers are loaded directly from /usr/src/packages/TEMPLATE/SOURCES/):
 #        cp /usr/src/packages/TEMPLATE/SPECS/pkg-php-template-xg.spec SPECS/php-pecl-<pecl_name>-xg.spec
-#        cp /usr/src/packages/TEMPLATE/SOURCES/php-common.inc SOURCES/
-#        # When linking isolated /opt/lib C libraries (use_iso_deps=1 or use_crypto=1):
-#        cp /usr/src/packages/TEMPLATE/SOURCES/{iso-common.inc,pkg-isostrip.sh,pkg-checkiso.sh} SOURCES/
-#        # When using the multi-backend crypto selector (use_crypto=1):
-#        cp /usr/src/packages/TEMPLATE/SOURCES/crypto-common.inc SOURCES/
 #   2. Set feature toggles below:
 #        has_devel:        1 = ship -devel subpackage with headers under %%{php_incldir}/ext/%%{pecl_name}
 #        has_pdo:          1 = emit %%php_requires_pdo_abi (for PDO driver extensions)
@@ -36,7 +35,7 @@
 #   rpmbuild -ba --with isolated --define 'crypto_lib openssl-cs' SPECS/php-pecl-<pecl_name>-xg.spec
 #
 # BEST PRACTICES & GOTCHAS (EL8 / EL9 / EL10):
-#   - Keep %%bcond_with isolated ABOVE %%include %%{_sourcedir}/php-common.inc.
+#   - Keep %%bcond_with isolated ABOVE %%include %%{_xg_tpl_src}/php-common.inc.
 #   - When use_iso_deps=1 or use_crypto=1, include iso-common.inc BEFORE php-common.inc
 #     so iso_strip_elf is defined and php-common.inc skips standalone __os_install_post.
 #   - Never use %%{name} in Source0:/Patch*: filenames (use literal php-pecl-%%{pecl_name}
@@ -69,7 +68,7 @@
 
 # Load iso-common.inc BEFORE php-common.inc when linking isolated /opt/lib C libraries
 %if %{use_iso_deps} || %{use_crypto}
-%include %{_sourcedir}/iso-common.inc
+%include %{_xg_tpl_src}/iso-common.inc
 %global is_library        0
 %global has_bins          0
 %global has_mans          0
@@ -79,7 +78,7 @@
 %endif
 
 # Dual-mode PHP macro layer (defaults to php_vertag=86; override with --define 'php_vertag XX')
-%include %{_sourcedir}/php-common.inc
+%include %{_xg_tpl_src}/php-common.inc
 
 # Dependent isolated C libraries (active when use_iso_deps = 1)
 # libdepN = directory name under %%{srcbase} (e.g. libssh2, hiredis)
@@ -99,7 +98,7 @@
 
 # Opt-in multi-backend crypto selector (aws-lc default, openssl OS 3.5.x, openssl-cs soname 41)
 %if %{use_crypto}
-%include %{_sourcedir}/crypto-common.inc
+%include %{_xg_tpl_src}/crypto-common.inc
 %if %{crypto_is_iso}
 %global use_iso_deps         1
 %global iso_extra_deps       %{?iso_extra_deps} %{crypto_dep}
@@ -120,12 +119,12 @@
 # Exclude isolated dependency SONAMEs (and empty EL10 perl(:MODULE_COMPAT_)) from auto-requires
 %if %{use_iso_deps} || %{use_crypto}
 %if "%{?libsoname_regex}" != ""
-%global __requires_exclude ^(%{libsoname_regex}|perl\\(:MODULE_COMPAT_.*)( .*|$)
+%global __requires_exclude ^(%{libsoname_regex}|perl\\(:MODULE_COMPAT_.*\\))( .*|$)
 %else
-%global __requires_exclude ^perl\\(:MODULE_COMPAT_.*$
+%global __requires_exclude ^perl\\(:MODULE_COMPAT_.*\\)$
 %endif
 %if %{use_crypto} && "%{?crypto_soname_regex}" != ""
-%global __requires_exclude %{__requires_exclude}|^%{crypto_soname_regex}
+%global __requires_exclude %{__requires_exclude}|^%{crypto_soname_regex}\\.so.*
 %endif
 %endif
 
@@ -154,21 +153,12 @@ Summary:        <summary>
 License:        <license>
 URL:            https://pecl.php.net/package/%{pecl_name}
 Source0:        https://pecl.php.net/get/%{pecl_name}-%{version}.tgz
-Source96:       php-common.inc
-%if %{use_crypto}
-Source95:       crypto-common.inc
-%endif
-%if %{use_iso_deps} || %{use_crypto}
-Source97:       iso-common.inc
-Source98:       pkg-isostrip.sh
-Source99:       pkg-checkiso.sh
-%endif
 # Patch filenames MUST NOT use %%{name} (use literal php-pecl-%%{pecl_name}-*.patch)
 # Patch0:       php-pecl-%%{pecl_name}-fix.patch
 
 BuildRequires:  make
-# php-common.inc defines dtsprefix (gcc-toolset-14- on EL8/EL9, empty on EL10+)
-# and enables gcc-toolset-14 automatically in %%___build_pre.
+# php-common.inc calls %%{xg_enable_dts}: defines dtsprefix (gcc-toolset-14- on EL8/EL9,
+# empty on EL10+) and enables gcc-toolset-14 automatically in deferred %%__spec_build_pre.
 BuildRequires:  %{?dtsprefix}gcc
 # Emits BuildRequires: %%{php_pkg_prefix}-devel (+ %%{php_pkg_prefix}-pear in OS mode)
 %php_buildrequires
@@ -314,13 +304,13 @@ install -D -p -m 0644 %{ini_name} %{buildroot}%{php_ztsinidir}/%{ini_name}
 %endif
 
 # Strip extension DSOs and remove libtool/static artifacts when using iso-common.inc
-%if %{use_iso_deps}
+%if %{use_iso_deps} || %{use_crypto}
 %php_strip_ext
 %endif
 
 
 %check
-%if %{use_iso_deps} && %{with_iso_check}
+%if (%{use_iso_deps} || %{use_crypto}) && %{with_iso_check}
 %iso_check_elf
 %endif
 
@@ -364,6 +354,7 @@ fi
 %license %{src_dir}/LICENSE
 %{pecl_xmldir}/%{name}.xml
 %if %{with docs}
+# Verify package.xml contains role="doc" entries before packaging %%{pecl_docdir}/%%{pecl_name}
 %doc %{pecl_docdir}/%{pecl_name}
 %endif
 %else
@@ -381,6 +372,7 @@ fi
 %if %{has_devel}
 %files devel
 %if %{has_pecl_xml}
+# Verify package.xml contains role="test" entries before packaging %%{pecl_testdir}/%%{pecl_name}
 %doc %{pecl_testdir}/%{pecl_name}
 %endif
 %{php_incldir}/ext/%{pecl_name}
