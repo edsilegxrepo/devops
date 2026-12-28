@@ -197,6 +197,10 @@ The script processes parameters non-positionally:
 | `RUST_STRICT_UNLOCKED` | `false` | Set `true` to fail instead of falling back to the bundled `Cargo.lock` / registry `--locked` if fetching, `cargo update`, or building updated dependencies fails (contradicts `RUST_CARGO_LOCKED=true`). |
 | `RUST_CARGO_CACHE_DIR` | Ephemeral temp dir | Persistent `CARGO_HOME` override (files created as `root` may be root-owned). |
 | `RUST_CRATE_WORK_ROOT` | `/opt/install` (or temp dir) | Optional parent directory for temporary `.crate` extraction and `cargo update` builds. |
+| `RUST_CACHE_BASE` | `/var/cache/rust` | Base cache directory for Rust build caches (derives default `SCCACHE_DIR`; root-safe default avoids shared `/tmp`). |
+| `SCCACHE_DIR` | `${RUST_CACHE_BASE}/sccache` | Persistent `sccache` directory (created automatically; `RUSTC_WRAPPER` is disabled if unwritable). |
+| `RUSTC_WRAPPER` | *(unset)* | Optional wrapper (e.g., `sccache`). Health-checked via `--version`; auto-unset when compiling `sccache` itself, broken, or missing. |
+| `SCCACHE_CACHE_SIZE` | `5G` | Maximum `sccache` disk cache size. |
 
 > [!NOTE]
 > **Linter Update and Rebuilding Strategy**
@@ -341,6 +345,7 @@ Runs in informational mode as any user (no root permissions required) to report 
   cargo-semver-checks    Not Installed   -
   cargo-tarpaulin        Not Installed   -
   cargo-udeps            Not Installed   -
+  sccache                Not Installed   -
   clippy                 Installed       0.1.96 (ac68faa20c 2026-05-25)
   rust-analyzer          Installed       1.96.0 (ac68faa 2026-05-25)
   rustfmt                Installed       1.9.0-stable (ac68faa20c 2026-05-25)
@@ -401,6 +406,7 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
     "cargo-semver-checks": "not_installed",
     "cargo-tarpaulin": "not_installed",
     "cargo-udeps": "not_installed",
+    "sccache": "not_installed",
     "clippy": "installed",
     "rust-analyzer": "installed",
     "rustfmt": "installed"
@@ -459,6 +465,10 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
       "version": "-"
     },
     "cargo-udeps": {
+      "status": "not_installed",
+      "version": "-"
+    },
+    "sccache": {
       "status": "not_installed",
       "version": "-"
     },
@@ -542,7 +552,7 @@ To achieve fast, reproducible linter deployments across multiple build agents of
    ```bash
    sudo /opt/scripts/rust_upgrade.sh --auto --package-citools
    ```
-   This auto-detects the stable compiler, builds the 11 third-party cargo crates (producing 14 cargo-tool executables including `cargo-c`'s 4 binaries, plus the builtin components), and packages them atomically to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
+   This auto-detects the stable compiler, builds the 12 third-party cargo crates (producing 15 cargo-tool executables including `cargo-c`'s 4 binaries and `sccache`, plus the builtin components), and packages them atomically to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
 
 2. **Deploy Subordinate Build Agents**:
    Distribute the generated archive to target servers and extract it directly into their Rust paths, avoiding compilation time or external dependency fetches:
@@ -576,8 +586,9 @@ This section is the authoritative reference for every tool installed by `--linte
 | **cargo-c** | C-ABI Build | Cargo tool | Installs `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest` to build/install C-ABI libs, headers, and `.pc` files |
 | **cargo-outdated** | Performance | Cargo tool | Reports crate dependencies that have newer versions available |
 | **cargo-udeps** | Analysis | Cargo tool | Unused dependency detection (built and run with `RUSTC_BOOTSTRAP=1`) |
+| **sccache** | Build Cache | Cargo tool | Shared compilation cache wrapper (`RUSTC_WRAPPER=sccache`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`) |
 
-> **Note:** `rust_cargo_install_tool` defaults to **unlocked** dependency resolution (equivalent to `cargo update` before compiling) to pull patched transitive dependencies, with a guarded `--locked` fallback and end-of-run security summary warning for any crate that falls back. Set `RUST_CARGO_LOCKED=true` for strict `--locked` builds, or `RUST_STRICT_UNLOCKED=true` to disable the fallback and fail instead. Compilation failures during `--linters` are **fatal** (`exit 16`), and packaging failures exit `18`, ensuring CI/CD pipelines never silently publish incomplete linter archives. Missing `cargo` emits an error and returns `1`. Non-zero `--version` probes in `--detect` are reported as `Broken` (`"broken"`).
+> **Note:** `rust_cargo_install_tool` defaults to querying `index.crates.io` with MSRV filtering, downloading SHA-256-verified `.crate` archives from `static.crates.io`, running `cargo update`, and installing from `--path --locked --force` to pull patched transitive dependencies, with a guarded fallback to the bundled `Cargo.lock` / registry `--locked` and end-of-run security summary warning for any crate that falls back. Set `RUST_CARGO_LOCKED=true` for strict `--locked` builds, or `RUST_STRICT_UNLOCKED=true` to disable the fallback and fail instead. Compilation failures during `--linters` are **fatal** (`exit 16`), and packaging failures exit `18`, ensuring CI/CD pipelines never silently publish incomplete linter archives. Missing `cargo` emits an error and returns `1`. Non-zero `--version` probes in `--detect` are reported as `Broken` (`"broken"`).
 
 ---
 
@@ -697,6 +708,15 @@ These tools perform deep structural analysis of your code and dependency graph t
 - **Installed binaries:** `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest` (no `cargo-c` executable exists)
 - **Objective:** Build, test, and install C-ABI-compatible libraries (`.so`/`.a`/`.dll`), generated C headers (`.h`), and `pkg-config` (`.pc`) files from Rust crates.
 - **Notes:** On Linux, `cargo-c` requires OpenSSL development headers and may also need `zlib` and `libcurl` headers (warnings are emitted when absent). All 4 installed binaries are tracked individually in `--detect` and bundled by `--package-citools`.
+
+---
+
+### 7.8 Build Caching (`sccache`)
+
+- **Type:** Cargo tool
+- **Install:** `cargo install sccache` (via `rust_cargo_install_tool`; `RUSTC_WRAPPER` is auto-unset while building `sccache` itself)
+- **Objective:** Cache compiled Rust artifacts across builds and tool updates to speed up rebuilds.
+- **Notes:** Honor `RUST_CACHE_BASE` (default `/var/cache/rust` on Linux), `SCCACHE_DIR` (default `${RUST_CACHE_BASE}/sccache`), `SCCACHE_CACHE_SIZE` (default `5G`), and `RUSTC_WRAPPER` (health-checked with `--version`; auto-unset if missing, broken, or if `SCCACHE_DIR` is not writable). Active daemons are stopped cleanly via `rust_stop_sccache_server` after tool installation and during `cleanup()`.
 
 ---
 

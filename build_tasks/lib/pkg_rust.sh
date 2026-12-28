@@ -43,6 +43,7 @@ RUST_COMMON_CARGO_TOOLS=(
   "cargo-outdated"
   "cargo-semver-checks"
   "cargo-udeps"
+  "sccache"
 )
 
 # ------------------------------------------------------------------------------
@@ -68,19 +69,13 @@ rust_populate_tool_arrays() {
   RUST_CARGO_TOOLS=("${RUST_COMMON_CARGO_TOOLS[@]}")
   if [[ "${target_plat}" == "linux" ]]; then
     # Insert cargo-tarpaulin in alphabetical order before cargo-udeps
-    RUST_CARGO_TOOLS=(
-      "cargo-audit"
-      "cargo-bloat"
-      "cargo-c"
-      "cargo-deny"
-      "cargo-geiger"
-      "cargo-machete"
-      "cargo-nextest"
-      "cargo-outdated"
-      "cargo-semver-checks"
-      "cargo-tarpaulin"
-      "cargo-udeps"
-    )
+    local -a tmp_tools=()
+    local t
+    for t in "${RUST_CARGO_TOOLS[@]}"; do
+      [[ "${t}" == "cargo-udeps" ]] && tmp_tools+=("cargo-tarpaulin")
+      tmp_tools+=("${t}")
+    done
+    RUST_CARGO_TOOLS=("${tmp_tools[@]}")
   fi
 
   RUST_CARGO_BINS=()
@@ -251,25 +246,127 @@ rust_find_latest_linter_archive() {
 # ------------------------------------------------------------------------------
 # _rust_exec_cargo_install <cargo_bin> <crate_name> <jobs> <args...>
 # Internal top-level helper shared by both registry and --path cargo installs.
+# Unsets RUSTC_WRAPPER when compiling sccache itself to avoid self-wrapping failures.
 _rust_exec_cargo_install() {
   local cargo_bin="$1"
   local crate_name="$2"
   local jobs="$3"
   shift 3
 
-  if [[ -n "${jobs}" ]]; then
-    if [[ "${crate_name}" == "cargo-udeps" ]]; then
-      CARGO_BUILD_JOBS="${jobs}" RUSTC_BOOTSTRAP=1 "${cargo_bin}" install "$@"
-    else
-      CARGO_BUILD_JOBS="${jobs}" "${cargo_bin}" install "$@"
+  (
+    [[ -n "${jobs}" ]] && export CARGO_BUILD_JOBS="${jobs}"
+    [[ "${crate_name}" == "cargo-udeps" ]] && export RUSTC_BOOTSTRAP=1
+    [[ "${crate_name}" == "sccache" ]] && unset RUSTC_WRAPPER
+    "${cargo_bin}" install "$@"
+  )
+}
+
+# rust_configure_sccache_env [bin_search_dirs_csv] [default_cache_base]
+# Normalizes and exports RUST_CACHE_BASE, SCCACHE_DIR, SCCACHE_CACHE_SIZE, and
+# RUSTC_WRAPPER across Linux, Cygwin, and MSYS2 (POSIX for mkdir, native Windows
+# paths via to_syspath for cargo.exe / sccache.exe).
+# Tracks RUST_SCCACHE_ACTIVE_WRAPPER (POSIX path) so callers can stop the daemon
+# cleanly before swapping/replacing binaries via rust_stop_sccache_server.
+rust_configure_sccache_env() {
+  local extra_dirs_csv="${1:-}"
+  local default_base="${2:-}"
+  if [[ -z "${default_base}" ]]; then
+    local sys_tmp
+    sys_tmp=$(detect_temp_root)
+    default_base="${sys_tmp}/cache/rust"
+  fi
+
+  local raw_cache_base="${RUST_CACHE_BASE:-${default_base}}"
+  local cache_base_posix
+  cache_base_posix=$(to_posix_path "${raw_cache_base}")
+
+  local raw_sccache_dir="${SCCACHE_DIR:-${cache_base_posix}/sccache}"
+  local sccache_dir_posix
+  sccache_dir_posix=$(to_posix_path "${raw_sccache_dir}")
+
+  if ! mkdir -p "${sccache_dir_posix}" 2>/dev/null || [[ ! -w "${sccache_dir_posix}" ]]; then
+    log_warn "SCCACHE_DIR [${sccache_dir_posix}] could not be created or is not writable; disabling RUSTC_WRAPPER for this build."
+    unset RUSTC_WRAPPER
+    RUST_SCCACHE_ACTIVE_WRAPPER=""
+    return 0
+  fi
+
+  RUST_CACHE_BASE=$(to_syspath "${cache_base_posix}")
+  SCCACHE_DIR=$(to_syspath "${sccache_dir_posix}")
+  SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-5G}"
+  export RUST_CACHE_BASE SCCACHE_DIR SCCACHE_CACHE_SIZE
+  RUST_SCCACHE_ACTIVE_WRAPPER=""
+
+  if [[ -z "${RUSTC_WRAPPER:-}" ]]; then
+    return 0
+  fi
+
+  local raw_wrapper="${RUSTC_WRAPPER}"
+  local wrapper_posix=""
+  local bin_ext=""
+  if is_windows_platform; then
+    bin_ext=".exe"
+  fi
+
+  if [[ "${raw_wrapper}" == */* || "${raw_wrapper}" == *\\* ]]; then
+    local cand
+    cand=$(to_posix_path "${raw_wrapper}")
+    if [[ -x "${cand}" ]]; then
+      wrapper_posix="${cand}"
+    elif [[ -n "${bin_ext}" && -x "${cand}${bin_ext}" ]]; then
+      wrapper_posix="${cand}${bin_ext}"
     fi
   else
-    if [[ "${crate_name}" == "cargo-udeps" ]]; then
-      RUSTC_BOOTSTRAP=1 "${cargo_bin}" install "$@"
-    else
-      "${cargo_bin}" install "$@"
+    if command -v "${raw_wrapper}" >/dev/null 2>&1; then
+      wrapper_posix=$(command -v "${raw_wrapper}")
+    elif [[ -n "${bin_ext}" ]] && command -v "${raw_wrapper}${bin_ext}" >/dev/null 2>&1; then
+      wrapper_posix=$(command -v "${raw_wrapper}${bin_ext}")
+    elif [[ -n "${extra_dirs_csv}" ]]; then
+      local -a extra_dirs=()
+      local orig_ifs="${IFS}"
+      IFS=':' read -r -a extra_dirs <<<"${extra_dirs_csv}"
+      IFS="${orig_ifs}"
+      local d
+      for d in "${extra_dirs[@]}"; do
+        [[ -z "${d}" ]] && continue
+        if [[ -x "${d}/${raw_wrapper}" ]]; then
+          wrapper_posix="${d}/${raw_wrapper}"
+          break
+        elif [[ -n "${bin_ext}" && -x "${d}/${raw_wrapper}${bin_ext}" ]]; then
+          wrapper_posix="${d}/${raw_wrapper}${bin_ext}"
+          break
+        fi
+      done
     fi
   fi
+
+  if [[ -z "${wrapper_posix}" ]]; then
+    log_warn "RUSTC_WRAPPER [${raw_wrapper}] not found or not executable; unsetting for this build."
+    unset RUSTC_WRAPPER
+    return 0
+  fi
+
+  if ! "${wrapper_posix}" --version >/dev/null 2>&1; then
+    log_warn "RUSTC_WRAPPER [${wrapper_posix}] failed health check (--version); unsetting for this build."
+    unset RUSTC_WRAPPER
+    return 0
+  fi
+
+  RUST_SCCACHE_ACTIVE_WRAPPER="${wrapper_posix}"
+  RUSTC_WRAPPER=$(to_syspath "${wrapper_posix}")
+  export RUSTC_WRAPPER
+  log_info "sccache configured: RUSTC_WRAPPER=${RUSTC_WRAPPER}, SCCACHE_DIR=${SCCACHE_DIR}, SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE}"
+}
+
+# rust_stop_sccache_server
+# Gracefully stops an active sccache daemon so Windows binaries aren't locked
+# during subsequent moves/rebuilds/deployments.
+rust_stop_sccache_server() {
+  local wrapper_bin="${RUST_SCCACHE_ACTIVE_WRAPPER:-}"
+  if [[ -n "${wrapper_bin}" && -x "${wrapper_bin}" ]]; then
+    "${wrapper_bin}" --stop-server >/dev/null 2>&1 || true
+  fi
+  RUST_SCCACHE_ACTIVE_WRAPPER=""
 }
 
 # _rust_record_locked_fallback <crate_name>

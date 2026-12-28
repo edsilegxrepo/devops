@@ -88,6 +88,7 @@ HOST_CPUS=$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")
 # Staged variables for traps
 TEMP_WORKSPACE=""
 RUST_DETECT_TMP_DIR=""
+RUST_SCCACHE_ACTIVE_WRAPPER=""
 DEPLOY_STAGING=""
 DEPLOY_BACKUP=""
 DEPLOY_IN_PROGRESS="false"
@@ -147,6 +148,7 @@ cleanup() {
     ACTIVE_LINTER_PIDS=()
     ACTIVE_BG_PIDS=()
   fi
+  rust_stop_sccache_server
   if [ "${DEPLOY_IN_PROGRESS}" == "true" ] && [ -n "${DEPLOY_BACKUP:-}" ] && [ -d "${DEPLOY_BACKUP}" ]; then
     local restore_dir
     for restore_dir in "${DEPLOY_MOVED_DIRS[@]}"; do
@@ -353,9 +355,10 @@ function show_help() {
   echo "  --log [file]         Redirect stdout/stderr to a log file (default: /var/log/rust_upgrade_win.log)."
   echo "  --help, -h           Show this help message and exit."
   echo ""
-  echo "Bundled cargo tools include cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)."
-  echo "Cargo install defaults to unlocked resolution (latest compatible deps) with --locked fallback."
-  echo "Env overrides: RUST_CARGO_LOCKED=true (strict --locked), RUST_STRICT_UNLOCKED=true (no fallback)."
+  echo "Bundled cargo tools include cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest) and sccache."
+  echo "Cargo install defaults to refreshed deps (index.crates.io + cargo update) with --locked fallback."
+  echo "Env overrides: RUST_CARGO_LOCKED=true (strict --locked), RUST_STRICT_UNLOCKED=true (no fallback),"
+  echo "               RUST_CACHE_BASE, SCCACHE_DIR, RUSTC_WRAPPER, SCCACHE_CACHE_SIZE (default: 5G)."
   echo ""
 }
 
@@ -947,6 +950,7 @@ function install_linters() {
   local failed_tools=()
   local locked_fallback_dir=""
   if [ ${#pending_tools[@]} -gt 0 ]; then
+    rust_configure_sccache_env "${PERSISTENT_TOOLS_DIR}/bin:${TARGET_DIR}/bin"
     locked_fallback_dir=$(mktemp -d -p "${TEMP_WORKSPACE:-${SYS_TMP_DIR}}" rust-locked-fallback-XXXXXX)
     export RUST_LOCKED_FALLBACK_DIR="${locked_fallback_dir}"
     local crate_work_root=""
@@ -1103,6 +1107,7 @@ function install_linters() {
     fi
   fi
 
+  rust_stop_sccache_server
   rust_report_locked_fallbacks "${locked_fallback_dir}"
   if [ -n "${locked_fallback_dir}" ]; then
     unset RUST_LOCKED_FALLBACK_DIR

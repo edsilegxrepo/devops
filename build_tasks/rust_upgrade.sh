@@ -133,6 +133,7 @@ ABS_RUST_STD_MUSL_BASE=""
 ABS_TEMP_CARGO_HOME=""
 ABS_LOCKED_FALLBACK_DIR=""
 ABS_CRATE_WORK_ROOT=""
+RUST_SCCACHE_ACTIVE_WRAPPER=""
 RUST_DETECT_TMP_DIR=""
 LOCAL_BACKUP_DIR=""
 LOCAL_BACKUP_ACTIVE="false"
@@ -140,6 +141,7 @@ LOCAL_BACKUP_ACTIVE="false"
 # Cleanup function to purge temporary archives and cache folders on script exit
 # shellcheck disable=SC2329 # Chained onto EXIT trap
 function cleanup() {
+  rust_stop_sccache_server
   if [ "${LOCAL_BACKUP_ACTIVE}" == "true" ] && [ -n "${LOCAL_BACKUP_DIR}" ] && [ -d "${LOCAL_BACKUP_DIR}" ]; then
     # Restore backup even if a partial RUST_HOME directory was already created
     safe_rm_rf "${RUST_HOME}"
@@ -186,6 +188,7 @@ function show_help() {
   echo "                         Testing    : cargo-nextest"
   echo "                         Performance: cargo-bloat, cargo-outdated"
   echo "                         C-ABI build: cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)"
+  echo "                         Build cache: sccache"
   echo "                         Nightly req: cargo-udeps"
   echo "  --package-citools [<path>]"
   echo "                       Generate a tar.xz archive of all installed linter binaries"
@@ -718,6 +721,7 @@ function installLinters() {
     ABS_CRATE_WORK_ROOT="${crate_work_root}"
     export RUST_CRATE_WORK_ROOT="${crate_work_root}"
     local fb_log_dir="/var/log/rust_upgrade"
+    rust_configure_sccache_env "${INSTALL_ROOT}/bin:${RUST_LOCAL}" "/var/cache/rust"
     local crate_name
     for crate_name in "${GLOBAL_CARGO_TOOLS[@]}"; do
       if [ "${force_rebuild_linters}" == "true" ]; then
@@ -736,6 +740,7 @@ function installLinters() {
       fi
     done
 
+    rust_stop_sccache_server
     rust_report_locked_fallbacks "${locked_fallback_dir}"
     unset RUST_LOCKED_FALLBACK_DIR
     safe_rm_rf "${locked_fallback_dir}"

@@ -65,7 +65,7 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   A `.rustc_version` stamp file records the compiler version used to build the cached tools. Upgrading Rust invalidates the stamp and triggers a clean rebuild; if the active `rustc` version is `"unknown"`, the cache is bypassed and the stamp is not updated.
 5.  **Process-Optimized Detection Engine (`lib/pkg_rust.sh`):**
     *   Process spawning (forking) is expensive in Windows shell emulation environments.
-    *   During `--detect`, both scripts delegate to `rust_run_detect` in [`lib/pkg_rust.sh`](lib/pkg_rust.sh). Core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, `resolve_cc`/CC version) and all 16 linter probes run concurrently in background subshells, preserving Windows-specific JSON fields (`c_compiler` and legacy `components` alias).
+    *   During `--detect`, both scripts delegate to `rust_run_detect` in [`lib/pkg_rust.sh`](lib/pkg_rust.sh). Core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, `resolve_cc`/CC version) and all 17 linter/tool probes (including `sccache`) run concurrently in background subshells, preserving Windows-specific JSON fields (`c_compiler`, `perl`, and legacy `components` alias).
     *   Version parsing, component manifests, and JSON escaping (`json_escape_strict` with `LC_COLLATE=C` in [`lib/pkg_json.sh`](lib/pkg_json.sh)) use pure Bash builtins with zero `sed`/`cut`/`tr` forks. Non-zero `--version` probes are reported as `Broken` (`"broken"`).
     *   Passing `--log` together with `--detect json` redirects only `stderr` to the log file so `stdout` remains pure JSON.
 6.  **LTO and Parallel Codegen Acceleration (`--no-lto`):**
@@ -73,8 +73,8 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   Passing the `--no-lto` flag overrides these defaults by exporting `CARGO_PROFILE_RELEASE_LTO="false"` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` in the environment.
     *   This forces the compiler to parallelize code generation across all CPU cores and skip the slow LTO phase, reducing `rustc` compilation times by up to 50% with minimal runtime speed impact.
 7.  **Parallel Linter Workpool (`--jobs` / `-j`) & Parallel Staging:**
-    *   Instead of running `cargo install` sequentially across all **10** third-party crates (**13** executables, including `cargo-c`'s 4 binaries), uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
-    *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), delegates invocation to `rust_cargo_install_tool` (defaults to **unlocked** dependency resolution — equivalent to `cargo update` before compiling — with guarded `--locked` fallback and a security summary listing any fallback crates; override via `RUST_CARGO_LOCKED=true` or `RUST_STRICT_UNLOCKED=true`; optional `--force`, `RUSTC_BOOTSTRAP=1` for `cargo-udeps`, and per-tool extra args such as `--features=vendored-openssl` for `cargo-c`), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker.
+    *   Instead of running `cargo install` sequentially across all **11** third-party crates (**14** executables, including `cargo-c`'s 4 binaries and `sccache`), uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
+    *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), delegates invocation to `rust_cargo_install_tool` (defaults to querying `index.crates.io` with MSRV filtering, downloading SHA-256-verified `.crate` archives from `static.crates.io`, running `cargo update`, and installing from `--path --locked --force`, with guarded fallback to the bundled `Cargo.lock` / registry `--locked` and a security summary listing any fallback crates; override via `RUST_CARGO_LOCKED=true` or `RUST_STRICT_UNLOCKED=true`; optional `--force`, `RUSTC_BOOTSTRAP=1` for `cargo-udeps`, `RUSTC_WRAPPER` auto-unset when building `sccache`, and per-tool extra args such as `--features=vendored-openssl` for `cargo-c`), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker.
     *   During `--build`, package downloads, archive extraction, `citools` archive creation, and disjoint staging directory copies (`bin`, `lib`, `share`, `etc`, `libexec`) execute in parallel. All active background PIDs (`ACTIVE_BG_PIDS` and `ACTIVE_LINTER_PIDS`) are terminated cleanly in `cleanup()` on interruption.
     *   During `--deploy`, the archive is staged on the same filesystem as `--target-dir` when possible so directory swaps are O(1) NTFS renames.
 
@@ -277,6 +277,10 @@ The script parsing logic processes the following CLI parameters:
 | `RUST_CARGO_CACHE_DIR` | `${SYS_TMP_DIR}/devops/cargo_cache` | Persistent `CARGO_HOME` registry/crate cache. |
 | `RUST_PERSISTENT_TOOLS_DIR` | `${SYS_TMP_DIR}/devops/cargo_compiled_tools` | Persistent compiled tools cache (`.rustc_version` stamped). |
 | `RUST_CRATE_WORK_ROOT` | `${TEMP_WORKSPACE}` temp dir | Optional parent directory for temporary `.crate` extraction and `cargo update` builds. |
+| `RUST_CACHE_BASE` | `${SYS_TMP_DIR}/cache/rust` | Base cache directory (normalized via `to_posix_path` / `to_syspath` on Cygwin/MSYS2). |
+| `SCCACHE_DIR` | `${RUST_CACHE_BASE}/sccache` | Persistent `sccache` directory (created automatically; exported as Windows path to `cargo.exe`; `RUSTC_WRAPPER` is disabled if unwritable). |
+| `RUSTC_WRAPPER` | *(unset)* | Optional wrapper (e.g., `sccache`). Health-checked via `--version` and normalized via `to_syspath` on Windows; auto-unset when compiling `sccache` itself, broken, or missing. |
+| `SCCACHE_CACHE_SIZE` | `5G` | Maximum `sccache` disk cache size. |
 
 ---
 
@@ -401,6 +405,7 @@ This command runs the optimized parallel detection routine and outputs a summary
   cargo-outdated         Installed       0.19.0
   cargo-semver-checks    Installed       0.48.0
   cargo-udeps            Installed       0.1.61
+  sccache                Installed       0.23.0
   clippy                 Installed       0.1.97 (2d8144b788 2026-07-07)
   rust-analyzer          Installed       1.97.0 (2d8144b7 2026-07-07)
   rustfmt                Installed       1.9.0-stable (2d8144b788 2026-07-07)
