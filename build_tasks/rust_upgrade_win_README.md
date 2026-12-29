@@ -61,11 +61,11 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   This path can be customized by setting the `RUST_CARGO_CACHE_DIR` environment variable.
 4.  **Persistent Compiled Tools Cache (`cargo_compiled_tools` + `.rustc_version` Stamp):**
     *   Compiling all linters from source can take over an hour. The script implements a persistent build cache at `${SYS_TMP_DIR}/devops/cargo_compiled_tools` (overridable via `RUST_PERSISTENT_TOOLS_DIR`).
-    *   Each cached tool is checked by all executable names returned by `rust_tool_bins` (so multi-binary crates like `cargo-c` require all 4 binaries: `cargo-capi.exe`, `cargo-cbuild.exe`, `cargo-cinstall.exe`, `cargo-ctest.exe`).
+    *   Each cached tool is checked by all executable names returned by `rust_tool_bins` (so multi-binary crates like `cargo-c` require all 4 binaries: `cargo-capi.exe`, `cargo-cbuild.exe`, `cargo-cinstall.exe`, `cargo-ctest.exe`, and `bindgen-cli` checks `bindgen.exe`).
     *   A `.rustc_version` stamp file records the compiler version used to build the cached tools. Upgrading Rust invalidates the stamp and triggers a clean rebuild; if the active `rustc` version is `"unknown"`, the cache is bypassed and the stamp is not updated.
 5.  **Process-Optimized Detection Engine (`lib/pkg_rust.sh`):**
     *   Process spawning (forking) is expensive in Windows shell emulation environments.
-    *   During `--detect`, both scripts delegate to `rust_run_detect` in [`lib/pkg_rust.sh`](lib/pkg_rust.sh). Core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, `resolve_cc`/CC version) and all 17 linter/tool probes (including `sccache`) run concurrently in background subshells, preserving Windows-specific JSON fields (`c_compiler`, `perl`, and legacy `components` alias).
+    *   During `--detect`, both scripts delegate to `rust_run_detect` in [`lib/pkg_rust.sh`](lib/pkg_rust.sh). Core toolchain probes (`rustc --print sysroot`, `rustc -vV`, `cargo --version`, `resolve_cc`/CC version) and all 18 linter/tool probes (including `bindgen` and `sccache`) run concurrently in background subshells, preserving Windows-specific JSON fields (`c_compiler`, `perl`, and legacy `components` alias).
     *   Version parsing, component manifests, and JSON escaping (`json_escape_strict` with `LC_COLLATE=C` in [`lib/pkg_json.sh`](lib/pkg_json.sh)) use pure Bash builtins with zero `sed`/`cut`/`tr` forks. Non-zero `--version` probes are reported as `Broken` (`"broken"`).
     *   Passing `--log` together with `--detect json` redirects only `stderr` to the log file so `stdout` remains pure JSON.
 6.  **LTO and Parallel Codegen Acceleration (`--no-lto`):**
@@ -73,7 +73,7 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   Passing the `--no-lto` flag overrides these defaults by exporting `CARGO_PROFILE_RELEASE_LTO="false"` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` in the environment.
     *   This forces the compiler to parallelize code generation across all CPU cores and skip the slow LTO phase, reducing `rustc` compilation times by up to 50% with minimal runtime speed impact.
 7.  **Parallel Linter Workpool (`--jobs` / `-j`) & Parallel Staging:**
-    *   Instead of running `cargo install` sequentially across all **11** third-party crates (**14** executables, including `cargo-c`'s 4 binaries and `sccache`), uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
+    *   Instead of running `cargo install` sequentially across all **12** third-party crates (**15** executables, including `bindgen-cli`'s `bindgen`, `cargo-c`'s 4 binaries, and `sccache`), uncached tools are dispatched through a parallel workpool (auto-sized from host CPU cores or overridden via `--jobs <n>` / `-j <n>` / `RUST_BUILD_JOBS`).
     *   Each worker uses an isolated staging `--root` (preventing `.crates.toml`/`.crates2.json` lock contention), delegates invocation to `rust_cargo_install_tool` (defaults to querying `index.crates.io` with MSRV filtering, downloading SHA-256-verified `.crate` archives from `static.crates.io`, running `cargo update`, and installing from `--path --locked --force`, with guarded fallback to the bundled `Cargo.lock` / registry `--locked` and a security summary listing any fallback crates; override via `RUST_CARGO_LOCKED=true` or `RUST_STRICT_UNLOCKED=true`; optional `--force`, `RUSTC_BOOTSTRAP=1` for `cargo-udeps`, `RUSTC_WRAPPER` auto-unset when building `sccache`, and per-tool extra args such as `--features=vendored-openssl` for `cargo-c`), shares `CARGO_HOME` with sparse registry indexing (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`), and budgets `CARGO_BUILD_JOBS` per worker.
     *   During `--build`, package downloads, archive extraction, `citools` archive creation, and disjoint staging directory copies (`bin`, `lib`, `share`, `etc`, `libexec`) execute in parallel. All active background PIDs (`ACTIVE_BG_PIDS` and `ACTIVE_LINTER_PIDS`) are terminated cleanly in `cleanup()` on interruption.
     *   During `--deploy`, the archive is staged on the same filesystem as `--target-dir` when possible so directory swaps are O(1) NTFS renames.
@@ -97,7 +97,7 @@ To achieve optimal execution speeds under Windows file systems (NTFS) and shell 
     *   `--target-dir`, `--build-dir`, `--archive-path`, `--linters`, and `--package-citools` paths are normalized via `to_unix_path`.
     *   Linter archive auto-discovery uses `rust_find_latest_linter_archive` (`nullglob` + `is_version_newer` semver ordering with date tie-break); in `--build` mode, it only reuses an archive matching the target `${RUST_VERSION}`.
 *   **Core-Components Filtering (`--core-components`):**
-    *   During `--deploy --core-components`, the script removes optional linter/cargo executables (all `RUST_BUILTIN_TOOLS` and `RUST_CARGO_BINS`, including all 4 `cargo-c*.exe`s), `analysis/`, `share/doc`, `llvm-bitcode-linker.exe`, and excluded manifest entries. It also suppresses auto-resolved `--linters` archive extraction so stripped tools are not re-added.
+    *   During `--deploy --core-components`, the script removes optional linter/cargo executables (all `RUST_BUILTIN_TOOLS` and `RUST_CARGO_BINS`, including `bindgen.exe`, all 4 `cargo-c*.exe`s, and `sccache.exe`), `analysis/`, `share/doc`, `llvm-bitcode-linker.exe`, and excluded manifest entries. It also suppresses auto-resolved `--linters` archive extraction so stripped tools are not re-added.
 *   **Smart Cargo Config Merging:**
     *   If a `.cargo/config.toml` already exists in your target directory, the script parses it and appends the Linux target cross-compilation config instead of skipping the file entirely or overwriting it, preserving existing custom configurations.
 *   **Force Compilation Override (`--force`):**
@@ -214,6 +214,8 @@ The script relies on standard tools and system shells. It is designed to run in 
 > 2. Standard `PERL` environment variable.
 > 3. Common Strawberry Perl locations (`d:/dev/perl/perl/bin/perl.exe`, `d:/dev/strawberry/perl/bin/perl.exe`, `c:/strawberry/perl/bin/perl.exe`, `c:/dev/perl/perl/bin/perl.exe`).
 > 4. Non-POSIX `perl.exe` on `PATH`, falling back to POSIX `perl` (with a warning).
+>
+> **`bindgen-cli` Runtime Requirements (Windows):** `bindgen-cli` builds with its default `runtime` feature (dynamic `libclang` loading via `libloading`), so no compile-time `libclang` headers are required, and `bindgen --version` works without `libclang`. Generating bindings from C/C++ headers at runtime requires LLVM/Clang `libclang 11.0+` (`libclang.dll` on `PATH` or `LIBCLANG_PATH` pointing to the directory containing `libclang.dll`).
 
 ---
 
@@ -392,6 +394,7 @@ This command runs the optimized parallel detection routine and outputs a summary
 [5] Code Quality & Linter Tools
   Tool                   Status          Version
   ----                   ------          -------
+  bindgen                Installed       0.73.2
   cargo-audit            Installed       0.22.2
   cargo-bloat            Installed       0.12.1
   cargo-capi             Installed       0.10.12

@@ -355,7 +355,7 @@ function show_help() {
   echo "  --log [file]         Redirect stdout/stderr to a log file (default: /var/log/rust_upgrade_win.log)."
   echo "  --help, -h           Show this help message and exit."
   echo ""
-  echo "Bundled cargo tools include cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest) and sccache."
+  echo "Bundled cargo tools include bindgen-cli (bindgen), cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest), and sccache."
   echo "Cargo install defaults to refreshed deps (index.crates.io + cargo update) with --locked fallback."
   echo "Env overrides: RUST_CARGO_LOCKED=true (strict --locked), RUST_STRICT_UNLOCKED=true (no fallback),"
   echo "               RUST_CACHE_BASE, SCCACHE_DIR, RUSTC_WRAPPER, SCCACHE_CACHE_SIZE (default: 5G)."

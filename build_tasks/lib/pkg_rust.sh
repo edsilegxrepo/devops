@@ -33,6 +33,7 @@ RUST_BUILTIN_TOOLS=(
 )
 
 RUST_COMMON_CARGO_TOOLS=(
+  "bindgen-cli"
   "cargo-audit"
   "cargo-bloat"
   "cargo-c"
@@ -53,6 +54,9 @@ RUST_COMMON_CARGO_TOOLS=(
 # Prints installed executable basename(s) (without platform extension).
 rust_tool_bins() {
   case "$1" in
+    bindgen-cli)
+      printf '%s\n' bindgen
+      ;;
     cargo-c)
       printf '%s\n' cargo-capi cargo-cbuild cargo-cinstall cargo-ctest
       ;;
@@ -256,8 +260,11 @@ _rust_exec_cargo_install() {
   (
     [[ -n "${jobs}" ]] && export CARGO_BUILD_JOBS="${jobs}"
     [[ "${crate_name}" == "cargo-udeps" ]] && export RUSTC_BOOTSTRAP=1
-    [[ "${crate_name}" == "sccache" ]] && unset RUSTC_WRAPPER
-    "${cargo_bin}" install "$@"
+    if [[ "${crate_name}" == "sccache" ]]; then
+      env -u RUSTC_WRAPPER "${cargo_bin}" install "$@"
+    else
+      "${cargo_bin}" install "$@"
+    fi
   )
 }
 

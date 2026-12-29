@@ -188,8 +188,9 @@ function show_help() {
   echo "                         Testing    : cargo-nextest"
   echo "                         Performance: cargo-bloat, cargo-outdated"
   echo "                         C-ABI build: cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)"
+  echo "                         FFI bindgen: bindgen-cli (bindgen)"
   echo "                         Build cache: sccache"
-  echo "                         Nightly req: cargo-udeps"
+  echo "                         Bootstrap  : cargo-udeps (RUSTC_BOOTSTRAP=1)"
   echo "  --package-citools [<path>]"
   echo "                       Generate a tar.xz archive of all installed linter binaries"
   echo "                       for deployment. If [<path>] is omitted, defaults to:"
@@ -506,9 +507,10 @@ fi
 #      Testing    : cargo-nextest
 #      Performance: cargo-bloat, cargo-outdated
 #      C-ABI build: cargo-c (cargo-capi, cargo-cbuild, cargo-cinstall, cargo-ctest)
-#    (* cargo-udeps requires a nightly toolchain; a warning is emitted if not
-#       available.)
-#    Individual failures are non-fatal — reported as warnings and skipped.
+#      FFI bindgen: bindgen-cli (bindgen)
+#      Build cache: sccache
+#    (* cargo-udeps is built and run on stable with RUSTC_BOOTSTRAP=1.)
+#    Compilation failures are fatal (exit 16).
 # -----------------------------------------------------------------------------
 function installLinters() {
   # Resolve the cargo binary based on install mode

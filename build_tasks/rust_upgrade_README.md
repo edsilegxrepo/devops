@@ -331,6 +331,7 @@ Runs in informational mode as any user (no root permissions required) to report 
 -------------------------------
   Tool                   Status          Version
   ----                   ------          -------
+  bindgen                Not Installed   -
   cargo-audit            Not Installed   -
   cargo-bloat            Not Installed   -
   cargo-capi             Not Installed   -
@@ -392,6 +393,7 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
     "llvm-bitcode-linker-preview": "excluded"
   },
   "linters": {
+    "bindgen": "not_installed",
     "cargo-audit": "not_installed",
     "cargo-bloat": "not_installed",
     "cargo-capi": "not_installed",
@@ -412,6 +414,10 @@ Returns a machine-readable JSON object — ideal for CI pipelines, monitoring sc
     "rustfmt": "installed"
   },
   "linter_details": {
+    "bindgen": {
+      "status": "not_installed",
+      "version": "-"
+    },
     "cargo-audit": {
       "status": "not_installed",
       "version": "-"
@@ -552,7 +558,7 @@ To achieve fast, reproducible linter deployments across multiple build agents of
    ```bash
    sudo /opt/scripts/rust_upgrade.sh --auto --package-citools
    ```
-   This auto-detects the stable compiler, builds the 12 third-party cargo crates (producing 15 cargo-tool executables including `cargo-c`'s 4 binaries and `sccache`, plus the builtin components), and packages them atomically to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
+   This auto-detects the stable compiler, builds the 13 third-party cargo crates (producing 16 cargo-tool executables including `bindgen-cli`'s `bindgen`, `cargo-c`'s 4 binaries, and `sccache`, plus the builtin components), and packages them atomically to `/opt/done/rust-linters-<version>-<date>-<dist><os_id>-<arch>.tar.xz`.
 
 2. **Deploy Subordinate Build Agents**:
    Distribute the generated archive to target servers and extract it directly into their Rust paths, avoiding compilation time or external dependency fetches:
@@ -587,6 +593,7 @@ This section is the authoritative reference for every tool installed by `--linte
 | **cargo-outdated** | Performance | Cargo tool | Reports crate dependencies that have newer versions available |
 | **cargo-udeps** | Analysis | Cargo tool | Unused dependency detection (built and run with `RUSTC_BOOTSTRAP=1`) |
 | **sccache** | Build Cache | Cargo tool | Shared compilation cache wrapper (`RUSTC_WRAPPER=sccache`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`) |
+| **bindgen-cli** | FFI Bindgen | Cargo tool | Installs `bindgen` to generate Rust FFI bindings from C/C++ headers (uses runtime `libclang`) |
 
 > **Note:** `rust_cargo_install_tool` defaults to querying `index.crates.io` with MSRV filtering, downloading SHA-256-verified `.crate` archives from `static.crates.io`, running `cargo update`, and installing from `--path --locked --force` to pull patched transitive dependencies, with a guarded fallback to the bundled `Cargo.lock` / registry `--locked` and end-of-run security summary warning for any crate that falls back. Set `RUST_CARGO_LOCKED=true` for strict `--locked` builds, or `RUST_STRICT_UNLOCKED=true` to disable the fallback and fail instead. Compilation failures during `--linters` are **fatal** (`exit 16`), and packaging failures exit `18`, ensuring CI/CD pipelines never silently publish incomplete linter archives. Missing `cargo` emits an error and returns `1`. Non-zero `--version` probes in `--detect` are reported as `Broken` (`"broken"`).
 
@@ -704,7 +711,7 @@ These tools perform deep structural analysis of your code and dependency graph t
 ### 7.7 C-ABI Library Building (`cargo-c`)
 
 - **Type:** Cargo tool (multi-binary crate)
-- **Install:** `cargo install --locked cargo-c`
+- **Install:** `cargo install cargo-c` (via `rust_cargo_install_tool`)
 - **Installed binaries:** `cargo-capi`, `cargo-cbuild`, `cargo-cinstall`, `cargo-ctest` (no `cargo-c` executable exists)
 - **Objective:** Build, test, and install C-ABI-compatible libraries (`.so`/`.a`/`.dll`), generated C headers (`.h`), and `pkg-config` (`.pc`) files from Rust crates.
 - **Notes:** On Linux, `cargo-c` requires OpenSSL development headers and may also need `zlib` and `libcurl` headers (warnings are emitted when absent). All 4 installed binaries are tracked individually in `--detect` and bundled by `--package-citools`.
@@ -717,6 +724,16 @@ These tools perform deep structural analysis of your code and dependency graph t
 - **Install:** `cargo install sccache` (via `rust_cargo_install_tool`; `RUSTC_WRAPPER` is auto-unset while building `sccache` itself)
 - **Objective:** Cache compiled Rust artifacts across builds and tool updates to speed up rebuilds.
 - **Notes:** Honor `RUST_CACHE_BASE` (default `/var/cache/rust` on Linux), `SCCACHE_DIR` (default `${RUST_CACHE_BASE}/sccache`), `SCCACHE_CACHE_SIZE` (default `5G`), and `RUSTC_WRAPPER` (health-checked with `--version`; auto-unset if missing, broken, or if `SCCACHE_DIR` is not writable). Active daemons are stopped cleanly via `rust_stop_sccache_server` after tool installation and during `cleanup()`.
+
+---
+
+### 7.9 C/C++ FFI Bindings (`bindgen-cli`)
+
+- **Type:** Cargo tool
+- **Install:** `cargo install bindgen-cli` (via `rust_cargo_install_tool`)
+- **Installed binary:** `bindgen` (no `bindgen-cli` executable exists)
+- **Objective:** Automatically generate Rust FFI bindings to C and C++ libraries from header files.
+- **Notes:** Default features include `runtime`, so `libclang` is loaded dynamically at runtime via `libloading` rather than linked at compile time (`bindgen --version` exits `0` without loading `libclang`). Executing `bindgen` to parse headers requires LLVM/Clang `libclang 11.0+` on the system (per `bindgen` `0.73.2`'s `clang-sys` `clang_11_0` feature; set `LIBCLANG_PATH` on Windows if not on `PATH`).
 
 ---
 
