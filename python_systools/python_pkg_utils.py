@@ -24,9 +24,15 @@ Core Design Principles:
 import importlib.metadata
 import importlib.util
 import os
+import site
 import sys
 from pathlib import Path
-import site
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from lib.python_common import get_owning_rpm  # noqa: E402
 
 
 # Define a dummy class to gracefully handle the absence of the 'requests' library.
@@ -36,7 +42,7 @@ class DummyRequests:  # pylint: disable=too-few-public-methods
     """A dummy class that mimics the `requests` library's interface for PyPI lookups."""
 
     @staticmethod
-    def get(url, _timeout):  # pylint: disable=unused-argument
+    def get(url, timeout=5):  # pylint: disable=unused-argument
         """Simulates a failed GET request, returning a 503 status code."""
 
         class DummyResponse:  # pylint: disable=too-few-public-methods,missing-class-docstring
@@ -88,6 +94,15 @@ def set_debug_mode(enabled: bool):
 # ====================================================================
 
 
+def _is_within(child: str, parent: str) -> bool:
+    """Return True if resolved path `child` equals or lies inside resolved `parent`."""
+    try:
+        Path(os.path.realpath(child)).relative_to(Path(os.path.realpath(parent)))
+        return True
+    except ValueError:
+        return False
+
+
 def get_package_location_category(install_path):  # pylint: disable=too-many-return-statements,too-many-branches
     """
     Categorizes a package's installation path into 'user', 'system', or 'custom'.
@@ -107,20 +122,18 @@ def get_package_location_category(install_path):  # pylint: disable=too-many-ret
     if not install_path or not os.path.exists(install_path):
         return "unknown"
 
-    real_install_path = os.path.realpath(install_path)
-
     # 1. Custom: Check MODULEPATH (Priority 1)
     module_path_env = os.environ.get("MODULEPATH")
     if module_path_env:
         for path in module_path_env.split(os.pathsep):
-            if path and real_install_path.startswith(os.path.realpath(path)):
+            if path and _is_within(install_path, path):
                 return "custom"
 
     # 2. Custom: Check PYTHONPATH (Priority 2)
     pythonpath = os.environ.get("PYTHONPATH")
     if pythonpath:
         for path in pythonpath.split(os.pathsep):
-            if path and real_install_path.startswith(os.path.realpath(path)):
+            if path and _is_within(install_path, path):
                 return "custom"
 
     # 3. User: Check user's home directory site packages
@@ -132,25 +145,25 @@ def get_package_location_category(install_path):  # pylint: disable=too-many-ret
             else (user_site if user_site else [])
         )
         for path in user_paths:
-            if real_install_path.startswith(os.path.realpath(path)):
+            if path and _is_within(install_path, path):
                 return "user"
     except (AttributeError, TypeError):
         # Fallback to home dir check if site.getusersitepackages is problematic
         home_dir = os.path.expanduser("~")
-        if real_install_path.startswith(home_dir):
+        if _is_within(install_path, home_dir):
             return "user"
 
     # 4. System: Check Virtual Environment (Treat as system/standard for this env)
     if hasattr(sys, "real_prefix") or (
         hasattr(sys, "base_prefix") and sys.base_prefix != sys.prefix
     ):
-        if real_install_path.startswith(os.path.realpath(sys.prefix)):
+        if _is_within(install_path, sys.prefix):
             return "system"
 
     # 5. System: Check site.getsitepackages()
     try:
         for path in site.getsitepackages():
-            if real_install_path.startswith(os.path.realpath(path)):
+            if path and _is_within(install_path, path):
                 return "system"
     except (AttributeError, TypeError):
         pass
@@ -158,7 +171,7 @@ def get_package_location_category(install_path):  # pylint: disable=too-many-ret
     # 6. System: Check sys.path fallback for 'site-packages'
     for path in sys.path:
         if path and ("site-packages" in path or "dist-packages" in path):
-            if real_install_path.startswith(os.path.realpath(path)):
+            if _is_within(install_path, path):
                 return "system"
 
     return "unknown"
@@ -221,7 +234,7 @@ def get_module_type(dist: importlib.metadata.Distribution) -> str:
     return "purelib (Pure Python code)"
 
 
-def resolve_package_metadata(package_name: str) -> dict:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+def resolve_package_metadata(package_name: str, check_pypi: bool = False) -> dict:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     """
     Resolves a comprehensive set of metadata for a given installed package.
 
@@ -291,16 +304,28 @@ def resolve_package_metadata(package_name: str) -> dict:  # pylint: disable=too-
 
     try:
         if dist.files:
-            dist_info_folder_name = [
-                str(f).split(os.sep, maxsplit=1)[0]
-                for f in dist.files
-                if str(f).endswith(".dist-info") or str(f).endswith(".egg-info")
-            ][0]
-            dist_root = str(
-                Path(
-                    os.path.abspath(str(dist.locate_file(Path(dist_info_folder_name))))
-                ).parent
+            # dist.files lists files *inside* .dist-info/.egg-info (e.g. foo-1.0.dist-info/METADATA).
+            dist_info_rel = next(
+                (
+                    f
+                    for f in dist.files
+                    if any(
+                        part.endswith((".dist-info", ".egg-info"))
+                        for part in Path(str(f)).parts
+                    )
+                ),
+                None,
             )
+            if dist_info_rel is not None:
+                p = Path(os.path.abspath(str(dist.locate_file(dist_info_rel))))
+                while p != p.parent and not p.name.endswith((".dist-info", ".egg-info")):
+                    p = p.parent
+                if p.name.endswith((".dist-info", ".egg-info")):
+                    dist_root = str(p.parent)
+        if dist_root == "Could not determine root.":
+            dist_path = getattr(dist, "_path", None)
+            if dist_path is not None:
+                dist_root = str(Path(os.path.abspath(str(dist_path))).parent)
     except Exception:  # pylint: disable=broad-exception-caught
         dist_root = "Could not determine root via files."
 
@@ -353,14 +378,22 @@ def resolve_package_metadata(package_name: str) -> dict:  # pylint: disable=too-
         print("--- DEBUG: Path Resolution End ---\n")
 
     # --- 5. Gather Remaining Metadata ---
-    latest_version = get_latest_version_from_pypi(package_name)
+    latest_version = (
+        get_latest_version_from_pypi(package_name) if check_pypi else "N/A (skipped)"
+    )
     module_type = get_module_type(dist)
     location_category = get_package_location_category(resolved_path)
 
-    requires_dist = metadata_dict.get("Requires-Dist")
+    # dist.metadata is an email.message.Message: .get() returns only the first header.
+    requires_dist = metadata_dict.get_all("Requires-Dist") or []
 
-    # Process License: Truncate at first newline or 65 chars
-    raw_license = metadata_dict.get("License", metadata_dict.get("Classifier", "N/A"))
+    # Process License: prefer PEP 639 License-Expression, then License, then Classifier.
+    raw_license = (
+        metadata_dict.get("License-Expression")
+        or metadata_dict.get("License")
+        or metadata_dict.get("Classifier")
+        or "N/A"
+    )
     if raw_license and raw_license != "N/A":
         first_line = str(raw_license).split("\n", maxsplit=1)[0]
         if len(first_line) > 65:
@@ -370,6 +403,16 @@ def resolve_package_metadata(package_name: str) -> dict:  # pylint: disable=too-
     else:
         license_text = "N/A"
 
+    author = metadata_dict.get("Author") or metadata_dict.get("Author-email") or "N/A"
+    homepage = metadata_dict.get("Home-page")
+    if not homepage:
+        for proj_url in metadata_dict.get_all("Project-URL") or []:
+            label, _, url = str(proj_url).partition(",")
+            if label.strip().lower() in ("homepage", "home-page", "home", "repository"):
+                homepage = url.strip()
+                break
+    homepage = homepage or "N/A"
+
     return {
         "package_name": package_name,
         "import_name": top_level_module,
@@ -378,15 +421,12 @@ def resolve_package_metadata(package_name: str) -> dict:  # pylint: disable=too-
         "latest_version": latest_version,
         "module_type": module_type,
         "location_category": location_category,
+        "owning_rpm": get_owning_rpm(resolved_path),
         # Verbose/Additional Fields
         "metadata_summary": metadata_dict.get("Summary", "N/A"),
         "required_python_version": metadata_dict.get("Requires-Python", "N/A"),
         "license": license_text,
-        "author": metadata_dict.get("Author", "N/A"),
-        "homepage": metadata_dict.get("Home-page", "N/A"),
-        "required_dependencies": (
-            requires_dist
-            if isinstance(requires_dist, list)
-            else ([requires_dist] if requires_dist else [])
-        ),
+        "author": author,
+        "homepage": homepage,
+        "required_dependencies": list(requires_dist),
     }

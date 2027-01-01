@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ------------------------------------------
 # python_sysdiags.py
-# v1.3.7xg  2026/05/11  XDG / MIS Center
+# v1.4.0xg  2026/12/28  XDG / MIS Center
 # ------------------------------------------
 """
 A comprehensive Python script to verify the Python interpreter's build environment,
@@ -35,22 +35,26 @@ Usage:
   python_sysdiags.py [options]
 
 Options:
-  --json           Output results in JSON format.
-  --env            Display Python Interpreter & Environment details.
-  --build          Display Python Build-Time Configuration.
-  --paths          Display Python Module Search Path (sys.path).
-  --stdlib         Display Key Standard Library C-Extensions check.
-  --math           Display Math Module C-Functionality Check.
-  --ssl            Display OpenSSL & SSL Module Information.
-  --tls13          Display TLS 1.3 Capability Check.
-  --hashlib        Display Hashlib Functionality Check.
-  --rlimits        Display System Resource Limits (Unix-like only).
-  --optimizations  Display Performance & Optimization Audit.
-  --isolation      Display Binary Search Strategy (Isolation Audit).
-  --pypi_bundle    Display Core Module Inventory.
-  --thread         Display Threading & GIL Governance.
-  --all            Display all sections (default if no options specified).
-  -h, --help       Show this help message and exit.
+  --json                 Output results in JSON format.
+  --strict, --check-iso  Exit non-zero if isolation leaks, DT_RUNPATH, or
+                         sysconfig hygiene warnings occur.
+  --compare A_JSON B_JSON
+                         Compare two JSON reports generated with --json and exit.
+  --env                  Display Python Interpreter & Environment details.
+  --build                Display Python Build-Time Configuration.
+  --paths                Display Python Module Search Path (sys.path).
+  --stdlib               Display Key Standard Library C-Extensions check.
+  --math                 Display Math Module C-Functionality Check.
+  --ssl                  Display OpenSSL & SSL Module Information.
+  --tls13                Display TLS 1.3 Capability Check.
+  --hashlib              Display Hashlib Functionality Check.
+  --rlimits              Display System Resource Limits (Unix-like only).
+  --optimizations        Display Performance & Optimization Audit.
+  --isolation            Display Binary Search Strategy (Isolation Audit).
+  --pypi_bundle          Display Core Module Inventory.
+  --thread               Display Threading & GIL Governance.
+  --all                  Display all sections (default if no options specified).
+  -h, --help             Show this help message and exit.
 
 If no options are specified, the script will display all sections.
 
@@ -74,9 +78,16 @@ try:
 except ImportError:
     resource = None  # Will be None on Windows
 
-import subprocess  # nosec B404
+import os
 import re
 import shutil
+import subprocess  # nosec B404
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from lib.python_common import check_sysconfig_hygiene, run_checkiso  # noqa: E402
 
 
 # ----------------------------------------
@@ -116,16 +127,17 @@ class SystemDiagnostics:
         }
 
     def get_python_build_config(self):
-        """Gathers Python Build-Time Configuration."""
+        """Gathers Python Build-Time Configuration and flags polluted sysconfig vars."""
         config_vars = sysconfig.get_config_vars()
         return {
             "compiler": config_vars.get("CC", "N/A"),
-            "cflags": config_vars.get("CFLAGS", "N/A"),
-            "ldflags": config_vars.get("LDFLAGS", "N/A"),
+            "cflags": config_vars.get("CFLAGS") or "N/A",
+            "ldflags": config_vars.get("LDFLAGS") or "N/A",
             "optimization_level": config_vars.get("OPT", "N/A"),
             "debug_build": config_vars.get("PYDEBUG", "N/A"),
             "pymalloc_enabled": config_vars.get("WITH_PYMALLOC", "N/A"),
             "shared_library": config_vars.get("PY_ENABLE_SHARED", "N/A"),
+            "hygiene_warnings": check_sysconfig_hygiene(),
         }
 
     def get_module_search_paths(self):
@@ -153,7 +165,6 @@ class SystemDiagnostics:
             "_collections",
             "_thread",
             "_multiprocessing",
-            "_zstd",
             "_ctypes",
             "_decimal",
             "_uuid",
@@ -162,6 +173,8 @@ class SystemDiagnostics:
             "_ssl",
             "_hashlib",
         ]
+        if sys.version_info >= (3, 14):
+            c_extensions_to_check.append("_zstd")
         for module_name in c_extensions_to_check:
             spec = importlib.util.find_spec(module_name)
             if spec and spec.origin != "built-in":
@@ -195,7 +208,9 @@ class SystemDiagnostics:
             "openssl_version": ssl.OPENSSL_VERSION,
             "openssl_version_number": ssl.OPENSSL_VERSION_NUMBER,
             "openssl_built_on": getattr(ssl, "OPENSSL_BUILT_ON", "N/A"),
-            "protocol_tlsv1_2": ssl.PROTOCOL_TLSv1_2,
+            "protocol_tlsv1_2": getattr(
+                ssl, "PROTOCOL_TLSv1_2", "N/A (removed in OpenSSL 4+)"
+            ),
             "protocol_tls_client": ssl.PROTOCOL_TLS_CLIENT,
             "protocol_tls_server": ssl.PROTOCOL_TLS_SERVER,
             "default_ca_info": {
@@ -266,8 +281,8 @@ class SystemDiagnostics:
         and LTO (Link-Time Optimization), which significantly impact runtime speed.
         """
         config_vars = sysconfig.get_config_vars()
-        pgo_flag = config_vars.get("PGO_PROF_USE_FLAG", "N/A")
-        cflags = config_vars.get("CONFIGURE_CFLAGS", "")
+        pgo_flag = config_vars.get("PGO_PROF_USE_FLAG") or ""
+        cflags = config_vars.get("CONFIGURE_CFLAGS") or ""
 
         lto_active = (
             "yes" if config_vars.get("Py_LTO") == "yes" or "-flto" in cflags else "no"
@@ -278,17 +293,15 @@ class SystemDiagnostics:
 
         return {
             "pgo_active": pgo_active,
-            "pgo_flags": pgo_flag,
+            "pgo_flags": pgo_flag or "N/A",
             "lto_active": lto_active,
             "computed_gotos": config_vars.get("HAVE_COMPUTED_GOTOS", "N/A"),
         }
 
     def get_isolation_audit(self):
         """
-        Performs a live binary header audit for RPATH/RUNPATH integrity.
-
-        This check ensures that the Python binary has been hardened against
-        library injection and uses $ORIGIN-based relative paths for isolation.
+        Audit sys.executable and core C extensions via lib.python_common.run_checkiso()
+        (single source of truth shared with RPM pkg-checkiso.sh).
         """
         try:
             readelf_bin = shutil.which("readelf") or "readelf"
@@ -299,16 +312,46 @@ class SystemDiagnostics:
                 check=True,
             )  # nosec B603
             rpath = re.search(r"\(RPATH\).*?\[(.*?)\]", res.stdout)
-            runpath = "(RUNPATH)" in res.stdout
+            has_runpath = "(RUNPATH)" in res.stdout
+
+            ext_names = [
+                "_ssl",
+                "_hashlib",
+                "_sqlite3",
+                "pyexpat",
+                "zlib",
+                "_bz2",
+                "_lzma",
+                "_ctypes",
+            ]
+            if sys.version_info >= (3, 14):
+                ext_names.append("_zstd")
+            if sys.version_info[:2] == (3, 13):
+                ext_names.append("_blake2")
+
+            targets = [sys.executable]
+            checked_exts = []
+            for ename in ext_names:
+                spec = importlib.util.find_spec(ename)
+                origin = spec.origin if spec else None
+                if origin and origin not in ("built-in", "frozen") and os.path.isfile(origin):
+                    checked_exts.append(ename)
+                    targets.append(origin)
+
+            chk = run_checkiso(targets)
+            issues = [ln for ln in chk["output"] if ln.startswith("ERROR:")]
             return {
                 "status": "OK",
                 "rpath": rpath.group(1) if rpath else "None",
                 "runpath_forbidden_check": "PASS"
-                if not runpath
+                if (not has_runpath and not any("RUNPATH" in i for i in issues))
                 else "FAIL (RUNPATH Detected)",
                 "origin_prioritized": "YES"
                 if rpath and rpath.group(1).startswith("$ORIGIN")
                 else "NO",
+                "checked_extensions": checked_exts,
+                "os_leaks": issues,
+                "iso_clean": bool(chk["ok"] and not has_runpath),
             }
         except Exception as e:
             return {"status": "Error", "details": str(e)}
@@ -404,6 +447,8 @@ def print_text_report(results):  # pylint: disable=too-many-branches,too-many-st
         print(f"Python Debug Build (PYDEBUG): {data['debug_build']}")
         print(f"PyMALLOC enabled (WITH_PYMALLOC): {data['pymalloc_enabled']}")
         print(f"Built as Shared Library (PY_ENABLE_SHARED): {data['shared_library']}")
+        for warn in data.get("hygiene_warnings", []):
+            print(f"  [WARN] Sysconfig hygiene: {warn}")
 
     if "paths" in results:
         data = results["paths"]
@@ -488,17 +533,15 @@ def print_text_report(results):  # pylint: disable=too-many-branches,too-many-st
             )
             addr_space = data["limits"]["address_space_gb"]
             soft, hard = addr_space["soft"], addr_space["hard"]
-            soft_gb = (
-                f"{soft / (1024**3):.2f} GB"
-                if isinstance(soft, (int, float)) and soft != -1
-                else "Unlimited"
-            )
-            hard_gb = (
-                f"{hard / (1024**3):.2f} GB"
-                if isinstance(hard, (int, float)) and hard != -1
-                else "Unlimited"
-            )
-            print(f"Address Space (RLIMIT_AS): {soft_gb} / {hard_gb}")
+
+            def _fmt_gb(val):
+                if val in ("Unlimited", "N/A", -1):
+                    return "Unlimited" if val in ("Unlimited", -1) else "N/A"
+                if isinstance(val, (int, float)):
+                    return f"{val / (1024**3):.2f} GB"
+                return f"{val} GB"
+
+            print(f"Address Space (RLIMIT_AS): {_fmt_gb(soft)} / {_fmt_gb(hard)}")
             if "max_processes" in data["limits"]:
                 proc = data["limits"]["max_processes"]
                 print(f"Max Processes (RLIMIT_NPROC): {proc['soft']} / {proc['hard']}")
@@ -523,6 +566,17 @@ def print_text_report(results):  # pylint: disable=too-many-branches,too-many-st
             print(f"RPATH Integrity:       {data['rpath']}")
             print(f"RUNPATH Forbidden:     {data['runpath_forbidden_check']}")
             print(f"ORIGIN Prioritization: {data['origin_prioritized']}")
+            if data.get("checked_extensions"):
+                print(
+                    f"Extensions Checked:    {len(data['checked_extensions'])} "
+                    f"({', '.join(data['checked_extensions'])})"
+                )
+            if data.get("os_leaks"):
+                print("OS Library Leaks Detected:")
+                for leak in data["os_leaks"]:
+                    print(f"  [FAIL] {leak}")
+            else:
+                print("OS Library Leaks:      NONE (all watched libs under /opt/lib/)")
         else:
             print(f"Error: {data['details']}", file=sys.stderr)
 
@@ -547,6 +601,26 @@ def print_text_report(results):  # pylint: disable=too-many-branches,too-many-st
             else val
         )
         print(f"Global Interpreter Lock (GIL): {status}")
+
+
+def compare_json_reports(path_a, path_b):
+    """Print key differences between two python_sysdiags.py --json snapshots."""
+    with open(path_a, "r", encoding="utf-8") as fa:
+        a = json.load(fa)
+    with open(path_b, "r", encoding="utf-8") as fb:
+        b = json.load(fb)
+    all_keys = sorted(set(a) | set(b))
+    diffs = 0
+    print(f"=== Comparing {path_a} vs {path_b} ===")
+    for k in all_keys:
+        if a.get(k) != b.get(k):
+            diffs += 1
+            print(f"\n[{k}]")
+            print(f"  A: {json.dumps(a.get(k), sort_keys=True)}")
+            print(f"  B: {json.dumps(b.get(k), sort_keys=True)}")
+    if diffs == 0:
+        print("Identical reports (0 differences).")
+    return diffs
 
 
 def print_json_report(results):
@@ -602,7 +676,20 @@ def main():
     parser.add_argument(
         "--all", action="store_true", help="Display all sections (default)."
     )
-    for arg, method in dispatch_map.items():
+    parser.add_argument(
+        "--strict",
+        "--check-iso",
+        dest="strict",
+        action="store_true",
+        help="Exit non-zero if isolation leaks, DT_RUNPATH, or sysconfig hygiene warnings occur.",
+    )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("A_JSON", "B_JSON"),
+        help="Compare two JSON reports generated with --json and exit.",
+    )
+    for arg in dispatch_map:
         parser.add_argument(
             f"--{arg}",
             action="store_true",
@@ -611,6 +698,10 @@ def main():
 
     args = parser.parse_args()
 
+    if args.compare:
+        diffs = compare_json_reports(args.compare[0], args.compare[1])
+        sys.exit(0 if diffs == 0 else 1)
+
     diagnostics = SystemDiagnostics()
     results = {}
 
@@ -618,7 +709,7 @@ def main():
     run_all = not any(getattr(args, arg) for arg in dispatch_map) or args.all
 
     for arg, method_name in dispatch_map.items():
-        if run_all or getattr(args, arg):
+        if run_all or getattr(args, arg) or (args.strict and arg == "isolation"):
             method = getattr(diagnostics, method_name)
             results[arg] = method()
 
@@ -626,6 +717,16 @@ def main():
         print_json_report(results)
     else:
         print_text_report(results)
+
+    if args.strict:
+        iso = results.get("isolation", {})
+        bld = results.get("build", {})
+        failed = (
+            iso.get("status") != "OK"
+            or not iso.get("iso_clean", False)
+            or bool(bld.get("hygiene_warnings"))
+        )
+        sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

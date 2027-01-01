@@ -25,9 +25,16 @@ Core Functionality:
 """
 
 import argparse
-import sys
 import json
-from python_pkg_utils import resolve_package_metadata, set_debug_mode
+import os
+import sys
+
+# Ensure sibling python_pkg_utils.py resolves even under `python3 -I`.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from python_pkg_utils import resolve_package_metadata, set_debug_mode  # noqa: E402
 
 # --- Command-Line Entry Point (Handles Display) ---
 
@@ -51,7 +58,7 @@ def display_results(
     # If the metadata dictionary contains an error, print it to stderr and exit.
     if "error" in metadata:
         sys.stderr.write(f"ERROR: {metadata['error']}\n")
-        return
+        return False
 
     # Handle JSON output.
     if json_output:
@@ -63,6 +70,7 @@ def display_results(
                 "current_version",
                 "latest_version",
                 "module_type",
+                "owning_rpm",
             ]
             output_data = {k: metadata[k] for k in standard_keys if k in metadata}
         else:
@@ -85,6 +93,7 @@ def display_results(
         print(f"Current Version: {metadata['current_version']}")
         print(f"Latest Version:  {metadata['latest_version']}")
         print(f"Module Type:     {metadata['module_type']}")
+        print(f"Owning RPM:      {metadata.get('owning_rpm', 'N/A')}")
 
         if verbose_mode:
             if not quiet_mode:
@@ -100,6 +109,7 @@ def display_results(
             print(f"Homepage URL:    {metadata['homepage']}")
             print(f"Python Requires: {metadata['required_python_version']}")
             print(f"Dependencies:    {format_list(metadata['required_dependencies'])}")
+    return True
 
 
 def main():
@@ -143,6 +153,11 @@ def main():
         help="Display detailed dependency, licensing, and author information.",
     )
     parser.add_argument(
+        "--check-latest",
+        action="store_true",
+        help="Query PyPI for the latest published version (offline by default).",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Display detailed path resolution debugging information.",
@@ -160,8 +175,10 @@ def main():
     if not args.quiet and not args.json:
         print(f"Searching for: {args.package}")
 
-    metadata = resolve_package_metadata(args.package)
-    display_results(metadata, args.json, args.quiet, args.verbose)
+    metadata = resolve_package_metadata(args.package, check_pypi=args.check_latest)
+    ok = display_results(metadata, args.json, args.quiet, args.verbose)
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

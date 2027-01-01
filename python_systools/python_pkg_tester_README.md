@@ -4,12 +4,13 @@
 
 The **Python Package Tester** is a command-line utility designed to perform a comprehensive "health check" on any installed Python module. Its primary objective is to provide developers and system administrators with a quick, detailed, and consistent way to assess a module's quality, structure, and basic performance characteristics without needing to dive deep into its source code.
 
-The script runs a suite of 13 generic soundness checks, a performance test, and an environment check to generate a structured report covering:
+The script runs a suite of 13 generic soundness checks (plus an optional 14th ELF isolation check via `--check-elf`), a performance test, and an environment check to generate a structured text or JSON report covering:
 -   Code structure and best practices (docstrings, versioning, API definition).
 -   Code quality and encapsulation.
--   Metadata completeness (license, dependencies).
+-   Metadata completeness (PEP 639 `License-Expression` / `License`, dependencies via `map_import_to_dists()`).
+-   Optional `.so` `DT_RPATH` / `DT_RUNPATH` / `ldd` isolation audit (delegated to `TEMPLATE/SOURCES/pkg-checkiso.sh` via `lib.python_common.run_checkiso()`).
 -   Import performance and potential bottlenecks.
--   The Python environment in which the test is run.
+-   The Python environment in which the test is run (including Python 3.13+ free-threading detection via `sys._is_gil_enabled()` with `sys.flags.nogil` fallback).
 
 ## 2. Architecture and Design Choices
 
@@ -25,17 +26,24 @@ The script is designed with a focus on **modularity** and **separation of concer
     -   `print_environment_check()`: Displays details about the Python environment.
     This separation makes it easy to change the output format without altering the underlying analysis logic. For example, the output could be changed to JSON or HTML by simply writing a new print function.
 
+-   **Shared Helpers (`lib/python_common.py`):** Uses `DEFAULT_TPL_SRC`, `map_import_to_dists()` (for accurate import-name → distribution-name metadata lookup), and `run_checkiso()` (delegating `--check-elf` to `TEMPLATE/SOURCES/pkg-checkiso.sh`).
+
+-   **Exit Codes:** Exits `1` when any check reports `[FAIL]` (including import failures or `--check-elf` violations); exits `0` otherwise.
+
 -   **`print_methodology_doc()`:** This standalone function prints the detailed methodology documentation and exits. It is kept separate to provide clear, on-demand help to the user without executing any analysis.
 
 ## 3. Command-Line Arguments
 
 The script accepts the following command-line arguments:
 
-| Argument               | Type   | Description                                                                                                                                |
-| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `module_name`          | string | **(Required)** The name of the Python module to be tested (e.g., `requests`, `numpy`, `pandas`). The script will attempt to import this module. |
-| `--checks-methodology` | flag   | **(Optional)** If provided, the script will display a detailed explanation of all checks and their rating criteria, and then exit.       |
-| `--help` | flag   | **(Optional)** This will print the help text and exit without performing any analysis. |
+| Argument               | Type   | Default | Description                                                                                                                                |
+| :--------------------- | :----- | :------ | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| `module_name`          | string | — | **(Required unless `--checks-methodology`)** Name of the Python module to import and test (e.g., `requests`, `numpy`, `ssl`). |
+| `--checks-methodology` | flag   | `False` | Display a detailed explanation of checks 1–13 and their rating criteria, then exit `0`. |
+| `--check-elf`          | flag   | `False` | Append Check 14: delegate `.so` `DT_RPATH`/`DT_RUNPATH`/`ldd` checks to `pkg-checkiso.sh` via `lib.python_common.run_checkiso()`. |
+| `--tpl-src`            | string | `DEFAULT_TPL_SRC` | Path to `TEMPLATE/SOURCES` containing `pkg-checkiso.sh` (env: `XG_TPL_SRC`, default `/usr/src/packages/TEMPLATE/SOURCES`). |
+| `--json`               | flag   | `False` | Output a structured JSON report (`module`, `imported`, `import_duration_s`, `python_version`, `checks`, `ok`) instead of plain text. |
+| `--help`               | flag   | `False` | Print help text and exit without performing any analysis. |
 
 ## 4. Examples
 
@@ -44,20 +52,28 @@ The script accepts the following command-line arguments:
 To run a soundness check on a module (e.g., `requests`), provide its name as an argument.
 
 ```bash
-python python_systools/python_module_tester.py requests
+python3 /home/users/builder/scripts/python_pkg_tester.py requests
 ```
 
 This will produce a full report, including the generic soundness checks, performance, and environment details.
 
 ### Example 2: Viewing the Checks Methodology
 
-To view the detailed documentation for all the checks, use the `--checks-methodology` flag.
+To view the detailed documentation for checks 1–13, use the `--checks-methodology` flag.
 
 ```bash
-python python_systools/python_module_tester.py --checks-methodology
+python3 /home/users/builder/scripts/python_pkg_tester.py --checks-methodology
 ```
 
-This will print the help text and exit without performing any analysis.
+This will print the methodology documentation and exit `0` without performing any analysis.
+
+### Example 3: ELF Isolation Audit + JSON Output (CI Gate)
+
+Audit a C-extension module against `pkg-checkiso.sh` and emit machine-readable JSON (exits `1` on `[FAIL]`):
+
+```bash
+/opt/lib/python314/bin/python3.14 /home/users/builder/scripts/python_pkg_tester.py _ssl --check-elf --json
+```
 
 ## 5. Checks Methodology
 
@@ -92,8 +108,9 @@ These checks evaluate the module's structure, documentation, and adherence to co
 | 9  | **Import Health**               | Captures any warnings (e.g., `DeprecationWarning`) that occur during import.             | **`[PASS]`**: The module imported cleanly with no warnings.<br>**`[WARN]`**: One or more unique warnings were detected.                                                                          |
 | 10 | **Type Hint Coverage**          | Measures the percentage of public callables that have type annotations.                  | **`[PASS]`**: Excellent coverage (>= 75%).<br>**`[WARN]`**: Moderate coverage (>= 30% but < 75%).<br>**`[INFO]`**: Low coverage (< 30%) or no callables to check.                                    |
 | 11 | **Metadata Status**             | Checks if the module is part of a distributed package with metadata.                     | **`[PASS]`**: Package metadata (name and version) was found.<br>**`[WARN]`**: Metadata was not found or is incomplete.                                                                           |
-| 12 | **License Status**              | Checks for license information within the package metadata.                              | **`[PASS]`**: A license was detected.<br>**`[WARN]`**: The 'License' field is missing.<br>**`[INFO]`**: Could not retrieve package metadata.                                                        |
+| 12 | **License Status**              | Checks for license information within the package metadata (`License-Expression` preferred, then `License`). | **`[PASS]`**: A license was detected.<br>**`[WARN]`**: Neither `License-Expression` nor `License` is present.<br>**`[INFO]`**: Could not retrieve package metadata. |
 | 13 | **Dependencies**                | Lists the external packages required by this module.                                   | **`[PASS]`**: No external dependencies are listed.<br>**`[INFO]`**: External dependencies were found and are listed in the report.                                                                    |
+| 14 | **ELF Isolation Audit** *(only with `--check-elf`)* | Delegates `.so` `DT_RPATH`/`DT_RUNPATH`/`ldd` checks to `pkg-checkiso.sh` via `lib.python_common.run_checkiso()`. | **`[PASS]`**: Passed `pkg-checkiso.sh`.<br>**`[FAIL]`**: Violation(s) reported (causes exit code `1`).<br>**`[INFO]`**: Pure Python module or `pkg-checkiso.sh` not found. |
 
 ### II. Performance & Environment Checks
 

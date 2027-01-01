@@ -33,27 +33,32 @@ import json
 import subprocess  # nosec B404
 import importlib.metadata
 import os
-import shutil
-from pathlib import Path
-from python_pkg_utils import resolve_package_metadata
+
+# Ensure sibling python_pkg_utils.py resolves even under `python3 -I`.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from python_pkg_utils import resolve_package_metadata  # noqa: E402
 
 
-def list_all_packages(json_output=False):
+def list_all_packages(json_output=False, check_latest=False):
     """
     Lists all installed packages with their metadata.
 
     Args:
         json_output (bool): If True, prints the output in JSON format.
+        check_latest (bool): If True, query PyPI for each package's latest version.
     """
     # Retrieve all package distributions from the current environment.
     dists = importlib.metadata.distributions()
     package_list = []
 
-    # Sort distributions by package name for consistent ordering.
-    for dist in sorted(dists, key=lambda d: d.metadata["name"].lower()):
-        package_name = dist.metadata["name"]
-        # Use a shared utility function to get detailed metadata for each package.
-        metadata = resolve_package_metadata(package_name)
+    # Sort distributions by package name for consistent ordering (skip malformed dists without Name).
+    named_dists = [d for d in dists if d.metadata.get("Name")]
+    for dist in sorted(named_dists, key=lambda d: str(d.metadata.get("Name", "")).lower()):
+        package_name = str(dist.metadata["Name"])
+        metadata = resolve_package_metadata(package_name, check_pypi=check_latest)
         if "error" not in metadata:
             package_list.append(metadata)
 
@@ -75,18 +80,22 @@ def list_all_packages(json_output=False):
             )
 
 
-def get_outdated_packages():
+def get_outdated_packages(target_path=None):
     """
     Gets a list of outdated packages using 'pip list --outdated'.
+
+    Args:
+        target_path (str): Optional directory to inspect via '--path'.
 
     Returns:
         list: A list of dictionaries, where each dictionary represents an outdated package.
     """
+    cmd = [sys.executable, "-m", "pip", "list", "--outdated", "--format=json"]
+    if target_path:
+        cmd.extend(["--path", target_path])
     try:
-        # Execute 'pip list' with the '--outdated' and '--format=json' flags
-        # to get a machine-readable list of packages that need upgrading.
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "list", "--outdated", "--format=json"],
+            cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -97,76 +106,22 @@ def get_outdated_packages():
         FileNotFoundError,
         json.JSONDecodeError,
     ) as e:
-        # Handle potential errors, such as pip not being installed or JSON parsing issues.
         print(f"Error checking for outdated packages: {e}", file=sys.stderr)
         return []
 
 
-def remove_old_package_from_target(package_name, target_path):
-    """
-    Removes the old version of a package from the target directory
-    to prevent duplicate metadata directories (shadowing).
-
-    Args:
-        package_name (str): The name of the package to remove.
-        target_path (str): The target directory where the package is installed.
-    """
-    abs_target = os.path.realpath(os.path.abspath(target_path))
-
-    # 1. Resolve and remove the package source (module/package)
-    metadata = resolve_package_metadata(package_name)
-    if "error" not in metadata:
-        install_path = metadata["exact_path"]
-        # Check if the package is actually installed in the target directory
-        if install_path and os.path.exists(install_path):
-            parent_dir = os.path.dirname(install_path)
-
-            # Normalize paths for comparison
-            if os.path.realpath(parent_dir) == abs_target:
-                try:
-                    if os.path.isdir(install_path):
-                        shutil.rmtree(install_path)
-                    elif os.path.isfile(install_path):
-                        os.remove(install_path)
-                    # print(f"Removed old package source: {install_path}")
-                except OSError as e:
-                    print(
-                        f"Warning: Failed to remove {install_path}: {e}",
-                        file=sys.stderr,
-                    )
-
-    # 2. Remove dist-info/egg-info directory
-    try:
-        dist = importlib.metadata.distribution(package_name)
-        files = dist.files
-        if files:
-            # Find the path to .dist-info
-            dist_info_file = next(
-                (f for f in files if ".dist-info" in str(f) or ".egg-info" in str(f)),
-                None,
-            )
-            if dist_info_file:
-                full_path = str(dist.locate_file(dist_info_file))
-                # Walk up to the .dist-info directory
-                path_obj = Path(full_path)
-                while path_obj.name and not (
-                    path_obj.name.endswith(".dist-info")
-                    or path_obj.name.endswith(".egg-info")
-                ):
-                    path_obj = path_obj.parent
-
-                if path_obj.name.endswith(".dist-info") or path_obj.name.endswith(
-                    ".egg-info"
-                ):
-                    # Check if it is in target path
-                    if os.path.realpath(path_obj.parent) == abs_target:
-                        # print(f"Removed old metadata: {path_obj}")
-                        shutil.rmtree(path_obj)
-    except (importlib.metadata.PackageNotFoundError, OSError):
-        pass
+def _find_rpm_owned(package_names):
+    """Return dict mapping package -> owning RPM for any RPM-managed packages."""
+    owned = {}
+    for pkg in package_names:
+        meta = resolve_package_metadata(pkg, check_pypi=False)
+        rpm_owner = meta.get("owning_rpm", "N/A")
+        if rpm_owner not in ("N/A", "unmanaged (not owned by RPM)"):
+            owned[pkg] = rpm_owner
+    return owned
 
 
-def upgrade_modules(simulate=False, json_output=False, target_path=None):  # pylint: disable=too-many-branches
+def upgrade_modules(simulate=False, json_output=False, target_path=None, force=False):  # pylint: disable=too-many-branches
     """
     Upgrades all installed Python modules.
 
@@ -174,8 +129,9 @@ def upgrade_modules(simulate=False, json_output=False, target_path=None):  # pyl
         simulate (bool): If True, lists the packages to be upgraded without performing the upgrade.
         json_output (bool): If True and in simulation mode, prints the output in JSON format.
         target_path (str): Optional. Specifies the target directory for installation.
+        force (bool): Allow upgrading RPM-managed packages in place (dangerous).
     """
-    outdated_packages = get_outdated_packages()
+    outdated_packages = get_outdated_packages(target_path=target_path)
 
     if not outdated_packages:
         # If there are no outdated packages, inform the user and exit.
@@ -200,41 +156,52 @@ def upgrade_modules(simulate=False, json_output=False, target_path=None):  # pyl
     else:
         # If not in simulation mode, proceed with the upgrade.
         package_names = [pkg["name"] for pkg in outdated_packages]
+        if not target_path and not force:
+            rpm_owned = _find_rpm_owned(package_names)
+            if rpm_owned:
+                print(
+                    "ERROR: Refusing to pip-upgrade RPM-managed package(s) in place "
+                    "(use --target <dir> or --force to override):",
+                    file=sys.stderr,
+                )
+                for pkg, owner in sorted(rpm_owned.items()):
+                    print(f"  - {pkg} (owned by {owner})", file=sys.stderr)
+                sys.exit(2)
         print(f"Upgrading {len(package_names)} packages...")
 
         # Construct the 'pip install --upgrade' command.
         command = [sys.executable, "-m", "pip", "install", "--upgrade"]
 
         if target_path:
+            # Let pip replace existing packages cleanly instead of deleting them before
+            # install (which corrupts target_path if pip fails midway).
             command.extend(["--target", target_path])
-            # Pre-cleanup: Remove old versions from target path to avoid duplicates
-            for pkg_name in package_names:
-                remove_old_package_from_target(pkg_name, target_path)
 
         command.extend(package_names)
 
         try:
-            # Use Popen to stream the output of the upgrade process in real-time.
+            # Merge stderr into stdout to avoid PIPE deadlock when pip emits large stderr output.
             with subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             ) as proc:  # nosec B603
                 if proc.stdout:
                     for line in proc.stdout:
                         print(line, end="")
-                proc.wait()  # Wait for the subprocess to complete.
+                proc.wait()
 
-                # Check for errors after the process has finished.
-                if proc.returncode != 0 and proc.stderr:
-                    stderr_output = "".join(proc.stderr.readlines())
-                    raise subprocess.CalledProcessError(
-                        proc.returncode, command, stderr=stderr_output
-                    )
+                if proc.returncode != 0:
+                    raise subprocess.CalledProcessError(proc.returncode, command)
 
             print("\nSuccessfully upgraded all packages.")
         except subprocess.CalledProcessError as e:
-            print(f"\nFailed to upgrade packages. Error:\n{e.stderr}", file=sys.stderr)
+            print(
+                f"\nFailed to upgrade packages (exit {e.returncode}).",
+                file=sys.stderr,
+            )
+            sys.exit(e.returncode or 1)
         except FileNotFoundError:
             print(f"Error: The command '{command[0]}' was not found.", file=sys.stderr)
+            sys.exit(1)
 
 
 def main():
@@ -267,8 +234,18 @@ def main():
         help="Output the results in JSON format (works with --list or --upgrade --simulate).",
     )
     parser.add_argument(
+        "--check-latest",
+        action="store_true",
+        help="Query PyPI for latest versions when used with --list (offline by default).",
+    )
+    parser.add_argument(
         "--target",
         help="Specify a target directory for the upgrade installation (works with --upgrade).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow upgrading RPM-managed packages in place (not recommended).",
     )
 
     # If the script is run without arguments, print the help message.
@@ -278,12 +255,18 @@ def main():
 
     args = parser.parse_args()
 
+    if args.list and args.simulate:
+        parser.error("--simulate can only be used with --upgrade")
+
     # Call the appropriate function based on the parsed arguments.
     if args.list:
-        list_all_packages(json_output=args.json)
+        list_all_packages(json_output=args.json, check_latest=args.check_latest)
     elif args.upgrade:
         upgrade_modules(
-            simulate=args.simulate, json_output=args.json, target_path=args.target
+            simulate=args.simulate,
+            json_output=args.json,
+            target_path=args.target,
+            force=args.force,
         )
 
 

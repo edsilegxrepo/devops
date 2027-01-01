@@ -18,8 +18,15 @@ from typing import List, Dict, Any
 import importlib.metadata
 import importlib.util
 import importlib
-import re
+import json
 import os
+import re
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from lib.python_common import DEFAULT_TPL_SRC, map_import_to_dists, run_checkiso  # noqa: E402
 
 
 def print_methodology_doc():
@@ -214,9 +221,14 @@ def print_environment_check():
         threading_model = "Varies (Non-CPython/Custom)"
 
         if impl_name == "Cpython":
-            is_gil_active = (
-                hasattr(sys.flags, "gil") and getattr(sys.flags, "gil", 0) == 1
-            )
+            gil_fn = getattr(sys, "_is_gil_enabled", None)
+            if callable(gil_fn):
+                is_gil_active = bool(gil_fn())
+            elif hasattr(sys.flags, "nogil"):
+                is_gil_active = not bool(sys.flags.nogil)  # type: ignore[attr-defined]
+            else:
+                # Pre-3.13 CPython always runs with the GIL enabled.
+                is_gil_active = True
             threading_model = (
                 "Global Interpreter Lock (GIL) Active"
                 if is_gil_active
@@ -305,11 +317,14 @@ class ModuleAnalysis:  # pylint: disable=too-many-instance-attributes
                 self.callables_to_analyze.append(attr)
 
     def _gather_metadata(self):
-        """Retrieves package metadata if available."""
-        try:
-            self.package_metadata = importlib.metadata.metadata(self.module_name)
-        except importlib.metadata.PackageNotFoundError:
-            self.package_metadata = None
+        """Retrieves package metadata via shared map_import_to_dists() helper."""
+        self.package_metadata = None
+        for cand in map_import_to_dists(self.module_name):
+            try:
+                self.package_metadata = importlib.metadata.metadata(cand)
+                return
+            except importlib.metadata.PackageNotFoundError:
+                continue
 
     def analyze_location(self) -> Dict[str, Any]:
         """Check 1: Determines the module's file or package location."""
@@ -336,11 +351,11 @@ class ModuleAnalysis:  # pylint: disable=too-many-instance-attributes
     def analyze_language_type(self) -> Dict[str, Any]:  # pylint: disable=too-many-nested-blocks
         """Check 2: Determines the implementation language (Python, C-extension, etc.)."""
         # pylint: disable=too-many-nested-blocks
-        file_path = getattr(self.module_object, "__file__", "N/A")
+        file_path = getattr(self.module_object, "__file__", None) or "N/A"
         module_path = getattr(self.module_object, "__path__", None)
         module_type = "Built-in/Unknown"
 
-        file_path_lower = file_path.lower()
+        file_path_lower = str(file_path).lower()
         if file_path_lower.endswith((".so", ".pyd", ".dll", ".dylib")):
             module_type = "C-Extension"
         elif file_path_lower.endswith((".py", "__init__.py")):
@@ -602,7 +617,10 @@ class ModuleAnalysis:  # pylint: disable=too-many-instance-attributes
                 "detail": "Could not retrieve package metadata.",
             }
 
-        license_text = self.package_metadata.get("License")
+        license_text = (
+            self.package_metadata.get("License-Expression")
+            or self.package_metadata.get("License")
+        )
         if license_text:
             match = re.search(
                 r"(MIT|BSD|Apache|GPL|LGPL|Public Domain)", license_text, re.IGNORECASE
@@ -676,7 +694,59 @@ class ModuleAnalysis:  # pylint: disable=too-many-instance-attributes
             "sub_details": sub_details,
         }
 
-    def run_all_checks(self) -> List[Dict[str, Any]]:
+    def analyze_elf_headers(self, tpl_src: str = DEFAULT_TPL_SRC) -> Dict[str, Any]:
+        """Delegate ELF DT_RPATH/DT_RUNPATH and ldd isolation checks to lib.python_common.run_checkiso()."""
+        mod_file = getattr(self.module_object, "__file__", None)
+        mod_paths = getattr(self.module_object, "__path__", None)
+        is_single_so = isinstance(mod_file, str) and bool(
+            re.search(r"\.so(\.\d+)*$", mod_file)
+        )
+        scan_dirs = [d for d in (list(mod_paths) if mod_paths else []) if os.path.isdir(d)]
+
+        targets: List[str] = []
+        if is_single_so and isinstance(mod_file, str):
+            targets = [mod_file]
+        else:
+            for sdir in scan_dirs:
+                for _r, _d, files in os.walk(sdir):
+                    if any(re.search(r"\.so(\.\d+)*$", f) for f in files):
+                        targets.append(sdir)
+                        break
+
+        if not targets:
+            return {
+                "title": "ELF Isolation Audit (pkg-checkiso.sh)",
+                "status_tag": "[INFO]",
+                "detail": "Pure Python module (no .so files found).",
+            }
+
+        res = run_checkiso(targets, tpl_src=tpl_src)
+        if not res["found"]:
+            return {
+                "title": "ELF Isolation Audit (pkg-checkiso.sh)",
+                "status_tag": "[INFO]",
+                "detail": res["error"],
+            }
+        if not res["ok"]:
+            return {
+                "title": "ELF Isolation Audit (pkg-checkiso.sh)",
+                "status_tag": "[FAIL]",
+                "detail": "pkg-checkiso.sh reported isolation/RPATH violation(s).",
+                "sub_details": res["output"][-5:],
+                "verifier_output": res["output"],
+            }
+        return {
+            "title": "ELF Isolation Audit (pkg-checkiso.sh)",
+            "status_tag": "[PASS]",
+            "detail": "Passed pkg-checkiso.sh (DT_RPATH/no-RUNPATH/ldd).",
+            "verifier_output": res["output"],
+        }
+
+    def run_all_checks(
+        self,
+        check_elf: bool = False,
+        tpl_src: str = DEFAULT_TPL_SRC,
+    ) -> List[Dict[str, Any]]:
         """
         Runs all the analysis checks in sequence and returns the collected results.
         This method orchestrates the execution of all individual checks.
@@ -699,6 +769,8 @@ class ModuleAnalysis:  # pylint: disable=too-many-instance-attributes
             self.analyze_license_status(),
             self.analyze_dependencies(),
         ]
+        if check_elf:
+            results_list.append(self.analyze_elf_headers(tpl_src=tpl_src))
         # Add a number to each result for presentation purposes
         for i, result in enumerate(results_list):
             result["num"] = i + 1
@@ -716,7 +788,7 @@ if __name__ == "__main__":
             "Check if a specified Python module can be imported successfully and "
             "assess its generic soundness."
         ),
-        epilog="Example usage: python python_module_tester.py requests",
+        epilog="Example usage: python3 python_pkg_tester.py requests",
     )
 
     parser.add_argument(
@@ -731,6 +803,21 @@ if __name__ == "__main__":
         action="store_true",
         help="Display the methodology and rating explanations for all checks, then exit.",
     )
+    parser.add_argument(
+        "--check-elf",
+        action="store_true",
+        help="Delegate .so RPATH/RUNPATH/ldd checks to template pkg-checkiso.sh.",
+    )
+    parser.add_argument(
+        "--tpl-src",
+        default=DEFAULT_TPL_SRC,
+        help="Path to TEMPLATE/SOURCES containing pkg-checkiso.sh.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured JSON report instead of plain text.",
+    )
 
     args = parser.parse_args()
 
@@ -742,35 +829,83 @@ if __name__ == "__main__":
             parser.print_help()
         sys.exit(0)
 
-    print("=" * 40)
-    print("PYTHON MODULE LOADING TEST UTILITY")
-    print("=" * 40)
+    if not args.json:
+        print("=" * 40)
+        print("PYTHON MODULE LOADING TEST UTILITY")
+        print("=" * 40)
 
     try:
-        print(f"Testing import of '{args.module_name}'...")
+        if not args.json:
+            print(f"Testing import of '{args.module_name}'...")
         mod_analysis = ModuleAnalysis(args.module_name)
-        print(f"[OK] SUCCESS: Module '{args.module_name}' imported correctly.")
+        check_results = mod_analysis.run_all_checks(
+            check_elf=args.check_elf, tpl_src=args.tpl_src
+        )
+        has_fail = any(r["status_tag"] == "[FAIL]" for r in check_results)
 
-        check_results = mod_analysis.run_all_checks()
-
-        print_report(check_results)
-        print_performance_check(mod_analysis)
-        print_environment_check()
+        if args.json:
+            payload = {
+                "module": args.module_name,
+                "imported": True,
+                "import_duration_s": round(mod_analysis.import_duration, 6),
+                "python_version": sys.version.split()[0],
+                "checks": check_results,
+                "ok": not has_fail,
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[OK] SUCCESS: Module '{args.module_name}' imported correctly.")
+            print_report(check_results)
+            print_performance_check(mod_analysis)
+            print_environment_check()
+        if has_fail:
+            sys.exit(1)
 
     except ImportError as e:
-        print("\n--- Import Failure ---")
-        print(f"[FAIL] FAILURE: Module '{args.module_name}' could not be imported.")
-        print(f"   Error: {e}")
-        print(
-            f"   Suggestion: Ensure the package is installed (e.g., 'pip install "
-            f"{args.module_name}')"
-        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "module": args.module_name,
+                        "imported": False,
+                        "error_type": "ImportError",
+                        "error": str(e),
+                        "ok": False,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print("\n--- Import Failure ---")
+            print(f"[FAIL] FAILURE: Module '{args.module_name}' could not be imported.")
+            print(f"   Error: {e}")
+            print(
+                f"   Suggestion: Ensure the package is installed (e.g., 'pip install "
+                f"{args.module_name}')"
+            )
+        sys.exit(1)
     except Exception as e:  # pylint: disable=broad-exception-caught
-        print("\n--- Unexpected Failure ---")
-        print(
-            f"[FAIL] FAILURE: An unexpected error occurred while loading '{args.module_name}'."
-        )
-        print(f"   Error Type: {type(e).__name__}")
-        print(f"   Details: {e}")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "module": args.module_name,
+                        "imported": False,
+                        "error_type": type(e).__name__,
+                        "error": str(e),
+                        "ok": False,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print("\n--- Unexpected Failure ---")
+            print(
+                f"[FAIL] FAILURE: An unexpected error occurred while loading '{args.module_name}'."
+            )
+            print(f"   Error Type: {type(e).__name__}")
+            print(f"   Details: {e}")
+        sys.exit(1)
     finally:
-        print("=" * 40)
+        if not args.json:
+            print("=" * 40)

@@ -20,10 +20,17 @@ The final output provides two summaries:
 
 import os
 import sys
+import argparse
 import ast
 from collections import defaultdict
-import importlib.util
-from importlib.metadata import version, PackageNotFoundError
+import importlib
+from importlib.metadata import PackageNotFoundError, version
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from lib.python_common import map_import_to_dists  # noqa: E402
 # For Python 3.8+ onwards, but we require 3.10+
 
 
@@ -47,51 +54,75 @@ def get_stdlib_modules():
 
 
 # --- Function to get module version ---
-def get_module_version(module_name):
+def get_module_version(module_name, allow_import=False, pkg_map=None, cache=None):
     """
     Attempts to get the version string for a given module.
-    Prioritizes importlib.metadata, falls back to __version__ attribute by importing.
+    Prioritizes importlib.metadata (using packages_distributions() to map import names
+    like PIL -> Pillow), only importing the module if allow_import=True.
     Returns "N/A" if the version cannot be determined.
     """
-    # Attempt 1: Use importlib.metadata (preferred as it doesn't import the module)
-    # This is the safest and most reliable method as it reads package metadata directly.
-    try:
-        return version(module_name)
-    except PackageNotFoundError:
-        pass  # Not found by distribution name, proceed to next attempt
+    if cache is not None and module_name in cache:
+        return cache[module_name]
 
-    # Attempt 2: Import the module and check for __version__ attribute
-    # NOTE: Importing a module can have side effects. Use with caution.
-    try:
-        # Check if the module is already loaded to avoid re-importing unnecessarily
-        if module_name in sys.modules:
-            module = sys.modules[module_name]
-        else:
-            # Only import if not already loaded
-            module = importlib.import_module(module_name)
+    candidates = map_import_to_dists(module_name, pkg_map=pkg_map)
 
-        if hasattr(module, "__version__"):
-            return module.__version__
-    except ImportError:
-        # Module cannot be imported at all in the current environment
-        pass
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        # Catch any other unexpected errors during import or attribute access
-        print(
-            f"Warning: Could not get version for '{module_name}' via __version__ due to: {e}",
-            file=sys.stderr,
-        )
+    for cand in candidates:
+        try:
+            ver = version(cand)
+            if cache is not None:
+                cache[module_name] = ver
+            return ver
+        except PackageNotFoundError:
+            continue
 
+    # Opt-in only: importing untrusted scanned code can execute arbitrary top-level code.
+    if allow_import:
+        try:
+            module = (
+                sys.modules[module_name]
+                if module_name in sys.modules
+                else importlib.import_module(module_name)
+            )
+            if hasattr(module, "__version__"):
+                ver = str(module.__version__)
+                if cache is not None:
+                    cache[module_name] = ver
+                return ver
+        except ImportError:
+            pass
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            print(
+                f"Warning: Could not get version for '{module_name}' via __version__ due to: {e}",
+                file=sys.stderr,
+            )
+
+    if cache is not None:
+        cache[module_name] = "N/A"
     return "N/A"  # Version Not Available
 
 
 # --- Function to find Python files recursively ---
+_SKIP_DIRS = {".git", "__pycache__", "venv", ".venv", "node_modules", "build", "dist"}
+
+
+def get_local_modules(root_dir):
+    """Return top-level module/package names present under root_dir."""
+    local = set()
+    for entry in os.scandir(root_dir):
+        if entry.is_file() and entry.name.endswith(".py"):
+            local.add(entry.name[:-3])
+        elif entry.is_dir() and entry.name not in _SKIP_DIRS:
+            init_py = os.path.join(entry.path, "__init__.py")
+            if os.path.isfile(init_py):
+                local.add(entry.name)
+    return local
+
+
 def find_python_files(root_dir):
-    """Recursively finds all Python files in a directory."""
+    """Recursively finds all Python files in a directory, pruning noise dirs."""
     python_files = []
-    for dirpath, _, filenames in os.walk(
-        root_dir
-    ):  # os.walk ensures recursive traversal
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
         for f in filenames:
             if f.endswith(".py"):
                 python_files.append(os.path.join(dirpath, f))
@@ -174,11 +205,36 @@ def main():  # pylint: disable=too-many-branches
     standard_lib_modules = get_stdlib_modules()
 
     # Check for command-line arguments
-    if len(sys.argv) < 2:
-        print("Usage: python_pkg_parser.py <directory_to_scan>", file=sys.stderr)
-        sys.exit(1)
-
-    root_directory = sys.argv[1]
+    parser = argparse.ArgumentParser(
+        description="Scan a directory of Python files and report third-party imports."
+    )
+    parser.add_argument(
+        "directory", help="Directory containing Python source files to scan."
+    )
+    parser.add_argument(
+        "--allow-import",
+        action="store_true",
+        help="Allow importing scanned modules to read __version__ (executes code).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "requirements", "rpm"),
+        default="text",
+        help="Output format: text (default), requirements, or rpm Requires lines.",
+    )
+    parser.add_argument(
+        "--rpm-prefix",
+        default="python3",
+        help="Package name prefix for --format rpm (e.g. python314, python314-cs).",
+    )
+    parser.add_argument(
+        "--include-local",
+        action="store_true",
+        help="Do not filter out top-level modules/packages local to directory.",
+    )
+    cli_args = parser.parse_args()
+    allow_import = cli_args.allow_import
+    root_directory = cli_args.directory
     # Validate the provided directory
     if not os.path.isdir(root_directory):
         print(
@@ -192,20 +248,52 @@ def main():  # pylint: disable=too-many-branches
     # A dictionary mapping files to their external modules
     file_external_dependencies = defaultdict(set)
 
+    # Filter out stdlib modules plus project-local modules unless --include-local is set.
+    excluded_modules = set(standard_lib_modules)
+    if not cli_args.include_local:
+        excluded_modules.update(get_local_modules(root_directory))
+
     # Find all Python files recursively
     python_files = find_python_files(root_directory)
-    print(f"Scanning {len(python_files)} Python files in '{root_directory}'...")
+    if cli_args.format == "text":
+        print(f"Scanning {len(python_files)} Python files in '{root_directory}'...")
 
     # Process each Python file
     for py_file in python_files:
-        # Extract external imports from the current file
-        modules_in_file = extract_imports(py_file, standard_lib_modules)
-        all_external_modules.update(
-            modules_in_file
-        )  # Add to the master set of all external modules
+        modules_in_file = extract_imports(py_file, excluded_modules)
+        all_external_modules.update(modules_in_file)
         if modules_in_file:
-            # Store file-specific external dependencies
             file_external_dependencies[py_file] = modules_in_file
+
+    # Import after the Python 3.10+ guard so older interpreters get the friendly message.
+    from importlib.metadata import packages_distributions
+
+    pkg_map = packages_distributions()
+    ver_cache = {}
+
+    if cli_args.format == "requirements":
+        for module_name in sorted(all_external_modules):
+            dist_name = (
+                pkg_map[module_name][0]
+                if module_name in pkg_map and pkg_map[module_name]
+                else module_name
+            )
+            ver = get_module_version(
+                module_name, allow_import=allow_import, pkg_map=pkg_map, cache=ver_cache
+            )
+            print(f"{dist_name}=={ver}" if ver != "N/A" else dist_name)
+        return
+
+    if cli_args.format == "rpm":
+        for module_name in sorted(all_external_modules):
+            dist_name = (
+                pkg_map[module_name][0]
+                if module_name in pkg_map and pkg_map[module_name]
+                else module_name
+            )
+            rpm_name = dist_name.lower().replace("_", "-")
+            print(f"Requires:       {cli_args.rpm_prefix}-{rpm_name}")
+        return
 
     # --- Output Summary of All Unique External Modules with Versions ---
     print(
@@ -214,9 +302,10 @@ def main():  # pylint: disable=too-many-branches
     if not all_external_modules:
         print("No external/third-party modules found in the scanned directory.")
     else:
-        # Get and print versions for each unique external module
-        for module_name in sorted(list(all_external_modules)):
-            version_str = get_module_version(module_name)
+        for module_name in sorted(all_external_modules):
+            version_str = get_module_version(
+                module_name, allow_import=allow_import, pkg_map=pkg_map, cache=ver_cache
+            )
             print(f"{module_name}=={version_str}")
 
     # --- Output File-by-File External Dependencies with Versions ---
@@ -224,14 +313,18 @@ def main():  # pylint: disable=too-many-branches
     if not file_external_dependencies:
         print("No external/third-party dependencies found in any file.")
     else:
-        # Print dependencies for each file
         for py_file in sorted(file_external_dependencies.keys()):
             print(f"\n{py_file}:")
             if not file_external_dependencies[py_file]:
                 print("  - No external dependencies in this file.")
             else:
-                for module_name in sorted(list(file_external_dependencies[py_file])):
-                    version_str = get_module_version(module_name)
+                for module_name in sorted(file_external_dependencies[py_file]):
+                    version_str = get_module_version(
+                        module_name,
+                        allow_import=allow_import,
+                        pkg_map=pkg_map,
+                        cache=ver_cache,
+                    )
                     print(f"  - {module_name}=={version_str}")
 
 

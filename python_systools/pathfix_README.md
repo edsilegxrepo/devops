@@ -21,7 +21,7 @@ At the heart of Pathfix is the Safe Transactional Engine (`process_file`). It sk
 4.  **Verification & Rollback**: On success, `<filename>.<pid>.bak` is unlinked unless `-b` is specified. Any exception triggers an automatic `os.replace` rollback from `<filename>.<pid>.bak` and removes the temporary file.
 
 #### 2.2 Performance Architecture: Tree Pruning
-To handle repositories with hundreds of thousands of files (e.g., `node_modules` or large monorepos), `walk_and_process` implements **Pruning Recursion**. By modifying `os.walk`'s `dirs` list in-place, the crawler enforces `--scope` depth limits and skips hidden folders (`.*`), `DEFAULT_EXCLUDE_DIRS` (`__pycache__`, `node_modules`, `venv`, `build`, `dist`, `artifacts`, `target`, `out`, `reports`, `results`, `logs`, `tmp`, `temp`), and `-x` glob exclusions without descending into their children.
+To handle repositories with hundreds of thousands of files (e.g., `node_modules` or large monorepos), `walk_and_process` implements **Pruning Recursion**. By modifying `os.walk`'s `dirs` list in-place, the crawler enforces `--scope` depth limits and skips hidden folders (`.*`), `DEFAULT_EXCLUDE_DIRS` (`__pycache__`, `node_modules`, `venv`, `build`, `dist`, `artifacts`, `target`, `out`, `reports`, `results`, `logs`, `tmp`, `temp`), and `-x` glob exclusions without descending into their children. Passing `--include-all-dirs` disables hidden and `DEFAULT_EXCLUDE_DIRS` pruning while keeping `-x` exclusions active.
 
 ---
 
@@ -90,11 +90,12 @@ The application adheres strictly to the **Python 3 Standard Library** (`dataclas
 | `-b` | `--backup` | `Flag` | `False` | Keep `<filename>.<pid>.bak` on disk after a successful update (mutually exclusive with `-n`). |
 | `-n` | `--no-backup` | `Flag` | `False` | Do not keep backup files after success (default behavior; mutually exclusive with `-b`). |
 | `-s` | `--keep-space` | `Flag` | `False` | Preserve `#! /` spacing if present in the original shebang. Default is compact `#!/`. |
-| `-k` | `--keep-flags` | `Flag` | `False` | Inherit interpreter flags after the `python*` token (ignoring wrapper flags like `env -S`). |
+| `-k` | `--keep-flags` | `Flag` | `False` | Inherit interpreter flags after the `python*` token (ignoring wrapper flags like `env -S`). Single-letter flags are deduplicated with `-a`; long options (e.g., `--isolated`) are preserved as separate tokens. |
 | `-a` | `--add-flags` | `String` | `""` | Literal flag string to inject (cannot contain spaces; deduplicated when combined with `-k`). |
 | `-t` | `--file-pattern` | `String` | `None` | Restrict candidate selection to a filename glob (e.g., `"test_*.py"`). |
 | `-o` | `--scope` | `Int` | `None` | Max recursion depth (`0` = current directory only). |
 | `-x` | `--exclude` | `String` | `None` | Comma-separated list of directory/file names or glob patterns to exclude (e.g., `"legacy,*.tmp"`). |
+| — | `--include-all-dirs` | `Flag` | `False` | Do not prune hidden (`.*`) or `DEFAULT_EXCLUDE_DIRS` (`build`, `dist`, `out`, `tmp`, etc.); `-x` exclusions still apply. |
 | — | `paths` | `Path+` | **REQUIRED** | One or more target files or root directories to scan and update. |
 
 > [!NOTE]

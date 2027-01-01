@@ -12,10 +12,11 @@ The script is designed with a focus on **modularity**, **separation of concerns*
 
 ### 2.1 Core Components
 
-- **`SystemDiagnostics` Class**: This class is the engine of the script, encapsulating all data-gathering logic. Each diagnostic check is implemented as a separate atomic method (e.g., `get_python_env_details()`, `get_openssl_info()`) that returns a structured dictionary. This design isolates data collection from presentation.
-- **Separation of Concerns (Data vs. Presentation)**: The script strictly separates the process of gathering data from displaying it. The `SystemDiagnostics` class only collects data. The `main` function then passes this data to specialized presentation functions (`print_text_report()` or `print_json_report()`).
-- **Dispatch Table for Command-Line Control**: Instead of a long chain of conditional statements, the `main` function uses a dispatch table (dictionary) to map command-line arguments to the corresponding methods in the `SystemDiagnostics` class.
-- **Platform-Aware and Version-Safe**: The script handles platform-specific features (like the `resource` module on Unix) and enforces a version check to ensure it runs on a compatible Python version (3.10+).
+- **`SystemDiagnostics` Class**: Encapsulates all data-gathering logic as atomic methods returning structured dictionaries.
+- **Shared Helpers (`lib/python_common.py`)**: Delegates ELF `DT_RPATH`/`DT_RUNPATH`/`ldd` audits in `get_isolation_audit()` to `TEMPLATE/SOURCES/pkg-checkiso.sh` via `run_checkiso()`, and calls `check_sysconfig_hygiene()` in `get_python_build_config()` (`hygiene_warnings`).
+- **Separation of Concerns (Data vs. Presentation)**: Passes aggregated dictionaries to `print_text_report()`, `print_json_report()`, or `compare_json_reports()`.
+- **Dispatch Table & Strict Gate**: Maps CLI flags to `SystemDiagnostics` methods; `--strict` / `--check-iso` exits non-zero if isolation fails or `hygiene_warnings` are present.
+- **Platform-Aware and Version-Safe**: Enforces Python 3.10+, gates `_zstd` on Python `>= 3.14` and `_blake2` on `3.13`, guards `ssl.PROTOCOL_TLSv1_2` for OpenSSL 4.0+ (`"N/A (removed in OpenSSL 4+)"`), handles `None` in `CFLAGS`/`LDFLAGS`/`PGO_PROF_USE_FLAG`, and formats `RLIMIT_AS` safely for both numeric and `"Unlimited"` values.
 
 ## 3. Operational Flow and Control Logic
 
@@ -54,8 +55,10 @@ The utility relies primarily on the Python Standard Library:
 - `subprocess`, `re`: Binary header inspection.
 - `resource`: (Unix-only) System resource limits.
 
-### 4.2 External Dependencies
-- **`readelf`**: Required for the `--isolation` audit to inspect ELF binary headers.
+### 4.2 External & Shared Dependencies
+- **`lib/python_common.py`**: Provides `check_sysconfig_hygiene()` and `run_checkiso()`.
+- **`TEMPLATE/SOURCES/pkg-checkiso.sh`**: Invoked by `--isolation` / `--strict` to check `sys.executable` plus 8 base C extensions (`_ssl`, `_hashlib`, `_sqlite3`, `pyexpat`, `zlib`, `_bz2`, `_lzma`, `_ctypes`), plus `_zstd` (3.14+) and `_blake2` (3.13).
+- **`readelf`**: Required for the `--isolation` header summary (`RPATH` / `RUNPATH`).
 
 ## 5. Pre-Execution Requirements (Environment Isolation)
 
@@ -71,8 +74,10 @@ If no specific check is requested, `--all` is assumed.
 | Argument | Description |
 | :--- | :--- |
 | `--json` | Output results in JSON format. |
+| `--strict`, `--check-iso` | Exit non-zero if isolation leaks, `DT_RUNPATH`, or `sysconfig` `hygiene_warnings` occur (automatically includes `--isolation`). |
+| `--compare A_JSON B_JSON` | Compare two JSON snapshots generated with `--json` and exit `0` if identical or `1` if differences are found. |
 | `--env` | Display Python Interpreter & Environment details. |
-| `--build` | Display Python Build-Time Configuration. |
+| `--build` | Display Python Build-Time Configuration (includes `hygiene_warnings`). |
 | `--paths` | Display Python Module Search Path (`sys.path`). |
 | `--stdlib` | Display Key Standard Library C-Extensions check. |
 | `--math` | Display Math Module C-Functionality Check. |
@@ -145,4 +150,14 @@ python3 python_sysdiags.py --isolation
 Checks for PGO and LTO build-time optimizations.
 ```bash
 python3 python_sysdiags.py --optimizations
+```
+
+### Example 6: Strict CI Isolation & Hygiene Gate
+```bash
+/opt/lib/python314/bin/python3.14 python_sysdiags.py --build --isolation --strict
+```
+
+### Example 7: Comparing Two Environment Snapshots
+```bash
+python3 python_sysdiags.py --compare before.json after.json
 ```

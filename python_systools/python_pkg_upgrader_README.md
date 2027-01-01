@@ -15,18 +15,26 @@ The script is designed with the following principles in mind:
 
 *   **Modularity**: The script leverages a shared `python_pkg_utils.py` module for common functionalities like package metadata resolution. This promotes code reuse and consistency with other tools like `python_pkg_info.py`.
 *   **Standard Tools**: It relies on standard Python libraries like `argparse`, `importlib.metadata`, and `subprocess` to ensure compatibility and avoid external dependencies. It uses `pip` for package management, which is the standard for the Python ecosystem.
-*   **Safety**: The upgrade functionality includes a `--simulate` mode. This allows users to preview the changes that will be made without actually modifying the environment, preventing accidental or unwanted upgrades.
-*   **Flexibility**: The script supports both human-readable and JSON output, making it suitable for both manual administration and automated scripting.
+*   **Safety**:
+    *   `--simulate` previews outdated packages without modifying the environment.
+    *   `--list` is **offline by default** (pass `--check-latest` to query PyPI).
+    *   **RPM-Safety Guard**: Without `--target` or `--force`, `--upgrade` refuses to pip-upgrade any package owned by an RPM (detected via `owning_rpm`), exiting with code `2`.
+    *   **Safe `--target` Replacement**: Passes `--path <target>` to `pip list --outdated` and lets `pip install --upgrade --target <target>` replace packages cleanly (no destructive pre-install deletion).
+    *   **Deadlock-Free Streaming & Exit Codes**: Merges `stderr` into `stdout` (`stderr=subprocess.STDOUT`) on `Popen`, rejects `--list --simulate`, skips malformed distributions missing `Name`, and exits non-zero on pip/upgrade failures.
+*   **Isolated-Mode Safe**: Prepends the script directory to `sys.path` so sibling `python_pkg_utils.py` resolves even under `python3 -I`.
+*   **Flexibility**: Supports both human-readable and JSON output for interactive administration and automation.
 
 ## Command Line Arguments
 
 | Argument | Description | Type | Default |
 | --- | --- | --- | --- |
-| `--list` | Lists all installed Python packages with detailed metadata. | Flag | N/A |
-| `--upgrade` | Upgrades all outdated Python packages. | Flag | N/A |
-| `--simulate` | Simulates the upgrade process without making changes. Only works with `--upgrade`. | Flag | N/A |
-| `--json` | Outputs the results in JSON format. Works with `--list` or `--upgrade --simulate`. | Flag | N/A |
-| `--target <path>` | Specifies a custom installation directory for upgrades. Useful for environments with split library paths. Only works with `--upgrade`. | String | None |
+| `--list` | Lists all installed Python packages with metadata (offline by default). | Flag | `False` |
+| `--upgrade` | Upgrades all outdated Python packages (refuses RPM-owned packages unless `--target` or `--force`). | Flag | `False` |
+| `--simulate` | Simulates the upgrade process without making changes (only works with `--upgrade`; rejected with `--list`). | Flag | `False` |
+| `--json` | Outputs the results in JSON format (works with `--list` or `--upgrade --simulate`). | Flag | `False` |
+| `--check-latest` | Queries PyPI for latest versions when used with `--list` (offline by default). | Flag | `False` |
+| `--target <path>` | Specifies a custom installation directory for `--upgrade` (also passed as `--path` to `pip list --outdated`). | String | `None` |
+| `--force` | Allows upgrading RPM-managed packages in place (not recommended). | Flag | `False` |
 
 ## Handling Custom Environments
 

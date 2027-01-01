@@ -26,6 +26,14 @@ MIN_PYTHON_MINOR = 10
 # Constants for symbol names
 BLAKE2B_SYMBOL_NAME = "EVP_blake2b"
 BLAKE2B512_SYMBOL_NAME = "EVP_blake2b512"
+COMPAT_SYMBOLS = [
+    ("EVP_blake2b", "blake2b (optional on AWS-LC; Python uses HACL*/libb2)"),
+    ("EVP_blake2b512", "blake2b512 (optional on AWS-LC; Python uses HACL*/libb2)"),
+    ("EVP_PBE_scrypt", "scrypt KDF (required by CPython hashlib)"),
+    ("EVP_sha512", "SHA-512 (core hashlib)"),
+    ("OSSL_PROVIDER_load", "OpenSSL 3+/4+ provider API (absent on AWS-LC)"),
+    ("SSL_verify_client_post_handshake", "TLS 1.3 post-handshake auth (optional on AWS-LC)"),
+]
 
 
 def check_python_version() -> None:
@@ -53,14 +61,14 @@ def get_library_version_string(libcrypto: ctypes.CDLL) -> str:
             libcrypto.OpenSSL_version.argtypes = [ctypes.c_int]
             # OPENSSL_VERSION = 0
             ver = libcrypto.OpenSSL_version(0)
-            return ver.decode("utf-8")
+            return ver.decode("utf-8") if ver is not None else "Unknown (NULL)"
 
         # Older versions use SSLeay_version
         if hasattr(libcrypto, "SSLeay_version"):
             libcrypto.SSLeay_version.restype = ctypes.c_char_p
             libcrypto.SSLeay_version.argtypes = [ctypes.c_int]
             ver = libcrypto.SSLeay_version(0)
-            return ver.decode("utf-8")
+            return ver.decode("utf-8") if ver is not None else "Unknown (NULL)"
 
         return "Unknown (Version symbols not found)"
     except Exception as e:  # pylint: disable=broad-exception-caught
@@ -94,20 +102,36 @@ def inspect_library(libcrypto_path: str) -> Dict[str, Any]:
         # Get Version
         result["version"] = get_library_version_string(libcrypto)
 
-        # Check for symbols
-        result["symbols"][BLAKE2B_SYMBOL_NAME] = hasattr(libcrypto, BLAKE2B_SYMBOL_NAME)
-        result["symbols"][BLAKE2B512_SYMBOL_NAME] = hasattr(
-            libcrypto, BLAKE2B512_SYMBOL_NAME
-        )
+        # Probe core + backend-distinguishing CPython TLS/crypto symbols.
+        result["symbols"] = {}
+        result["symbol_notes"] = {}
+        for sym, note in COMPAT_SYMBOLS:
+            result["symbols"][sym] = hasattr(libcrypto, sym)
+            result["symbol_notes"][sym] = note
 
-        # Determine success: we primarily look for EVP_blake2b, but finding
-        # either is 'some' success.
-        # Strict success depends on requirements, but generally finding the
-        # standard one is key.
-        if result["symbols"].get(BLAKE2B_SYMBOL_NAME):
-            result["success"] = True
-        elif result["symbols"].get(BLAKE2B512_SYMBOL_NAME):
-            # Partial success if variant found? Let's say yes for diagnostic purposes.
+        ver_l = (result["version"] or "").lower()
+        is_awslc = "aws-lc" in ver_l
+        result["backend_family"] = (
+            "aws-lc"
+            if is_awslc
+            else (
+                "openssl-4+"
+                if "openssl 4." in ver_l
+                else (
+                    "openssl-3+"
+                    if result["symbols"]["OSSL_PROVIDER_load"]
+                    else "unknown"
+                )
+            )
+        )
+        result["awslc_blake2_omitted_expected"] = is_awslc
+
+        has_core = result["symbols"]["EVP_sha512"] and result["symbols"]["EVP_PBE_scrypt"]
+        has_blake2 = (
+            result["symbols"][BLAKE2B_SYMBOL_NAME]
+            or result["symbols"][BLAKE2B512_SYMBOL_NAME]
+        )
+        if has_core and (has_blake2 or is_awslc):
             result["success"] = True
 
     except OSError as e:
@@ -155,11 +179,19 @@ def print_text_report(results: Dict[str, Any]) -> None:
     elif lib_res["loaded"]:
         print("Library loaded successfully.")
         print(f"Detected Library Version: {lib_res['version']}")
+        print(f"Detected Backend Family:  {lib_res.get('backend_family', 'unknown')}")
 
+        notes = lib_res.get("symbol_notes", {})
         for sym, found in lib_res["symbols"].items():
-            status = "[PASS]" if found else "[FAIL]"
-            msg = "found in" if found else "not found in"
-            print(f"{status} Symbol '{sym}' {msg} the library.")
+            note = f" — {notes[sym]}" if sym in notes else ""
+            if not found and (
+                sym in (BLAKE2B_SYMBOL_NAME, BLAKE2B512_SYMBOL_NAME, "OSSL_PROVIDER_load", "SSL_verify_client_post_handshake")
+            ):
+                print(f"[INFO] Symbol '{sym}' not present{note}.")
+            else:
+                status = "[PASS]" if found else "[FAIL]"
+                msg = "found in" if found else "not found in"
+                print(f"{status} Symbol '{sym}' {msg} the library{note}.")
 
     # Hashlib Check
     hash_res = results["hashlib_check"]

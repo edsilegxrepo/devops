@@ -76,6 +76,7 @@ class Config:
     file_pattern: str | None = None
     max_depth: int | None = None
     custom_excludes: set[str] = field(default_factory=set)
+    include_all_dirs: bool = False
 
 
 # --- CORE UTILITIES ---
@@ -138,6 +139,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-x", "--exclude", help="Comma-separated ignore list (patterns or names)"
     )
+    parser.add_argument(
+        "--include-all-dirs",
+        action="store_true",
+        help="Do not prune default excluded dirs (build, dist, out, tmp, etc.)",
+    )
 
     parser.add_argument("paths", nargs="+", help="Target files or root directories")
 
@@ -191,17 +197,25 @@ def get_flags(line: bytes, config: Config) -> bytes:
     if not (old_flag_tokens or config.add_flags):
         return b""
 
-    # Avoid duplicating single-letter flags when combining add_flags + old_flags.
-    # Only merge compact single-letter option bundles when a space-free result is needed.
+    # Avoid duplicating single-letter flags when combining add_flags + old_flags;
+    # keep long options (e.g. --isolated) as separate tokens instead of dropping them.
     combined = config.add_flags
+    long_flags: list[bytes] = []
     for tok in old_flag_tokens:
         if tok.startswith(b"-"):
+            if tok not in long_flags:
+                long_flags.append(tok)
             continue
         for ch in tok:
             byte_ch = bytes([ch])
             if byte_ch not in combined:
                 combined += byte_ch
-    return b" -" + combined
+    parts = []
+    if combined:
+        parts.append(b"-" + combined)
+    for lf in long_flags:
+        parts.append(b"-" + lf)
+    return (b" " + b" ".join(parts)) if parts else b""
 
 
 def fix_line(line: bytes, config: Config) -> bytes:
@@ -363,13 +377,20 @@ def walk_and_process(start_path: Path, config: Config) -> int:
             dirs[:] = []  # Instructs os.walk to not enter subdirectories
 
         # 2. Pruning: Directory Name Exclusion
-        dirs[:] = [
-            d
-            for d in dirs
-            if not d.startswith(".")
-            and d not in DEFAULT_EXCLUDE_DIRS
-            and not any(fnmatch.fnmatch(d, p) for p in config.custom_excludes)
-        ]
+        if config.include_all_dirs:
+            dirs[:] = [
+                d
+                for d in dirs
+                if not any(fnmatch.fnmatch(d, p) for p in config.custom_excludes)
+            ]
+        else:
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in DEFAULT_EXCLUDE_DIRS
+                and not any(fnmatch.fnmatch(d, p) for p in config.custom_excludes)
+            ]
 
         # 3. File Processing loop
         for name in files:
@@ -408,6 +429,7 @@ def main():
         file_pattern=args.file_pattern,
         max_depth=args.scope,
         custom_excludes=custom_ex,
+        include_all_dirs=args.include_all_dirs,
     )
 
     # Core processing sequence

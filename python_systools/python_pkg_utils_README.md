@@ -2,39 +2,28 @@
 
 ## 1. Application Overview and Objectives
 
-The `python_pkg_utils.py` module is a shared, backend utility library designed to provide a robust and centralized solution for Python package introspection. Its primary objective is to abstract the complexities of resolving package metadata, ensuring that other Python system tools in this repository can perform their tasks consistently and reliably.
+`python_pkg_utils.py` is a shared backend utility module for Python package analysis and metadata resolution. It is imported by `python_pkg_info.py` and `python_pkg_upgrader.py` to keep package introspection consistent across tools.
 
-The core functionalities of this module include:
-- **Comprehensive Metadata Resolution**: Gathers detailed information about any installed Python package, including its precise on-disk location, version (current and latest from PyPI), importable name, and dependencies.
-- **Location Categorization**: Determines the context of a package's installation, categorizing it as `system`, `user`, or `custom` (e.g., from `PYTHONPATH`).
-- **Module Type Identification**: Differentiates between pure Python (`purelib`) and platform-specific binary (`platlib`) packages.
-- **Graceful Error Handling**: Designed to fail safely, for instance, by handling the absence of the `requests` library without crashing scripts that import it.
-
-This module serves as the foundational layer for package analysis, promoting code reuse and maintainability across the `python_systools` suite.
+Core capabilities:
+*   **Metadata Resolution (`resolve_package_metadata(package_name, check_pypi=False)`)**: Gathers package name, import name, exact on-disk path, current version, optional latest PyPI version (`"N/A (skipped)"` by default), module type, location category, `owning_rpm`, summary, Python requirement, license, author, homepage, and full dependency list.
+*   **Location Categorization (`get_package_location_category`)**: Classifies paths as `custom` (`MODULEPATH`/`PYTHONPATH`), `user`, `system`, or `unknown` using symlink-safe `Path.relative_to()` containment checks (`_is_within()`).
+*   **Module Type Identification (`get_module_type`)**: Scans `dist.files` for compiled suffixes (`.so`, `.pyd`, `.dll`, `.dylib`) to classify `platlib` vs `purelib`.
+*   **Graceful Degradation (`DummyRequests`)**: Falls back cleanly (matching `requests.get(url, timeout=5)`) if `requests` is not installed.
 
 ## 2. Architecture and Design Choices
 
-The design of `python_pkg_utils.py` is guided by principles of reliability, modularity, and adherence to modern Python standards.
+*   **Standard `importlib.metadata` (Python 3.8+)**: Uses `importlib.metadata.distribution()`, `metadata_dict.get_all("Requires-Dist")` (preserving all dependency lines instead of just the first), and modern PEP 639 / PEP 621 fallbacks:
+    *   `License`: prefers `License-Expression`, then `License`, then `Classifier`.
+    *   `Author`: prefers `Author`, then `Author-email`.
+    *   `Homepage`: prefers `Home-page`, then `Project-URL` (`homepage`, `home-page`, `home`, `repository`).
+*   **Robust `.dist-info`/`.egg-info` Root Resolution**: Walks `dist.locate_file(...)` up to the enclosing `.dist-info` or `.egg-info` directory (handling entries returned *inside* that directory by `dist.files`), falling back to `getattr(dist, "_path", None)`, then `importlib.util.find_spec()`.
+*   **Offline by Default**: `check_pypi` defaults to `False` so metadata inspection never performs unexpected network calls.
+*   **Shared `lib/python_common.py` Integration**: Imports `get_owning_rpm()` from `lib.python_common` (querying `rpm -qf --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}'`) and adds the scripts directory to `sys.path` for `python3 -I` safety.
 
-- **Reliance on `importlib.metadata`**: The module is built upon Python's standard `importlib.metadata` library (available since Python 3.8). This choice ensures maximum compatibility and future-proofing, as it is the official, sanctioned method for package introspection, replacing older methods like `pkg_resources`.
+## 3. Relationship with Other Scripts
 
-- **Robust Path Resolution Heuristics**: Finding the exact installation path of a package can be surprisingly complex. This module employs a multi-step heuristic to guarantee an accurate result:
-    1.  **Primary Strategy**: It first calculates the path by locating the package's `.dist-info` directory and identifying its top-level module name from `top_level.txt`.
-    2.  **Definitive Fallback**: If the initial strategy is inconclusive, it uses `importlib.util.find_spec()`. This is Python's own import-system resolver, making it a highly reliable source of truth for where a module is loaded from.
-    3.  **Final Fallback**: A final attempt is made using alternative file location methods to handle edge cases.
-
-- **Centralized Logic**: By consolidating these complex lookup procedures into a single module, other scripts can simply call a function (e.g., `resolve_package_metadata()`) without needing to replicate this intricate logic.
-
-- **Graceful Degradation for Network Features**: The function `get_latest_version_from_pypi()` depends on the `requests` library. To prevent the entire utility from failing if `requests` is not installed, the module includes a `DummyRequests` class. This class mimics the `requests` interface and allows the function to return a clear error message instead of causing an `ImportError`, ensuring that tools can still run even without network functionality.
-
-## 3. Relationship with Other Python Scripts
-
-`python_pkg_utils.py` is a dependency for other scripts in the `python_systools/` directory. It is not intended to be run directly but rather to be imported by tools that require package metadata.
-
-As of the latest review, the following scripts actively use this module:
-
-- **`python_pkg_info.py`**: This script is a primary consumer. It relies on `resolve_package_metadata()` to gather the detailed information it displays about installed Python packages. The utility module handles all the complex backend logic, allowing `python_pkg_info.py` to focus solely on data presentation.
-
-- **`python_pkg_upgrader.py`**: This tool uses `resolve_package_metadata()` to identify the current and latest versions of packages, which is essential for its core function of upgrading outdated packages. It also benefits from the reliable path and location resolution provided by the utility module.
-
-By sharing `python_pkg_utils.py`, all related scripts benefit from a single, consistent source of truth for package information, and any improvements made to the utility are automatically propagated to all its consumers.
+| Module / Script | Role |
+| :--- | :--- |
+| **`lib/python_common.py`** | Dependency-free shared library (`DEFAULT_TPL_SRC`, `run_checkiso()`, `map_import_to_dists()`, `get_owning_rpm()`, `check_sysconfig_hygiene()`). Supplies `get_owning_rpm()` to `python_pkg_utils.py`. |
+| **`python_pkg_info.py`** | CLI consumer using `resolve_package_metadata(..., check_pypi=args.check_latest)` and `set_debug_mode()`. |
+| **`python_pkg_upgrader.py`** | CLI consumer using `resolve_package_metadata()` for `--list` (offline unless `--check-latest`) and RPM-ownership safety checks during `--upgrade`. |

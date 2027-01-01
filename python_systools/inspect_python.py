@@ -39,35 +39,32 @@
 # -----------------------------------------------------------------------------
 
 import argparse
+import contextlib
 import importlib.util
+import io
+import json
 import os
-import re
 import shutil
-import subprocess  # nosec B404
 import sys
 import sysconfig
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from lib.python_common import (  # noqa: E402
+    DEFAULT_TPL_SRC,
+    check_sysconfig_hygiene as _shared_sysconfig_hygiene,
+    run_checkiso,
+)
+
 # --- 0. Configuration & Constants ---
 OPT_PREFIX = "/opt/lib"
-SRC_PREFIX = "/usr/src/redhat"
-
-# Resolved tool paths to prevent partial path injection (Bandit B607)
-# Fallback to name string ensures Pyright sees a 'str' type instead of 'Optional[str]'
-READELF_BIN = shutil.which("readelf") or "readelf"
-LDD_BIN = shutil.which("ldd") or "ldd"
+SRC_PREFIX = os.environ.get("RPM_BUILD_DIR", "/usr/src/redhat")
 
 # Distro Detection
 IS_REDHAT = os.path.exists("/etc/redhat-release")
 IS_UBUNTU = not IS_REDHAT and os.path.exists("/etc/debian_version")
-
-# Libraries that MUST be isolated from the system /usr/lib64 or /usr/lib/<arch>.
-LIBS_FOR_ISOLATION = ["libpython", "libexpat", "libsqlite3", "libssl", "libcrypto"]
-
-# System paths strictly forbidden for the above libraries.
-# We adapt this for Ubuntu's multiarch layout.
-FORBIDDEN_SYSTEM_PATHS = ["/usr/lib64/", "/lib64/", "/usr/lib/", "/lib/", "/usr/src/"]
-if IS_UBUNTU:
-    FORBIDDEN_SYSTEM_PATHS += ["/usr/lib/x86_64-linux-gnu/", "/lib/x86_64-linux-gnu/"]
 
 # --- 1. Audit Utilities ---
 
@@ -80,20 +77,6 @@ def check_tools():
         print(f"FAILED: Missing required auditing tools: {', '.join(missing)}")
         return False
     return True
-
-
-def extract_rpath(header_text):
-    """
-    Extract the RPATH value from readelf -d output.
-    Note: Specifically ignores RUNPATH as it is forbidden in this stack.
-    """
-    match = re.search(r"\(RPATH\).*?\[(.*?)\]", header_text)
-    return match.group(1) if match else None
-
-
-def has_runpath(header_text):
-    """Check for the presence of RUNPATH in the dynamic section."""
-    return "(RUNPATH)" in header_text
 
 
 # --- 2. Audit Modules ---
@@ -174,22 +157,27 @@ def check_core_modules(verbose=False):
         "_curses",
         "_gdbm",
         "_uuid",
-        "Cython",
-        "cffi",
-        "pip",
-        "setuptools",
-        "wheel",
-        "build",
-        "certifi",
-        "requests",
-        "virtualenv",
-        "dateutil",
-        "packaging",
-        "installer",
-        "piptools",
     ]
+    if not args_global.core_only:
+        modules.extend([
+            "Cython",
+            "cffi",
+            "pip",
+            "setuptools",
+            "wheel",
+            "build",
+            "certifi",
+            "requests",
+            "virtualenv",
+            "dateutil",
+            "packaging",
+            "installer",
+            "piptools",
+        ])
     if sys.version_info >= (3, 14):
         modules.extend(["_zstd", "_hmac"])
+    if sys.version_info[:2] == (3, 13):
+        modules.append("_blake2")
     failed = []
     expected_root = sys.prefix.rstrip("/")
     print("--- Core Module Isolation Audit ---")
@@ -292,56 +280,57 @@ def check_functional_extensions(verbose=False):
         print(f"FAILED: Hashlib functional test failed: {e}")
         results.append(False)
 
-    # 5. Test Cython (Imports and version check)
-    try:
-        import Cython  # type: ignore
+    if not args_global.core_only:
+        # 5. Test Cython (Imports and version check)
+        try:
+            import Cython  # type: ignore
 
-        print(f"SUCCESS: Cython functional test passed (Version: {Cython.__version__})")
-        results.append(True)
-    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
-        print(f"FAILED: Cython functional test failed: {e}")
-        results.append(False)
+            print(f"SUCCESS: Cython functional test passed (Version: {Cython.__version__})")
+            results.append(True)
+        except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
+            print(f"FAILED: Cython functional test failed: {e}")
+            results.append(False)
 
-    # 6. Test CFFI (Import and FFI object initialization)
-    try:
-        import cffi
+        # 6. Test CFFI (Import and FFI object initialization)
+        try:
+            import cffi
 
-        cffi.FFI()
-        print("SUCCESS: CFFI functional test passed (FFI instantiation ok)")
-        results.append(True)
-    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
-        print(f"FAILED: CFFI functional test failed: {e}")
-        results.append(False)
+            cffi.FFI()
+            print("SUCCESS: CFFI functional test passed (FFI instantiation ok)")
+            results.append(True)
+        except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
+            print(f"FAILED: CFFI functional test failed: {e}")
+            results.append(False)
 
-    # 7. Test Requests (Connectivity headers check)
-    try:
-        import requests
+        # 7. Test Requests (Connectivity headers check)
+        try:
+            import requests
 
-        if verbose:
-            print(f"DEBUG: Requests User-Agent: {requests.utils.default_user_agent()}")
-        print(
-            f"SUCCESS: Requests functional test passed (Version: {requests.__version__})"
-        )
-        results.append(True)
-    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
-        print(f"FAILED: Requests functional test failed: {e}")
-        results.append(False)
+            if verbose:
+                print(f"DEBUG: Requests User-Agent: {requests.utils.default_user_agent()}")
+            print(
+                f"SUCCESS: Requests functional test passed (Version: {requests.__version__})"
+            )
+            results.append(True)
+        except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
+            print(f"FAILED: Requests functional test failed: {e}")
+            results.append(False)
 
-    # 8. Test Dateutil (Timezone arithmetic check)
-    try:
-        from datetime import datetime
+        # 8. Test Dateutil (Timezone arithmetic check)
+        try:
+            from datetime import datetime
 
-        from dateutil.relativedelta import relativedelta
+            from dateutil.relativedelta import relativedelta
 
-        now = datetime.now()
-        plus_month = now + relativedelta(months=1)
-        if verbose:
-            print(f"DEBUG: dateutil relativedelta test: {now} -> {plus_month}")
-        print("SUCCESS: Dateutil functional test passed (Arithmetic ok)")
-        results.append(True)
-    except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
-        print(f"FAILED: Dateutil functional test failed: {e}")
-        results.append(False)
+            now = datetime.now()
+            plus_month = now + relativedelta(months=1)
+            if verbose:
+                print(f"DEBUG: dateutil relativedelta test: {now} -> {plus_month}")
+            print("SUCCESS: Dateutil functional test passed (Arithmetic ok)")
+            results.append(True)
+        except Exception as e:  # noqa: BLE001 — isolate each extension audit so all checks report
+            print(f"FAILED: Dateutil functional test failed: {e}")
+            results.append(False)
 
     # 9. Test Zstd (3.14+ PEP 784)
     if sys.version_info >= (3, 14):
@@ -363,176 +352,44 @@ def check_functional_extensions(verbose=False):
 
 
 def check_binary_isolation(prefix, verbose=False):
-    """
-    Perform a recursive audit of all ELF binaries in the prefix.
-
-    This audit performs two levels of verification:
-    1. Static Header Inspection (Intent): Ensures RPATH/RUNPATH contains $ORIGIN
-       to facilitate relocatability (the ability to move the entire prefix).
-    2. Dynamic Dependency Audit (Reality): Uses 'ldd' to verify that the
-       runtime linker resolves critical core libraries from the isolated
-       /opt root rather than fallback system locations.
-    """
-    violations = []
+    """Delegate recursive ELF DT_RPATH/DT_RUNPATH/ldd checks to lib.python_common.run_checkiso()."""
     print(f"--- Deep Binary Isolation Audit: {prefix} ---")
-
-    elf_count = 0
-    for root, dirs, files in os.walk(prefix):
-        for file in files:
-            path = os.path.join(root, file)
-            # 1. ELF Signature Check
-            try:
-                if os.path.islink(path):
-                    continue
-                if os.path.getsize(path) < 4:
-                    continue
-                with open(path, "rb") as f:
-                    if f.read(4) != b"\x7fELF":
-                        continue
-            except OSError:
-                continue
-
-            elf_count += 1
-
-            # 2. Inspect RPATH/RUNPATH (Header Intent Check)
-            try:
-                # Use absolute path and audit trusted input (Bandit B603, B607)
-                header_res = subprocess.run(
-                    [READELF_BIN, "-d", path],
-                    capture_output=True,
-                    text=True,
-                    check=True,  # type: ignore
-                )  # nosec B603
-
-                # Strict Search Strategy Verification
-                if has_runpath(header_res.stdout):
-                    violations.append(
-                        f"CRITICAL SECURITY VIOLATION: {path} contains RUNPATH (Forbidden). Must use RPATH via --disable-new-dtags."
-                    )
-
-                rpath_val = extract_rpath(header_res.stdout)
-
-                # 3. Dependency-Aware Isolation Check
-                # Extraction of the NEEDED section helps distinguish between binaries
-                # that REQUIRE isolation (those linking against our custom /opt stack)
-                # and those that only link against standard OS libs (like libc/libm).
-                needed_libs = re.findall(
-                    r"\(NEEDED\)\s+Shared library:\s+\[(.*?)\]", header_res.stdout
-                )
-                requires_isolation = any(
-                    any(pattern in lib for pattern in LIBS_FOR_ISOLATION)
-                    for lib in needed_libs
-                )
-
-                # Rule: Only enforce RPATH if the binary links against our isolated libraries.
-                # If custom-libs is disabled (OS libraries used), we relax the /opt requirement.
-                if requires_isolation:
-                    if not rpath_val or "$ORIGIN" not in rpath_val:
-                        violations.append(
-                            f"HEADER LEAK: {path} (Missing $ORIGIN RPATH)"
-                        )
-                    elif not rpath_val.split(":")[0].startswith("$ORIGIN"):
-                        violations.append(
-                            f"HEADER ORDER LEAK: {path} ($ORIGIN must be first in RPATH: [{rpath_val}])"
-                        )
-                    elif args_global.custom_libs and OPT_PREFIX not in rpath_val:
-                        violations.append(
-                            f"ISOLATION LEAK: {path} (Custom libs requested but {OPT_PREFIX} missing from RPATH: [{rpath_val}])"
-                        )
-                    elif verbose:
-                        print(f"INFO: [OK] {path} (RPATH validated: [{rpath_val}])")
-                else:
-                    # System-only dependencies are inherently safe as they resolve to standard OS roots.
-                    pass
-
-                # 4. Dependency Resolution Audit (Runtime Reality)
-                # Ensure ldd resolves staged libs from prefix/<platlibdir> rather than an
-                # older host installation under /opt/lib when DT_RPATH is present.
-                ldd_env = os.environ.copy()
-                ldd_env.pop("LD_PRELOAD", None)
-                platlibdir = sysconfig.get_config_var("PLATLIBDIR") or "lib64"
-                staged_libdir = os.path.join(prefix.rstrip("/"), platlibdir)
-                existing_ld = ldd_env.get("LD_LIBRARY_PATH", "")
-                ldd_env["LD_LIBRARY_PATH"] = (
-                    f"{staged_libdir}:{existing_ld}" if existing_ld else staged_libdir
-                )
-                preload_libs = [
-                    os.path.join(staged_libdir, lib)
-                    for lib in needed_libs
-                    if os.path.exists(os.path.join(staged_libdir, lib))
-                ]
-                if preload_libs:
-                    ldd_env["LD_PRELOAD"] = ":".join(preload_libs)
-                ldd_res = subprocess.run(
-                    [LDD_BIN, path],
-                    capture_output=True,
-                    text=True,
-                    env=ldd_env,
-                    check=True,  # type: ignore
-                )  # nosec B603
-                expected_tls_subdir = (
-                    "aws-lc" if args_global.ssl_provider == "aws-lc" else "openssl"
-                )
-                for line in ldd_res.stdout.splitlines():
-                    if "=> not found" in line:
-                        violations.append(
-                            f"UNRESOLVED LIBRARY: {path} -> {line.strip()}"
-                        )
-                        continue
-                    if "=>" in line:
-                        lib_part, path_part = line.split("=>")
-                        lib_name = lib_part.strip()
-                        resolved_path = path_part.split("(")[0].strip()
-
-                        # Check critical libraries for system path resolution.
-                        # Resolution is ALLOWED if it stays within the current prefix (internal staging).
-                        if any(cl in lib_name for cl in LIBS_FOR_ISOLATION):
-                            is_forbidden = any(
-                                resolved_path.startswith(fp)
-                                for fp in FORBIDDEN_SYSTEM_PATHS
-                            )
-                            is_internal = resolved_path.startswith(prefix)
-
-                            # If custom-libs is enabled, strictly forbid system resolution
-                            # and enforce the selected /opt/lib TLS provider.
-                            if args_global.custom_libs:
-                                if is_forbidden and not is_internal:
-                                    violations.append(
-                                        f"SYSTEM DEPENDENCY LEAK: {path} -> {lib_name} resolves to {resolved_path}"
-                                    )
-                                elif (
-                                    "libssl" in lib_name or "libcrypto" in lib_name
-                                ) and not resolved_path.startswith(
-                                    f"{OPT_PREFIX}/{expected_tls_subdir}/"
-                                ):
-                                    violations.append(
-                                        f"WRONG TLS PROVIDER: {path} -> {lib_name} resolves to {resolved_path} (expected {OPT_PREFIX}/{expected_tls_subdir}/)"
-                                    )
-                            else:
-                                if SRC_PREFIX in resolved_path and not is_internal:
-                                    violations.append(
-                                        f"BUILD-TREE LEAK: {path} -> {lib_name} resolves to {resolved_path}"
-                                    )
-
-                            if verbose:
-                                print(
-                                    f"  - Resolved {lib_name:<15} to {resolved_path} {'[Internal]' if is_internal else '[OK]'}"
-                                )
-
-            except subprocess.CalledProcessError as e:
-                violations.append(
-                    f"AUDIT COMMAND FAILURE: Could not inspect {path}: {e}"
-                )
-
-    print(f"INFO: Audited {elf_count} ELF binaries.")
-
-    if violations:
-        print(f"FAILED: Found {len(violations)} isolation violations:")
-        for v in violations:
-            print(f"  - {v}")
+    platlibdir = sysconfig.get_config_var("PLATLIBDIR") or "lib64"
+    staged_libdir = os.path.join(prefix.rstrip("/"), platlibdir)
+    use_self_libdir = (not args_global.no_origin) and (OPT_PREFIX in prefix)
+    res = run_checkiso(
+        prefix,
+        tpl_src=args_global.tpl_src,
+        srcbase=OPT_PREFIX,
+        libdir=staged_libdir if use_self_libdir else None,
+        preload_dir=staged_libdir if not use_self_libdir else None,
+        stems=args_global.stems.split() if args_global.stems else None,
+    )
+    if not res["found"]:
+        print(f"FAILED: {res['error']}")
         return False
+    if verbose or not res["ok"]:
+        for line in res["output"]:
+            if verbose or line.startswith("ERROR:"):
+                print(f"  {line}")
+    if not res["ok"]:
+        print("FAILED: pkg-checkiso.sh reported isolation violation(s).")
+        return False
+    print("SUCCESS: All ELF binaries passed pkg-checkiso.sh (DT_RPATH/no-RUNPATH/ldd).")
+    return True
 
-    print("SUCCESS: All ELF binaries are fully isolated and use internal RPATHs.")
+
+def check_sysconfig_hygiene(verbose=False):
+    """Fail if build-only flags or staging paths leaked into user-facing sysconfig."""
+    bad = _shared_sysconfig_hygiene()
+    print("--- Sysconfig Hygiene Audit ---")
+    if bad:
+        for item in bad:
+            print(f"FAILED: {item}")
+        return False
+    if verbose:
+        print(f"INFO: [OK] LDFLAGS={sysconfig.get_config_var('LDFLAGS') or ''}")
+    print("SUCCESS: User-facing sysconfig LDFLAGS/CFLAGS are clean.")
     return True
 
 
@@ -714,38 +571,84 @@ def main():
     )
     parser.add_argument(
         "--ssl-provider",
-        choices=["aws-lc", "openssl", "openssl4"],
+        choices=["aws-lc", "openssl", "openssl4", "openssl-cs"],
         default="aws-lc",
         help="Expected isolated TLS provider under /opt/lib (default: aws-lc)",
+    )
+    parser.add_argument(
+        "--core-only",
+        action="store_true",
+        help="Audit stdlib extensions only (skip legacy PyPI bundle packages)",
+    )
+    parser.add_argument(
+        "--no-origin",
+        action="store_true",
+        help="Do not require $ORIGIN as first RPATH entry (for non-isolated /usr builds)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON summary (captures per-check status and log).",
+    )
+    parser.add_argument(
+        "--tpl-src",
+        default=DEFAULT_TPL_SRC,
+        help="Path to TEMPLATE/SOURCES containing pkg-checkiso.sh.",
+    )
+    parser.add_argument(
+        "--stems",
+        default="",
+        help="Space-separated extra library stems passed to pkg-checkiso.sh --stems.",
     )
     args_global = parser.parse_args()
 
     if not check_tools():
         sys.exit(1)
 
+    checks = [
+        ("path_isolation", lambda: check_path_isolation(sys.prefix, verbose=args_global.verbose)),
+        ("platlibdir", lambda: check_platlibdir(verbose=args_global.verbose)),
+        ("core_modules", lambda: check_core_modules(verbose=args_global.verbose)),
+        ("functional_extensions", lambda: check_functional_extensions(verbose=args_global.verbose)),
+        ("binary_isolation", lambda: check_binary_isolation(sys.prefix, verbose=args_global.verbose)),
+        ("internal_variables", lambda: check_internal_variables(sys.prefix, verbose=args_global.verbose)),
+        ("sysconfig_hygiene", lambda: check_sysconfig_hygiene(verbose=args_global.verbose)),
+        ("performance_metadata", lambda: check_performance_metadata(verbose=args_global.verbose)),
+    ]
+
+    if args_global.json:
+        summary = {}
+        all_ok = True
+        for cname, cfn in checks:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ok = bool(cfn())
+            all_ok = all_ok and ok
+            summary[cname] = {"passed": ok, "output": buf.getvalue().splitlines()}
+        gil_buf = io.StringIO()
+        with contextlib.redirect_stdout(gil_buf):
+            check_gil_status(verbose=args_global.verbose)
+        print(
+            json.dumps(
+                {
+                    "version": sys.version.split()[0],
+                    "executable": sys.executable,
+                    "prefix": sys.prefix,
+                    "passed": all_ok,
+                    "checks": summary,
+                    "gil_info": gil_buf.getvalue().splitlines(),
+                },
+                indent=2,
+            )
+        )
+        sys.exit(0 if all_ok else 1)
+
     display_python_environment()
     print(f"--- Python Build deep-inspection: {sys.version.split()[0]} ---")
     print(f"Interpreter: {sys.executable}")
     print(f"Prefix:      {sys.prefix}")
 
-    # Audit sequence.
-    # The order of operations is deliberate:
-    # 1. PATH ISOLATION (Basic): Ensure the auditor isn't running in a polluted environment.
-    # 2. METADATA (Static): Verify distro-specific pathing expectations.
-    # 3. IMPORTS (Functional): Verify the loader can resolve extensions.
-    # 4. FUNCTIONAL (Deep): Verify the actual arithmetic/logic of extensions.
-    # 5. BINARY (System): Recursive ELF header and RPATH verification.
-    # 6. INTERNAL (State): Final verification of sys.prefix and internal paths.
-    # 7. PERFORMANCE (Static): Build metadata consistency check.
-    results = [
-        check_path_isolation(sys.prefix, verbose=args_global.verbose),
-        check_platlibdir(verbose=args_global.verbose),
-        check_core_modules(verbose=args_global.verbose),
-        check_functional_extensions(verbose=args_global.verbose),
-        check_binary_isolation(sys.prefix, verbose=args_global.verbose),
-        check_internal_variables(sys.prefix, verbose=args_global.verbose),
-        check_performance_metadata(verbose=args_global.verbose),
-    ]
+    results = [cfn() for _cname, cfn in checks]
 
     # Information-only check (does not affect final exit code)
     check_gil_status(verbose=args_global.verbose)

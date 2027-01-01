@@ -2,55 +2,60 @@
 
 ## Application Overview and Objectives
 
-`check_crypto_symbols.py` is a specialized diagnostic utility designed to verify the presence of specific OpenSSL symbols within a custom `libcrypto` shared library. Its primary objective is to debug and validate the cryptographic capabilities of a Python environment, specifically focusing on the **BLAKE2b** hashing algorithm.
+`check_crypto_symbols.py` is a diagnostic utility designed to verify exported TLS/crypto symbols within a custom `libcrypto` shared library and confirm that Python's `hashlib.blake2b()` API works in the active runtime.
 
-The tool addresses scenarios where custom OpenSSL builds are used and there is a need to confirm:
-1.  Whether the `libcrypto` library properly exports the expected symbols (`EVP_blake2b` or `EVP_blake2b512`).
-2.  How the Python `hashlib` module behaves when attempting to use the BLAKE2b algorithm in the current environment.
-
-This is particularly useful for DevOps and System Administrators troubleshooting issues with Python's hashlib support on custom Linux distributions or environments with non-standard OpenSSL paths.
+The tool addresses environments built against custom **AWS-LC**, **OpenSSL 3.x**, or **OpenSSL 4.x** libraries (for example under `/opt/lib/aws-lc` or `/opt/lib/openssl`) and confirms:
+1.  Which core and backend-distinguishing C symbols are exported by `libcrypto` (`EVP_blake2b`, `EVP_blake2b512`, `EVP_PBE_scrypt`, `EVP_sha512`, `OSSL_PROVIDER_load`, `SSL_verify_client_post_handshake`).
+2.  The detected backend family (`aws-lc`, `openssl-3+`, `openssl-4+`, or `unknown`).
+3.  Whether Python's `hashlib.blake2b()` call succeeds in the current interpreter.
 
 ## Architecture and Design Choices
 
-The script is built with a linear, procedural architecture focused on direct system introspection. Key design choices include:
-
-*   **Low-Level Introspection via `ctypes`**: Instead of relying solely on high-level Python wrappers, the script uses `ctypes` to dynamically load the shared object (`.so`) file. This allows for a raw check of the symbol table, independent of Python's internal linking.
+*   **Low-Level Introspection via `ctypes`**: Loads the target `.so` directly with `ctypes.CDLL` to inspect exported symbols independently of Python's own linkage.
+*   **Safe Version Retrieval**: Queries `OpenSSL_version(0)` (falling back to `SSLeay_version(0)`) with explicit `NULL`-pointer handling (`"Unknown (NULL)"`).
 *   **Dual-Layer Verification**:
-    *   *Layer 1 (Symbol Level)*: Direct check for exported C functions (`EVP_blake2b`, `EVP_blake2b512`) in the library.
-    *   *Layer 2 (Application Level)*: Functional test using Python's `hashlib` to see if the high-level API can successfully bridge to the underlying implementation.
-*   **Strict Environment Enforcement**: The script explicitly enforces a minimum Python version (3.10+) to ensure consistency with the environment where these issues are typically debugged.
-*   **Resilient Error Handling**: The script uses comprehensive `try...except` blocks to handle loading failures (e.g., missing files, wrong permissions) and runtime errors during hash computation, ensuring the tool reports failure reasons without crashing.
+    *   *Layer 1 (Symbol Level)*: Probes the 6 symbols in `COMPAT_SYMBOLS`:
+        *   `EVP_sha512` — core SHA-512 (required; `[FAIL]` if missing).
+        *   `EVP_PBE_scrypt` — scrypt KDF (required by CPython `hashlib`; `[FAIL]` if missing).
+        *   `EVP_blake2b` — optional on AWS-LC (`[INFO]` if absent; Python uses HACL*/libb2).
+        *   `EVP_blake2b512` — optional on AWS-LC (`[INFO]` if absent; Python uses HACL*/libb2).
+        *   `OSSL_PROVIDER_load` — OpenSSL 3+/4+ provider API (`[INFO]` if absent on AWS-LC).
+        *   `SSL_verify_client_post_handshake` — TLS 1.3 post-handshake auth (`[INFO]` if absent on AWS-LC).
+    *   *Layer 2 (Application Level)*: Runs `hashlib.blake2b(b"test")` to validate high-level `hashlib` behavior.
+*   **Backend-Aware Pass Criteria**:
+    *   `library_check.success` is `True` when both core symbols (`EVP_sha512` and `EVP_PBE_scrypt`) are present **and** either a BLAKE2b symbol is exported **or** the detected backend is `aws-lc` (`awslc_blake2_omitted_expected: true`).
+    *   `overall_success` requires both `library_check.success` and `hashlib_check.success`.
+*   **Strict Environment Enforcement**: Enforces Python **3.10+** and exits `0` on overall success or `1` on failure.
 
 ## Command Line Arguments
 
-The script utilizes `argparse` for robust argument handling.
-
 | Argument | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `libcrypto_path` | String | Yes | N/A | The full absolute path to the custom `libcrypto` shared library file (e.g., `/var/opt/openssl36/lib64/libcrypto36`). |
-| `--json` | Flag | No | False | Output results in JSON format instead of plain text. |
+| `libcrypto_path` | String | Yes | N/A | Full path to the custom `libcrypto` shared library (e.g., `/opt/lib/aws-lc/lib64/libcrypto.so` or `/opt/lib/openssl/lib64/libcrypto.so`). |
+| `--json` | Flag | No | `False` | Output structured JSON instead of plain text. |
 
 ## Examples on How to Use
 
-### Basic Usage
-Run the script by providing the full path to your target `libcrypto` library:
-
+### Isolated AWS-LC Verification
 ```bash
-python3 check_crypto_symbols.py /var/opt/openssl36/lib64/libcrypto36
+/opt/lib/python314/bin/python3.14 check_crypto_symbols.py /opt/lib/aws-lc/lib64/libcrypto.so
 ```
 
-### Expected Output (Success Scenario)
-If the library is found and symbols are present:
-
+Sample output (AWS-LC intentionally omits `EVP_blake2b*`, `OSSL_PROVIDER_load`, and optionally `SSL_verify_client_post_handshake`):
 ```text
-Python Linked OpenSSL: OpenSSL 3.0.8 7 Feb 2023
+Python Linked OpenSSL: OpenSSL 1.1.1 (compatible; AWS-LC)
 
 --- Checking for OpenSSL symbols ---
-Attempting to load library: /var/opt/openssl36/lib64/libcrypto36
+Attempting to load library: /opt/lib/aws-lc/lib64/libcrypto.so
 Library loaded successfully.
-Detected Library Version: OpenSSL 3.0.8 7 Feb 2023
-[PASS] Symbol 'EVP_blake2b' found in the library.
-[PASS] Symbol 'EVP_blake2b512' found in the library.
+Detected Library Version: AWS-LC ...
+Detected Backend Family:  aws-lc
+[INFO] Symbol 'EVP_blake2b' not present — blake2b (optional on AWS-LC; Python uses HACL*/libb2).
+[INFO] Symbol 'EVP_blake2b512' not present — blake2b512 (optional on AWS-LC; Python uses HACL*/libb2).
+[PASS] Symbol 'EVP_PBE_scrypt' found in the library — scrypt KDF (required by CPython hashlib).
+[PASS] Symbol 'EVP_sha512' found in the library — SHA-512 (core hashlib).
+[INFO] Symbol 'OSSL_PROVIDER_load' not present — OpenSSL 3+/4+ provider API (absent on AWS-LC).
+[INFO] Symbol 'SSL_verify_client_post_handshake' not present — TLS 1.3 post-handshake auth (optional on AWS-LC).
 
 --- Checking hashlib behavior ---
 hashlib module loaded successfully.
@@ -59,29 +64,18 @@ hashlib module loaded successfully.
 All checks PASSED.
 ```
 
-### Expected Output (Failure/Debug Scenario)
-If the library is missing the standard symbol or hashlib fails (common in broken builds):
-
-```text
-Python Linked OpenSSL: OpenSSL 1.1.1k  25 Mar 2021
-
---- Checking for OpenSSL symbols ---
-Attempting to load library: /usr/lib64/libcrypto.so.1.1
-Library loaded successfully.
-Detected Library Version: OpenSSL 1.1.1k  25 Mar 2021
-[FAIL] Symbol 'EVP_blake2b' not found in the library.
-[PASS] Symbol 'EVP_blake2b512' found in the library.
-
---- Checking hashlib behavior ---
-hashlib module loaded successfully.
-[FAIL] ValueError: [digital envelope routines] unsupported. This is also expected.
-
-Some checks FAILED.
+### Isolated OpenSSL 3.x / 4.x Verification
+```bash
+python3 check_crypto_symbols.py /opt/lib/openssl/lib64/libcrypto.so
 ```
 
-### Getting Help
-To view the help message and available arguments:
+### JSON Output for Automation
+```bash
+python3 check_crypto_symbols.py /opt/lib/openssl/lib64/libcrypto.so --json
+```
+The JSON output includes `python_linked_openssl`, `library_check` (`loaded`, `version`, `backend_family`, `awslc_blake2_omitted_expected`, `symbols`, `symbol_notes`, `success`, `error`), `hashlib_check`, and `overall_success`.
 
+### Getting Help
 ```bash
 python3 check_crypto_symbols.py --help
 ```

@@ -2,60 +2,36 @@
 
 ## 1. Application Overview and Objectives
 
-The `python_pkg_parser.py` script is a command-line utility designed to analyze a directory of Python source code and identify all its external (third-party) dependencies. Its primary objective is to provide a clear and accurate list of non-standard-library modules that a project relies on.
-
-This tool is particularly useful for:
-- **Dependency Auditing:** Quickly understanding all third-party libraries used in a project.
-- **Requirements Generation:** Assisting in the creation of `requirements.txt` files for project setup.
-- **Codebase Analysis:** Gaining insights into the dependencies of an unfamiliar Python project.
-
-The script scans all `.py` files within a specified directory, parses them to find import statements, filters out Python's standard library modules, and then attempts to determine the version of each external module found.
+`python_pkg_parser.py` analyzes a directory of Python source code and reports all external (third-party) dependencies. It requires **Python 3.10+**, parses `.py` files with `ast` (without executing scanned code by default), filters out standard library and project-local modules, resolves distribution names and versions via `importlib.metadata`, and emits plain text, `requirements.txt`, or RPM `Requires:` output.
 
 ## 2. Architecture and Design Choices
 
-The script is designed with safety, accuracy, and readability in mind. Key architectural choices include:
-
-- **Abstract Syntax Tree (AST) Parsing:** The script uses Python's native `ast` module to parse source code. This approach is highly effective and secure, as it allows the script to analyze the code's structure without executing it, thus avoiding any potential side effects that could arise from direct module importation.
-- **Standard Library Exclusion:** To differentiate between standard and third-party modules, the script leverages `sys.stdlib_module_names`, a feature available in Python 3.10 and newer. This provides a reliable and up-to-date list of standard library modules to exclude from the dependency analysis.
-- **Robust Version Discovery:** The script employs a two-step process to find the version of each identified module:
-    1.  **`importlib.metadata.version`**: This is the preferred method, as it retrieves version information from package metadata without needing to import the module itself.
-    2.  **`__version__` attribute**: As a fallback, if the first method fails, the script will import the module and check for a `__version__` attribute.
-- **Recursive File Discovery:** The use of `os.walk` ensures that the script performs a comprehensive scan, traversing the entire directory tree to find all `.py` files.
-- **Structured Output:** The script generates two distinct, easy-to-read reports:
-    - A summary list of all unique external modules with their versions.
-    - A detailed, file-by-file breakdown of dependencies.
+*   **Safe AST Parsing (`extract_imports`)**: Uses `ast.parse` to inspect top-level absolute imports (`node.level == 0`) without executing scanned source files.
+*   **Standard Library & Local Filtering**: Excludes `sys.stdlib_module_names` (Python 3.10+) and top-level modules/packages local to the scanned directory (`get_local_modules`, disabled via `--include-local`).
+*   **Noise Directory Pruning (`find_python_files`)**: Skips `.git`, `__pycache__`, `venv`, `.venv`, `node_modules`, `build`, and `dist` during `os.walk`.
+*   **Distribution Mapping & Cached Version Lookup (`get_module_version`)**: Uses shared `lib.python_common.map_import_to_dists()` (backed by `importlib.metadata.packages_distributions()`, mapping e.g. `PIL` → `Pillow`) with per-run result caching.
+*   **Safe-by-Default Metadata Resolution**: Only reads `importlib.metadata.version()`. Importing scanned modules to fall back to `__version__` requires the explicit opt-in `--allow-import` flag (because importing executes arbitrary top-level code).
+*   **Version Guard Ordering**: Checks `sys.version_info >= (3, 10)` before importing `packages_distributions` so older interpreters print a clean error message.
 
 ## 3. Command Line Arguments
 
-The script requires a single command-line argument:
-
-| Argument                  | Description                                       | Type   | Default |
-| ------------------------- | ------------------------------------------------- | ------ | ------- |
-| `<directory_to_scan>`     | The path to the directory to scan for Python files (argument **required**)  | string | N/A     |
+| Argument | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `directory` | String | **REQUIRED** | Directory containing Python source files to scan. |
+| `--allow-import` | Flag | `False` | Opt-in: allow importing scanned modules to read `__version__` (executes code). |
+| `--format` | Choice (`text`, `requirements`, `rpm`) | `text` | Output format: human-readable summary + file-by-file breakdown (`text`), pinned requirements (`requirements`), or RPM `Requires:` lines (`rpm`). |
+| `--rpm-prefix` | String | `python3` | Package name prefix used with `--format rpm` (e.g., `python314`, `python314-cs`). |
+| `--include-local` | Flag | `False` | Do not filter out top-level `.py` modules or packages found directly under `directory`. |
 
 ## 4. Examples on How to Use
 
-Here are a few examples of how to run the script from your terminal:
-
-### Example 1: Scan a Specific Project Directory
-
-To scan a project located at `/path/to/my_project`, you would run:
+### Text Summary (Default Safe Mode)
 ```bash
-python3 python_module_parser.py /path/to/my_project
+python3 python_pkg_parser.py /path/to/my_project
 ```
 
-### Example 2: Scan the Current Directory
-
-To scan the directory you are currently in, use `.` as the path:
-```bash
-python3 python_module_parser.py .
-```
-
-### Sample Output
-
-When you run the script, the output will look something like this:
-
-```
+Sample output:
+```text
 Scanning 42 Python files in '/path/to/my_project'...
 
 --- Summary of All Unique Top-Level External/Third-Party Modules (with versions) ---
@@ -69,11 +45,24 @@ scipy==N/A
 /path/to/my_project/data_analysis/core.py:
   - numpy==1.23.5
   - pandas==1.5.3
+```
 
-/path/to/my_project/data_analysis/special_tools.py:
-  - numpy==1.23.5
-  - scipy==N/A
+### Generate `requirements.txt` Output
+```bash
+python3 python_pkg_parser.py --format requirements .
+```
 
-/path/to/my_project/utils/api_client.py:
-  - requests==2.28.1
+### Generate RPM `Requires:` Lines
+```bash
+python3 python_pkg_parser.py --format rpm --rpm-prefix python314-cs /path/to/my_project
+```
+Example output:
+```text
+Requires:       python314-cs-pillow
+Requires:       python314-cs-requests
+```
+
+### Include Local Modules or Enable `__version__` Import Fallback
+```bash
+python3 python_pkg_parser.py --include-local --allow-import /path/to/my_project
 ```
