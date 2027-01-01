@@ -20,6 +20,7 @@ This guide provides a comprehensive technical manual for building, verifying, an
 4. [Performance and Scalability](#4-performance-and-scalability)
    - [Build Execution & Bytecode Pipeline](#build-execution--bytecode-pipeline)
    - [Multi-Version Python Matrix & Binary Coexistence](#multi-version-python-matrix--binary-coexistence)
+   - [Multi-Python Architecture Principles & Spec Category Structure](#multi-python-architecture-principles--spec-category-structure)
    - [Package Distribution Release Channels](#package-distribution-release-channels)
    - [Compiler, Linker & Extension Flags](#compiler-linker--extension-flags)
    - [Wheel & Metadata Determinism](#wheel--metadata-determinism)
@@ -122,7 +123,7 @@ This framework solves all four through a **DRY, hermetic, template-driven Python
   - `gcc` (auto-required whenever `is_pure_python 0` or `is_bundled_app 1`).
   - `libffi-devel` + `python<pkgver>-cffi` when `use_cffi 1`.
   - `python<pkgver>-Cython` when `use_cython 1`.
-  - `rust` and `cargo` when `use_rust 1` (always emitted as `BuildRequires: rust cargo` in `python-common.inc`).
+  - `rustc` and `cargo` on `PATH` when `use_rust 1` (provisioned under `/usr/local/bin`, not RPM packages; enforced in `%py_setup_env` via `command -v` rather than `BuildRequires: rust cargo`).
 * **Dynamic BuildRequires (`%generate_buildrequires`)**: Supported natively on RHEL 9+ (`rpm >= 4.16`). On RHEL 8, [`python-common.inc`](./SOURCES/python-common.inc) runs `%py_check_buildrequires` inside `%prep` to enforce a hard show-stopper check via `pkg-pydeps.py --mode check-installed`.
 
 ### Edge Cases Handled
@@ -330,6 +331,74 @@ Because `is_global_default` defaults to `0`, `python313-<pkg>`, `python314-<pkg>
 1. **Clean `noarch` vs Arch Separation**: Pure-Python builds produce `.noarch.rpm` packages per Python version without forcing archful multi-interpreter SRPMs.
 2. **Independent Rebuild Cadence**: Adding or patching Python `3.14`/`3.15` never forces rebuilding `3.13` RPMs or installing every interpreter `-devel` stack in one container.
 3. **Native `pythondist.attr` Compatibility**: EL9's [`pythondist.attr`](/usr/lib/rpm/fileattrs/pythondist.attr) path regex (`^/usr/lib(64)?/python[3-9]\.[[:digit:]]+/site-packages/[^/]+\.(dist-info|egg-info|egg-link)$`) handles `3.13`–`3.99` natively, while `python-common.inc` extends `%__pythondist_path` seamlessly when `--with isolated` is active.
+
+### Multi-Python Architecture Principles & Spec Category Structure
+
+This section defines the enterprise standard for building **multiple concurrent Python targets** (`3.13`, `3.14`, `3.15+`) in both **non-isolated (`/usr`)** and **isolated (`/opt/lib/pythonXXX`)** modes across **both** dedicated Python packages and C/daemon specs that ship Python bindings.
+
+#### Core Architectural Principles
+
+1. **Single Variable Contract (Zero Legacy Shims):**
+   - Python version is always **`--define 'pyver X.Y'`** (e.g., `3.13`, `3.14`, `3.15`; default `3.13`). Legacy `__python3_id` fallbacks are retired from `python-common.inc` and all Python module specs.
+   - Python isolation is always **`py_isolated`** (`0` = `/usr`, `1` = `/opt/lib/pythonXXX`).
+     - On **dedicated Python specs** (`python-common.inc`), both `--without/--with isolated` and `--define 'py_isolated 0|1'` are honored.
+     - On **C-library / daemon specs**, Python isolation **must** use **`py_isolated`** (`%bcond_with py_isolated` or `--define 'py_isolated 0|1'`) so it **never collides** with C-library `--with isolated`.
+2. **Default Target Matrix (Build Both Coexisting Targets):**
+   - Default runtime & module matrix: **`pyver 3.13` non-isolated (`/usr`)** **AND** **`pyver 3.15` isolated (`/opt/lib/python315`)**.
+   - In [`rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh), `py-core` builds only those two by default (`287` total steps); pass **`--all-python`** to expand `py-core` to all **6** combinations (`3.13`, `3.14`, `3.15` × non-isolated/isolated, `291` steps).
+3. **Compile Non-Python Core / C Libraries Once:**
+   - Specs where Python is only a binding or plugin (`uwsgi`, `unit`, C libraries) must **not** recompile their entire non-Python codebase twice just to emit a second Python binding.
+4. **Immutable `DT_RPATH` & Zero OS Python Pollution:**
+   - Isolated bindings link `/opt/lib/pythonXXX/lib64` (and any `/opt/lib/*` C deps) using immutable `DT_RPATH` (`-Wl,--disable-new-dtags`) — never `DT_RUNPATH` and never `/etc/ld.so.conf.d/`.
+   - Non-isolated `/usr` Python remains `root:root` RPM-only; isolated `/opt/lib/pythonXXX` stays strictly self-contained.
+5. **Explicit Coexistence & Naming Rules:**
+   - Coexisting OS vs isolated bindings must install into disjoint paths or versioned/suffixed filenames so both RPMs can be installed simultaneously without file conflicts:
+     - OS package prefix: `python<pkgver>-<name>` (e.g., `python313-libcomps`)
+     - Isolated package prefix: `python<pkgver>-cs-<name>` (e.g., `python315-cs-libcomps`)
+     - Daemon plugins with coexisting builds add `-cs` on isolated outputs (e.g., `python3.15-cs.unit.so`, `python315_cs_plugin.so`).
+
+#### Spec Category Matrix & Implementation Structure
+
+| Category | Specs | Non-Python Build Count | Target Matrix (Default) | Implementation Strategy | Coexistence on Disk |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **1. Python Runtime** | `python-xg.spec` | N/A | `3.13.18` OS (`-ba`) + `3.15.3` isolated (`-bb`); `--all-python` for all 6 | Dual-mode spec driven by `python_build.sh` and `rebuild-stack.sh` `py-core` expansion. | **Yes** (`/usr` vs `/opt/lib/python315`) |
+| **2. Dedicated Python Packages** | `pythonXXX-*` (`python-common.inc`), `mod_wsgi.spec` | Zero waste (Python-only) | `3.13:0` + `3.15:1` (`mod_wsgi.spec`: `3.13:0` only) | Two-pass via `pyver` + `py_isolated` (or `--with isolated` / `pkg-pymatrix.sh --bb`). `mod_wsgi.spec` is single-daemon (`aws-lc` mandatory, not self-isolated) and keeps `Conflicts:` between variants. | **Yes** (except `mod_wsgi_python3.so`) |
+| **3. Unversioned Single-Daemon Module** | `freeradius-xg.spec` (`rlm_python3.so`) | **1×** | `3.13:0` only (`3.15:1` on demand) | Unversioned plugin loaded in a single `radiusd` process; never built twice by default. | **No** (single `rlm_python3.so`) |
+| **4. Multi-Plugin Daemons** | `unit-xg.spec`, `uwsgi-xg.spec` | **1×** (core + PHP/Perl/Go/Java/Node once) | `3.13:0` + `3.15:1` | Single pass: compile core & non-Python plugins once, then loop **only** the Python plugin step over `py_targets`. Replace legacy `--with python314/315` side-bconds. | **Yes** (`python3.13.unit.so` vs `python3.15-cs.unit.so`; `python313_plugin.so` vs `python315_cs_plugin.so`) |
+| **5. Samba `waf` C Libraries** | `libtalloc`, `libtdb`, `libtevent`, `libldb` | **1×** docs/tests; hardlink binding stage per extra target | `3.13:0` + `3.15:1` | Upstream Samba `waf` dropped `--extra-python`, so target 1 builds/installs normally and extra targets build from a hardlink source copy (`cp -al`) copying only `sitearch` + ABI-tagged `libpy*-util.cpython-<pv>*` / `.pc` into `BUILDROOT`. Order: `talloc → tdb → tevent → ldb`. | **Yes** (ABI-tagged `.so` + `/usr` vs `/opt/lib/python315`) |
+| **6. CMake / Autotools C-Lib Bindings** | `libcomps`, `libxslt`, `createrepo_c` *(plus `gpgme` when enabled)* | **1×** C lib (`libxslt`) / target-scoped binding build (`libcomps`, `createrepo_c`) | `3.13:0` + `3.15:1` | `libxslt-xg.spec` compiles `libxslt`/`libexslt` **once**, then loops `make -C python` per target. `libcomps-xg.spec` & `createrepo_c-xg.spec` build C lib + docs on target 1 and `--target pycomps` / `--target _createrepo_c` only on extra targets, copying only `sitearch`. *(`gpgme-xg.spec` currently sets `%undefine with_python` and stays excluded until re-enabled.)* | **Yes** (`/usr` vs `/opt/lib/python315`) |
+
+> **Scope Exclusion (Build-Tool-Only Specs):** Specs that invoke Python solely at build time (e.g., `apr-cs-xg`, `curl-xg`, `git-xg`, `glib2-xg`, `jansson-xg`, `libevent-xg`, `libgit2-xg`, `zchunk-xg`, `openpgm-xg`, `proxysql-xg`, `fontconfig-xg`, `librsvg2-xg`) and specs with Python bindings disabled (`rpm-xg`, `lasso-xg`, `graphviz-xg`, `nghttp2-xg`, `rrdtool-xg`, `botan3-xg`) are **not** dual-mode Python module specs and are excluded from this matrix.
+
+#### Shared Binding Helper (`%py_binding_init` in [`macros-cs.inc`](./SOURCES/macros-cs.inc))
+
+To eliminate copy-pasted `__python3` / `python3_pkgversion` / `sysconfig` boilerplate across Categories 3–6 without pulling in `python-common.inc`'s full PEP 517 build engine, C-lib/daemon specs call `%py_binding_init` (defined in `macros-cs.inc`, loaded automatically via `iso-common.inc`) and `%py_binding_parse_target "<ver>:<iso>"` inside `%build`/`%install` loops:
+
+| Derived Macro | `pyver=3.13`, `py_isolated=0` | `pyver=3.15`, `py_isolated=1` |
+| :--- | :--- | :--- |
+| `py_prefix` | `/usr` | `/opt/lib/python315` |
+| `py_bin` (`__python3`) | `/usr/bin/python3.13` | `/opt/lib/python315/bin/python3.15` |
+| `py_pkgver` | `313` | `315` |
+| `py_subpkg_prefix` | `python313` | `python315-cs` |
+| `py_devel_pkg` | `python313-devel` | `python315-cs-devel` |
+| `py_sitelib` / `py_sitearch` | `/usr/lib{,64}/python3.13/site-packages` | `/opt/lib/python315/lib{,64}/python3.15/site-packages` |
+| `py_rpath_ldflags` | *(none)* | `-Wl,-rpath,/opt/lib/python315/lib64 -Wl,-rpath-link,/opt/lib/python315/lib64 -Wl,--disable-new-dtags` |
+
+*(Automatically provides `py_targets` defaulting to `3.13:0 3.15:1`; each binding spec populates `iso_strip_extra_dirs` across all target `sitearch` directories.)*
+
+#### Rebuild DAG Ordering (`rebuild-stack.sh`)
+
+`py-core` runs right after `tier1|sqlite-xg.spec` (before `libcomps`, `libxslt`, `libtalloc`–`libldb`, `createrepo_c`, `unit`, `uwsgi`, and `mod_wsgi`) so `/opt/lib/python315` is already installed when single-pass binding specs run:
+
+```mermaid
+flowchart LR
+    T0["tier0 + sqlite\n(aws-lc, expat, sqlite,\nzlib-ng, bzip2, xz, libffi, libb2, zstd)"] --> PY["py-core (python-xg.spec)\nDefault: 3.13.18 OS + 3.15.3 iso\n(--all-python: all 6)"]
+    PY --> CLIBS["Single-Pass C-Lib Bindings\nlibcomps, libxslt,\nlibtalloc → libtdb → libtevent → libldb,\ncreaterepo_c"]
+    PY --> DAEMONS["Multi-Plugin & App Modules\nunit (3.13 + 3.15-cs),\nuwsgi (3.13 + 3.15-cs),\nfreeradius (3.13 OS),\nmod_wsgi (3.13 OS)"]
+    PY --> PYPKGS["Dedicated Python Packages\npython-common.inc (3.13:0 + 3.15:1)\nflit-core/wheel → setuptools →\npycparser → cffi → Cython → cryptography → rest"]
+```
+
+*(Isolated Python package bootstrap order above matches [`pkg-python-template-xg.spec`](./SPECS/pkg-python-template-xg.spec).)*
 
 ### Package Distribution Release Channels
 

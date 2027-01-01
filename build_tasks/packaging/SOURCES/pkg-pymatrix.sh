@@ -5,13 +5,13 @@
 #              versions (e.g. 3.13, 3.14, 3.15) with optional isolated prefix.
 #
 # Usage:
-#   pkg-pymatrix.sh [--isolated] [--py-prefix <dir>] [--rpmbuild-flags "<args>"] <spec> <ver1> [ver2...]
+#   pkg-pymatrix.sh [--isolated] [--bb] [--py-prefix <dir>] [--rpmbuild-flags "<args>"] <spec> <ver1> [ver2...]
 # ==============================================================================
 set -eo pipefail
 
 usage() {
   local rc="${1:-1}"
-  echo "Usage: $(basename "$0") [--isolated] [--py-prefix <dir>] [--rpmbuild-flags \"<args>\"] <specfile> <ver1> [ver2...]" >&2
+  echo "Usage: $(basename "$0") [--isolated] [--bb|--binary-only] [--py-prefix <dir>] [--rpmbuild-flags \"<args>\"] <specfile> <ver1> [ver2...]" >&2
   exit "$rc"
 }
 
@@ -25,10 +25,12 @@ _require_arg() {
 PY_ISOLATED="0"
 PY_PREFIX=""
 EXTRA_FLAGS=""
+RPMBUILD_MODE="-ba"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --isolated)       PY_ISOLATED="1"; shift ;;
+    --bb|--binary-only) RPMBUILD_MODE="-bb"; shift ;;
     --py-prefix)      _require_arg "$1" "$#"; PY_PREFIX="$2"; shift 2 ;;
     --rpmbuild-flags) _require_arg "$1" "$#"; EXTRA_FLAGS="$2"; shift 2 ;;
     -h | --help)      usage 0 ;;
@@ -84,6 +86,6 @@ for v in "$@"; do
     mapfile -d '' -t _extra_arr < <("$_py313" -c 'import shlex, sys; sys.stdout.buffer.write(b"\0".join(x.encode() for x in shlex.split(sys.argv[1])))' "$EXTRA_FLAGS")
     CMD+=("${_extra_arr[@]}")
   fi
-  CMD+=(-ba "$SPECFILE")
+  CMD+=("${RPMBUILD_MODE}" "$SPECFILE")
   "${CMD[@]}"
 done

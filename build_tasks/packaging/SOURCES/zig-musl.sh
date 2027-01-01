@@ -338,6 +338,11 @@ if [ "$1" = "build-autotools" ]; then
   rm -rf -- "${CLIB_BUILD}" "${INSTALL_DIR}"
   mkdir -p "${CLIB_BUILD}" "${INSTALL_DIR}"
   pushd "${CLIB_BUILD}" >/dev/null
+  # Map Zig Windows target triple (*-windows-gnu) to autotools/config.sub host (*-w64-mingw32)
+  AUTOTOOLS_HOST="${CC_TARGET}"
+  case "${CC_TARGET}" in
+    *-windows-gnu) AUTOTOOLS_HOST="${CC_TARGET%%-*}-w64-mingw32" ;;
+  esac
   # Default -fPIC so generated static archives link cleanly under Linux CGO -static-pie
   _build_log="${CLIB_BUILD}/build.log"
   if ! (
@@ -346,7 +351,7 @@ if [ "$1" = "build-autotools" ]; then
     AR="${ZIG_BIN} ar" \
     RANLIB="${ZIG_BIN} ranlib" \
     CFLAGS="${CFLAGS:--O2 -fPIC}" \
-    "${CLIB_SRC}/configure" --host="${CC_TARGET}" \
+    "${CLIB_SRC}/configure" --host="${AUTOTOOLS_HOST}" \
       --prefix="${INSTALL_DIR}" \
       --libdir="${INSTALL_DIR}/lib" \
       --enable-static \

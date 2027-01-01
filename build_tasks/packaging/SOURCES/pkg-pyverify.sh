@@ -121,6 +121,12 @@ if [ "$IS_PURE" = "1" ] && [ "$IS_BUNDLED" = "0" ]; then
     printf '  %s\n' "${BAD_SO[@]}" >&2
     exit 1
   fi
+elif [ "$IS_PURE" = "0" ] && [ "$IS_BUNDLED" = "0" ]; then
+  mapfile -t FOUND_SO < <(find "$BUILDROOT" -type f -regextype posix-extended -regex '.*\.so(\.[0-9]+)*$')
+  if [ "${#FOUND_SO[@]}" -eq 0 ]; then
+    echo "ERROR: Archful package (is_pure_python=0) produced zero compiled .so extensions (silent pure-Python fallback?)" >&2
+    exit 1
+  fi
 fi
 
 # 2. Import smoke check against staged buildroot site-packages

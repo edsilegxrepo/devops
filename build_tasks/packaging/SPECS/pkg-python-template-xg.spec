@@ -35,9 +35,12 @@
 #        rpmbuild --define "pyver 3.14" -ba SPECS/python-<name>-xg.spec
 #        rpmbuild --with isolated --define "pyver 3.15" -ba SPECS/python-<name>-xg.spec
 #        (Legacy single-prefix override if needed: --with isolated --define "pyver 3.15" --define "py_prefix /opt/lib/python3" --define "py_devel_pkg python-cs-devel")
-#   3. Multi-version sequential build:
-#        %%{_xg_tpl_src}/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.14
-#   4. Crypto backend (when use_crypto = 1 and is_pure_python = 0):
+#   3. Multi-version sequential build (--bb skips overwriting .src.rpm on isolated pass):
+#        %%{_xg_tpl_src}/pkg-pymatrix.sh SPECS/python-<name>-xg.spec 3.13 3.15
+#        %%{_xg_tpl_src}/pkg-pymatrix.sh --isolated --bb SPECS/python-<name>-xg.spec 3.15
+#   4. Isolated bootstrap order (since python3XX-cs ships core + pip only):
+#        flit-core/wheel/packaging -> setuptools -> pycparser -> cffi -> Cython -> cryptography -> rest
+#   5. Crypto backend (when use_crypto = 1 and is_pure_python = 0):
 #        rpmbuild -ba SPECS/python-<name>-xg.spec                                           # aws-lc (default)
 #        rpmbuild -ba --define 'crypto_lib openssl' SPECS/python-<name>-xg.spec             # OS OpenSSL 3.5.x
 #        rpmbuild -ba --define 'crypto_lib openssl-cs' SPECS/python-<name>-xg.spec          # /opt/lib/openssl (soname 41)

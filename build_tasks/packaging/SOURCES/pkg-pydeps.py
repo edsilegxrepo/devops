@@ -233,6 +233,95 @@ def _resolve_dep_group(
     return resolved
 
 
+def _poetry_spec_to_pep508(spec: str) -> str:
+    """Translate a Poetry version constraint (e.g. '^2.13.0') into PEP 508."""
+    if "||" in spec:
+        # Poetry disjunctions are not representable in PEP 508; fall back to unversioned dep.
+        return ""
+    parts: list[str] = []
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok or tok == "*":
+            continue
+        if tok.startswith("^"):
+            ver = tok[1:].strip()
+            nums = [int(m.group(1)) for m in re.finditer(r"(\d+)", ver)]
+            if not nums:
+                continue
+            if nums[0] > 0:
+                upper = f"{nums[0] + 1}.0.0"
+            elif len(nums) > 1 and nums[1] > 0:
+                upper = f"0.{nums[1] + 1}.0"
+            elif len(nums) > 2:
+                upper = f"0.0.{nums[2] + 1}"
+            else:
+                upper = f"{nums[0] + 1}.0.0"
+            parts.append(f">={ver},<{upper}")
+        elif tok.startswith("~"):
+            ver = tok[1:].strip()
+            parts.append(f"~={ver}")
+        elif tok[0].isdigit():
+            parts.append(f"=={tok}")
+        else:
+            parts.append(tok)
+    return ",".join(parts)
+
+
+def _parse_poetry_section(poetry: dict[str, object], meta: PackageMetadata) -> None:
+    """Populate fallback metadata and runtime deps from [tool.poetry]."""
+    if not meta.name and isinstance(poetry.get("name"), str):
+        meta.name = poetry["name"].strip()
+    if not meta.version and isinstance(poetry.get("version"), str):
+        meta.version = poetry["version"].strip()
+    if not meta.summary and isinstance(poetry.get("description"), str):
+        meta.summary = poetry["description"].strip()
+    if not meta.console_scripts and isinstance(poetry.get("scripts"), dict):
+        meta.console_scripts.extend(sorted(str(k) for k in poetry["scripts"]))
+
+    pdeps = poetry.get("dependencies")
+    if not isinstance(pdeps, dict):
+        return
+    opt_reqs: dict[str, str] = {}
+    use_poetry_deps = not meta.runtime_requires
+    for dep_name, dep_val in pdeps.items():
+        norm = dep_name.strip()
+        if norm.lower() == "python":
+            if not meta.requires_python and isinstance(dep_val, str):
+                meta.requires_python = _poetry_spec_to_pep508(dep_val)
+            continue
+        items = dep_val if isinstance(dep_val, list) else [dep_val]
+        for item in items:
+            optional = False
+            markers = ""
+            ver_spec = ""
+            if isinstance(item, str):
+                ver_spec = item.strip()
+            elif isinstance(item, dict):
+                optional = bool(item.get("optional", False))
+                if isinstance(item.get("markers"), str):
+                    markers = item["markers"].strip()
+                if isinstance(item.get("version"), str):
+                    ver_spec = item["version"].strip()
+            else:
+                continue
+            pep_spec = _poetry_spec_to_pep508(ver_spec)
+            req = f"{norm}{pep_spec}" if pep_spec else norm
+            if markers:
+                req = f"{req}; {markers}"
+            if optional:
+                opt_reqs[norm.lower()] = req
+            elif use_poetry_deps:
+                meta.runtime_requires.append(req)
+
+    pextras = poetry.get("extras")
+    if isinstance(pextras, dict):
+        for ex_name, ex_list in pextras.items():
+            if isinstance(ex_list, list):
+                resolved = [opt_reqs[str(x).strip().lower()] for x in ex_list if str(x).strip().lower() in opt_reqs]
+                if resolved:
+                    meta.extras_requires.setdefault(ex_name.lower(), []).extend(resolved)
+
+
 def parse_pyproject_toml(src_dir: Path, meta: PackageMetadata) -> None:
     """Populate PackageMetadata from pyproject.toml when present."""
     pyproject_path = src_dir / "pyproject.toml"
@@ -323,6 +412,9 @@ def parse_pyproject_toml(src_dir: Path, meta: PackageMetadata) -> None:
         if "cython" in tool:
             meta.use_cython = True
             meta.is_pure_python = False
+        poetry = tool.get("poetry")
+        if isinstance(poetry, dict):
+            _parse_poetry_section(poetry, meta)
         st_cfg = tool.get("setuptools", {})
         if isinstance(st_cfg, dict) and st_cfg.get("ext-modules"):
             meta.is_pure_python = False
@@ -395,10 +487,15 @@ def parse_setup_cfg(src_dir: Path, meta: PackageMetadata) -> None:
 class _SetupAstResolver:
     """Two-pass safe AST extractor for setup.py symbols and setup() kwargs."""
 
-    def __init__(self, src_dir: Path, diagnostics: list[str]) -> None:
+    def __init__(self, src_dir: Path, diagnostics: list[str], target_pyver: str | None = None) -> None:
         self.src_dir = src_dir
         self.diagnostics = diagnostics
         self.env: dict[str, Any] = {}
+        if target_pyver:
+            m = re.match(r"^(\d+)\.(\d+)", target_pyver.strip())
+            self.target_version_info = (int(m.group(1)), int(m.group(2)), 0) if m else tuple(sys.version_info[:3])
+        else:
+            self.target_version_info = tuple(sys.version_info[:3])
 
     def eval_node(self, node: ast.AST) -> Any:
         """Evaluate literal containers, tracked variables, '+' joins, and simple req reads."""
@@ -564,10 +661,81 @@ class _SetupAstResolver:
                                     self.env[item.optional_vars.id] = cand.read_text(encoding="utf-8", errors="replace")
                 self._walk_stmts(stmt.body)
             elif isinstance(stmt, ast.If):
-                self._walk_stmts(stmt.body)
-                self._walk_stmts(stmt.orelse)
+                guard = self._eval_static_guard(stmt.test)
+                if guard is True:
+                    self._walk_stmts(stmt.body)
+                elif guard is False:
+                    self._walk_stmts(stmt.orelse)
+                else:
+                    self._walk_stmts(stmt.body)
+                    self._walk_stmts(stmt.orelse)
             elif isinstance(stmt, (ast.Try, ast.For, ast.While, ast.FunctionDef)):
                 self._walk_stmts(stmt.body)
+
+    def _eval_guard_operand(self, node: ast.AST) -> object:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "os" and node.attr == "name":
+                return os.name
+            if node.value.id == "sys" and node.attr == "platform":
+                return sys.platform
+            if node.value.id == "sys" and node.attr == "version_info":
+                return self.target_version_info
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
+            if (
+                isinstance(node.value.value, ast.Name)
+                and node.value.value.id == "sys"
+                and node.value.attr == "version_info"
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+            ):
+                idx = node.slice.value
+                if -len(self.target_version_info) <= idx < len(self.target_version_info):
+                    return self.target_version_info[idx]
+                return _UNRESOLVED
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float, bool)):
+            return node.value
+        if isinstance(node, (ast.Tuple, ast.List)):
+            elts = [self._eval_guard_operand(e) for e in node.elts]
+            if all(e is not _UNRESOLVED for e in elts):
+                return tuple(elts)
+        return _UNRESOLVED
+
+    def _eval_static_guard(self, node: ast.AST) -> bool | None:
+        """Evaluate simple os.name / sys.platform / sys.version_info guards."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            inner = self._eval_static_guard(node.operand)
+            return None if inner is None else (not inner)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            vals = [self._eval_static_guard(v) for v in node.values]
+            if isinstance(node.op, ast.And):
+                if False in vals:
+                    return False
+                return True if all(v is True for v in vals) else None
+            if True in vals:
+                return True
+            return False if all(v is False for v in vals) else None
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            left = self._eval_guard_operand(node.left)
+            right = self._eval_guard_operand(node.comparators[0])
+            if left is _UNRESOLVED or right is _UNRESOLVED:
+                return None
+            op = node.ops[0]
+            try:
+                if isinstance(op, ast.Eq):
+                    return bool(left == right)
+                if isinstance(op, ast.NotEq):
+                    return bool(left != right)
+                if isinstance(op, ast.Lt):
+                    return bool(left < right)  # type: ignore[operator]
+                if isinstance(op, ast.LtE):
+                    return bool(left <= right)  # type: ignore[operator]
+                if isinstance(op, ast.Gt):
+                    return bool(left > right)  # type: ignore[operator]
+                if isinstance(op, ast.GtE):
+                    return bool(left >= right)  # type: ignore[operator]
+            except TypeError:
+                return None
+        return None
 
     def collect_assignments(self, tree: ast.AST) -> None:
         """Walk module statements in source order collecting constant/list/dict bindings."""
@@ -642,7 +810,7 @@ def _scan_setup_native_hints(tree: ast.AST, meta: PackageMetadata) -> None:
                     meta.native_c_deps.add(rpm_dep)
 
 
-def parse_setup_py(src_dir: Path, meta: PackageMetadata) -> None:
+def parse_setup_py(src_dir: Path, meta: PackageMetadata, target_pyver: str | None = None) -> None:
     """Safely extract setup() kwargs and extension hints from setup.py via AST."""
     setup_path = src_dir / "setup.py"
     if not setup_path.is_file():
@@ -655,7 +823,7 @@ def parse_setup_py(src_dir: Path, meta: PackageMetadata) -> None:
         meta.diagnostics.append(f"SyntaxError parsing setup.py: {exc}")
         return
 
-    resolver = _SetupAstResolver(src_dir, meta.diagnostics)
+    resolver = _SetupAstResolver(src_dir, meta.diagnostics, target_pyver=target_pyver)
     # Run two sweeps so simple forward references in helper blocks resolve
     resolver.collect_assignments(tree)
     resolver.collect_assignments(tree)
@@ -788,12 +956,12 @@ def parse_cargo_hints(src_dir: Path, meta: PackageMetadata) -> None:
             meta.native_c_deps.add(C_LIB_RPM_MAP[dep_name])
 
 
-def extract_metadata(src_dir: Path) -> PackageMetadata:
+def extract_metadata(src_dir: Path, target_pyver: str | None = None) -> PackageMetadata:
     """Read and merge pyproject.toml, setup.cfg, setup.py, and Cargo.toml."""
     meta = PackageMetadata()
     parse_pyproject_toml(src_dir, meta)
     parse_setup_cfg(src_dir, meta)
-    parse_setup_py(src_dir, meta)
+    parse_setup_py(src_dir, meta, target_pyver=target_pyver)
     parse_cargo_hints(src_dir, meta)
 
     # Implicit PEP 517 setuptools fallback for legacy setup.py/setup.cfg packages without pyproject.toml
@@ -953,7 +1121,7 @@ def resolve_selected_deps(
     raw: list[str] = []
     if not isolated_build:
         raw.extend(meta.build_requires)
-    raw.extend(meta.setup_requires)
+        raw.extend(meta.setup_requires)
     if not skip_runtime:
         raw.extend(meta.runtime_requires)
 
@@ -1085,7 +1253,7 @@ def main() -> int:
         return 2
 
     extras = tuple(x.strip() for x in args.extras.split(",") if x.strip())
-    meta = extract_metadata(src_dir)
+    meta = extract_metadata(src_dir, target_pyver=args.pyver)
 
     ok_py, py_err = check_requires_python(meta.requires_python, args.pyver)
     if not ok_py:

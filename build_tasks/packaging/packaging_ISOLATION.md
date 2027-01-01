@@ -73,7 +73,7 @@ flowchart TD
             OSSLCS["openssl-cs 4.1.1 (STANDALONE OPT-IN)\nlibcrypto41.so / libssl41.so"]
         end
 
-        subgraph CLIBS["Isolated C Libraries (137 specs, /opt/lib/<pkg>)"]
+        subgraph CLIBS["Isolated C Libraries (189 is_library=1 specs, /opt/lib/<pkg>)"]
             BASE["expat, sqlite, libxml2, libxslt,\nzlib-ng, zstd, jansson, apr"]
             SAMBA["libtalloc -> libtevent -> libtdb\n+ lmdb 1.0.2 -> libldb"]
             AUTHLIB["krb5, cyrus-sasl, openldap"]
@@ -87,7 +87,7 @@ flowchart TD
             PHP["PHP 8.6 + 85 php86-cs* RPMs (dual-mode)\n--without isolated: /usr\n--with isolated: /opt/lib/php86"]
         end
 
-        subgraph CONSUMERS["/usr Consumers & Split-Lib Daemons (18 specs)"]
+        subgraph CONSUMERS["/usr Consumers & Split-Lib Daemons (66 is_library=0 specs)"]
             PROXIES["nginx, haproxy, keepalived, memcached, git,\ncreaterepo_c, mod_perl, unit, uwsgi"]
             SPLIT["freeradius (/usr daemon + /opt/lib/freeradius libs)"]
         end
@@ -136,7 +136,7 @@ Every custom `.xg` package in this repository is classified along **four orthogo
 
 | # | Bucket | Install Prefix | Links `/opt/lib` via `DT_RPATH`? | RPM Guard / Metadata Rules | Spec Template / Count | Concrete Verified Examples |
 | :-: | :--- | :--- | :-: | :--- | :--- | :--- |
-| **1** | **Mandatory-isolated C/C++ shared library** | `/opt/lib/<pkg>` (`-cs`) | Yes (when consuming `-cs` deps) | `is_library 1`, `iso_check_libdir %{buildroot}%{_libdir}`, `__provides_exclude_from ^%{srcprefix}/.*$`, exclude own + dep SONAMEs in `__requires_exclude`, no `ldconfig` | `pkg-c-isolation-template-xg.spec` (`137` `iso_lib` specs) | `expat-cs`, `sqlite-cs`, `libxml2-cs`, `libxslt-cs`, `zlib-ng-cs`, `libzstd-cs`, `jansson-cs`, `cjose-cs`, `liboauth2-cs`, `libjwt-cs`, `libtalloc-cs`, `libtevent-cs`, `libtdb-cs`, `libldb-cs`, `lmdb-cs`, `gpgme-cs`, `poppler-cs`, `freetds-cs` |
+| **1** | **Mandatory-isolated C/C++ shared library** | `/opt/lib/<pkg>` (`-cs`) | Yes (when consuming `-cs` deps) | `is_library 1`, `iso_check_libdir %{buildroot}%{_libdir}`, `__provides_exclude_from ^%{srcprefix}/.*$`, exclude own + dep SONAMEs in `__requires_exclude`, no `ldconfig` | `pkg-c-isolation-template-xg.spec` (`189` `is_library=1` specs) | `expat-cs`, `sqlite-cs`, `libxml2-cs`, `libxslt-cs`, `zlib-ng-cs`, `libzstd-cs`, `jansson-cs`, `cjose-cs`, `liboauth2-cs`, `libjwt-cs`, `libtalloc-cs`, `libtevent-cs`, `libtdb-cs`, `libldb-cs`, `lmdb-cs`, `gpgme-cs`, `poppler-cs`, `freetds-cs` |
 | **2** | **Core isolated runtime / foundation lib** | `/opt/lib/<pkg>` (`-cs`) | Yes | Same as Bucket 1; never overwrites OS runtime/crypto/auth stack | `iso-common.inc` / `perl-common.inc` | `aws-lc`, `openssl-cs`, `gnutls-cs`, `krb5-cs`, `cyrus-sasl-cs`, `openldap-cs`, `curl-cs`, `apr-cs`, `apr-util-cs`, `libpq-cs`, `mariadb-connector-c-cs`, `perl-cs` (`5.44.0`) + `perl-cs-<Dist>` modules (`3` specs) |
 | **3** | **Split daemon/CLI + isolated libs** | `/usr` + `/etc` (daemon/CLI/plugins); `/opt/lib/<pkg>/{lib64,include}` (`-cs-libs`/`-cs-devel`) | Yes (pure `DT_RPATH`, zero `ld.so.conf.d`) | `--libdir=%{srcbase}/<pkg>/%{_lib}`, `--includedir=%{srcbase}/<pkg>/include`, `iso_check_libdir %{nil}`, `iso_preload_dir %{buildroot}%{srcbase}/<pkg>/%{_lib}`, exclude private `.so` from `__provides_exclude_from` & `__requires_exclude`, drop `ldconfig` | `iso-common.inc` (`is_library 0`) | `freeradius` (`freeradius-xg.spec` — daemon/config in `/usr` & `/etc`, `freeradius-cs-libs`/`-devel` in `/opt/lib/freeradius`) |
 | **4** | **Pure `/usr` consumer** | `/usr` | Yes (`use_iso_deps 1`) | `is_library 0`, `iso_check_libdir %{nil}`, no `__provides_exclude_from`; exclude **only** `-cs` dep SONAMEs in `__requires_exclude` | `iso-common.inc` (`18` `is_library 0` specs incl. split) | `nginx`, `haproxy`, `keepalived`, `memcached`, `git`, `ccache`, `createrepo_c`, `gnupg2`, `mutt`, `njs`, `pinentry`, `tomcat-native`, `unit`, `uwsgi`, `mod_perl` |
@@ -208,8 +208,8 @@ Live audit snapshot from `cs-main-vm110` (`AlmaLinux release 9.9`):
 | Metric | Live Value |
 | :--- | :--- |
 | `/opt/lib` directories | **151** |
-| Specs under `/usr/src/redhat/SPECS/` | **231** (**210** migrated to `TEMPLATE` includes via `%{_xg_tpl_src}`; **21** legacy unconverted) |
-| `rebuild-stack.sh` steps | **284** steps across **19 tiers** (`tier0`–`tier9`, `mongo*`, `apps`, `php-core`, `post-php`, `php-l1`–`l4`) |
+| Specs under `/usr/src/redhat/SPECS/` | **444** (**189** `is_library=1`, **66** `is_library=0`; remaining non-`iso_lib` specs include Python/PHP/app packages) |
+| `rebuild-stack.sh` steps | **658** default (**1290** with `--all-python`) across **21 tiers** (`tier0`–`tier9`, `mongo*`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, `php-l1`–`l4`) |
 | `/etc/ld.so.conf.d/` entries for `/opt/lib` | **0** *(clean)* |
 | `DT_RPATH` vs `DT_RUNPATH` tags in `/opt/lib` | **767 `DT_RPATH`** / **2 `DT_RUNPATH`** *(2 leaks to remediate — see Section 9)* |
 | `php86-cs*` RPMs installed | **85** |
@@ -292,18 +292,18 @@ Even when a library's own ELF is clean, stale build metadata can leak OS librari
 
 - **Trust store:** `/opt/lib/curl` uses `--with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt`. Verify equivalent wiring for `aws-lc`, Python (`SSL_CERT_FILE` / `certifi`), and PHP (`openssl.cafile` / `curl.cainfo`).
 - **Crypto policies:** `/etc/crypto-policies/` does **not** govern `aws-lc`; manage TLS versions and ciphers explicitly in `nginx`, `haproxy`, `httpd`, and runtime configs.
-- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**284 steps / 19 tiers**).
+- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**658 default / 1290 with `--all-python` across 21 tiers**).
 
 ```mermaid
 flowchart LR
-    T0["Tier 0 (56)\naws-lc, gnutls-cs, openssl-cs,\nexpat, sqlite, libxml2, libxslt,\nzlib-ng, zstd, jansson, apr"] --> T1["Tier 1 (29)\nkrb5, libssh2, cyrus-sasl,\nlibtalloc, libtevent, libtdb, lmdb 1.0.2"]
-    T1 --> T2["Tier 2 (17)\nopenldap, libldb, cjose,\nxmlsec1, lasso"]
+    T0["Tier 0 (85)\naws-lc, gnutls-cs, openssl-cs,\nexpat, sqlite, libxml2, libxslt,\nzlib-ng, zstd, jansson, apr"] --> T1["Tier 1 (48)\nkrb5, libssh2, cyrus-sasl,\nlibtalloc, libtevent, libtdb, lmdb 1.0.2"]
+    T1 --> T2["Tier 2 (18)\nopenldap, libldb, cjose,\nxmlsec1, lasso"]
     T2 --> T3["Tier 3 (13)\ncurl, libpq, mariadb-connector-c,\napr-util"]
-    T3 --> T4["Tier 4 (15)\nlibjwt (gnutls-cs),\nliboauth2 (aws-lc)"]
+    T3 --> T4["Tier 4 (20)\nlibjwt (gnutls-cs),\nliboauth2 (aws-lc)"]
     T4 --> T5["Runtimes & Apps\nperl5 (5.44), python313+,\nphp-core + php-l1..l4 (85 RPMs),\nnginx, haproxy, freeradius, httpd"]
 ```
 
-*(Note: `rebuild-stack.sh` orders the full 284 steps across `tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
+*(Note: `rebuild-stack.sh` orders the full 676 default / 1308 `--all-python` steps across `tier0`–`tier9`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
 
 ---
 
@@ -335,13 +335,14 @@ Installs `macros.cs-template` to `/etc/rpm/macros.cs-template` (defining `%{_xg_
 
 Path: [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh)
 
-Orchestrates **284 ordered steps** across 19 tiers (`tier0`–`tier9`, `mongo-boot`/`mongo`, `apps`, `php-core`, `post-php`, `php-l1`–`php-l4`). Uses timestamp markers to install only the RPMs built by each step, logs per-spec output to `${LOG_DIR:-/tmp/xg-rebuild-logs}`, and automatically runs `build_integrity_checks.py --module <srpm> --fail-on high` after each install by default (skipping `mongo-boot` and OS `--without isolated` PHP passes).
+Orchestrates **676 ordered steps** by default (**1308** with `--all-python`, expanding `py-core` and dedicated `py-apps` Python packages from `3.13.18` OS + `3.15.3` isolated to all 6 `3.13`/`3.14`/`3.15` × OS/isolated combinations) across 22 tiers (`tier0`–`tier9`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, `php-l1`–`php-l4`). Uses timestamp markers to install only the RPMs built by each step, logs per-spec output to `${LOG_DIR:-/tmp/xg-rebuild-logs}`, and automatically runs `build_integrity_checks.py --module <srpm> --fail-on high` after each install by default (skipping `*-boot` and OS `--without isolated` PHP passes).
 
 | Option | Behavior |
 | :--- | :--- |
 | `--list` | Print ordered steps and exit. |
 | `--dry-run` | Print exact `rpmbuild`, `sudo rpm -Uvh`, and integrity-check commands without building. |
-| `--scope <name>` | Limit to `all` (default), `libs`, `php`, `perl`, or `modified`. |
+| `--scope <name>` | Limit to `all` (default), `libs`, `php`, `perl`, `python`, or `modified`. |
+| `--all-python` | Expand `py-core` (`python-xg.spec`) to all 6 combinations (`3.13.18`, `3.14.11`, `3.15.3` × OS/isolated) instead of default `3.13.18` OS + `3.15.3` isolated. |
 | `--only <spec>` | Build, install, and verify a single spec (e.g. `sequoia-xg.spec`). |
 | `--from <spec>` | Resume the ordered plan starting at `<spec>` (printed automatically on failure). |
 | `--no-install` | Build RPMs only; skip `sudo rpm -Uvh` and post-install integrity checks. |
@@ -422,7 +423,7 @@ General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish,
 | # | Item | Verified Evidence & Action |
 | :-: | :--- | :--- |
 | **1** | **`DT_RUNPATH` enforcement & remaining leaks** | `pkg-checkiso.sh` now rejects `DT_RUNPATH` (unless `--no-allow-rpath`). `freeradius-xg.spec` (`3.2.8-93`) rewrites `ExtUtils::Embed`'s `--enable-new-dtags` → `--disable-new-dtags` and `libcomps-xg.spec` (`0.1.25-10`) strips hardcoded `CMAKE_INSTALL_RPATH_USE_LINK_PATH` (rebuild both to clear live leaks). **Remaining:** 4 Oracle PECL DSOs (`php86-cs-pecl-{oci8,pdo-oci}` NTS/ZTS) currently emit `DT_RUNPATH=/u01/oracle/oraclient21c` — `$ORACLE_HOME` is whitelisted as a path, but must be converted to immutable **`DT_RPATH`** (`-Wl,--disable-new-dtags`) rather than `DT_RUNPATH` or `/etc/ld.so.conf.d/`. |
-| **2** | **Audit remaining `21` legacy/unconverted specs** | Specs without `TEMPLATE` includes: `blake2-xg`, `botan3`, `bzip2`, `c-ares`, `cjson`, `libidn2`, `libmicrohttpd`, `libntlm`, `liboauth2` (superseded by `liboauth2-xg`), `libpsl`, `libsecret`, `libtool`, `libwebsockets`, `mosquitto`, `npth`, `nss`, `p11-kit`, `php-pear`, `rnp`, `sexpp`, `softhsm`. |
+| **2** | **Stock OS spec remaining** | Only `tzdata.spec` does not use `TEMPLATE` includes (OS data package, intentionally untouched). |
 | **3** | **Confirm `freeradius` / `unit` TLS & plugin boundary** | `freeradius` links `libcrypto41.so` (`openssl-cs`); ensure `rlm_python3` / `rlm_perl` do not load OS OpenSSL 3 in-process. Decide whether `unit` plugins stay on `/opt/lib` or OS libs. |
 | **4** | **Retire legacy host drift** | Clean `/usr/local/bin/repoview -> /opt/lib/repoview//bin/repoview` (double slash); retire legacy unversioned symlinks in `/opt/lib/python3/bin/` and plan migration to `/opt/lib/python313\|314\|315` during Python rebuilds. |
 | **5** | **Check `perl-cs` `AptPkg.so` & rebuild `perl-cs`** | Remove stale `/etc/rpm/includes/macros-cs.inc` fallback inside `/etc/rpm/includes/macros.perl-cs.inc` on next `perl-cs` rebuild; audit `AptPkg.so` → OS `libapt-pkg.so.7.0`. |
@@ -434,7 +435,7 @@ General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish,
 | File | Role |
 | :--- | :--- |
 | [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`macros.cs-template` → `/etc/rpm/macros.cs-template`; optional `--with-sccache`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references) |
-| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 284-step / 19-tier rebuild & install orchestrator with automatic post-install integrity checks (`--no-check` to skip) |
+| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 676-step (1308 w/ `--all-python`) / 22-tier rebuild & install orchestrator with automatic post-install integrity checks (`--no-check` to skip) |
 | [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py) | Read-only Python 3.13+ fleet auditor (`--scope live\|specs\|dag\|template\|module\|all`, `--module --show-deps`, `--format text\|json\|markdown`, `--fail-on`) |
 | [`SOURCES/control/allowlist.json`](./SOURCES/control/allowlist.json) | Explicit documented exception list for `build_integrity_checks.py` |
 | [`SOURCES/macros-cs.inc`](./SOURCES/macros-cs.inc) | Base isolation macros (`_suffix`, `srcbase`, `with_symlink`, `iso_ld_hardening`) and shared deferred `%{xg_enable_dts}` helper |

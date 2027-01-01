@@ -40,7 +40,7 @@
 %global crypto_is_iso           1
 %global crypto_forbidden_needed libssl\\.so\\.[0-9]+|libcrypto\\.so\\.[0-9]+|libssl41\\.so.*|libcrypto41\\.so.*
 %global crypto_check_stems      libssl libcrypto
-%global crypto_soname_regex     %{nil}
+%global crypto_soname_regex     lib(ssl|crypto)-awslc
 %else
 %if "%{crypto_lib}" == "openssl"
 %global crypto_dep              %{nil}

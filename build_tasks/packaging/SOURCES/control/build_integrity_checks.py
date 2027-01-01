@@ -1284,6 +1284,7 @@ def audit_module(
     workers: int,
     allowed_rpath_prefixes: tuple[str, ...],
     show_deps: bool = False,
+    srpm_filter: str | None = None,
 ) -> tuple[list[Finding], dict[str, object]]:
     findings: list[Finding] = []
     mod_key = re.sub(r"-xg\.spec$|\.spec$", "", Path(module).name.strip())
@@ -1315,6 +1316,7 @@ def audit_module(
     matched_rpms: list[str] = []
     matched_srpms: dict[str, list[str]] = {}
     os_shadow_srpms: list[str] = []
+    filtered_srpms: list[str] = []
     rpm_r = run_cmd(["rpm", "-qa", "--qf", "%{NAME}\t%{EVR}\t%{SOURCERPM}\n"], timeout=30)
     if rpm_r.returncode != 0:
         findings.append(
@@ -1344,6 +1346,9 @@ def audit_module(
                 continue
             if mod_key.endswith("-cs") and srpm_name != mod_key:
                 os_shadow_srpms.append(srpm)
+                continue
+            if srpm_filter and srpm != srpm_filter:
+                filtered_srpms.append(srpm)
                 continue
             matched_rpms.append(f"{name}-{evr}")
             matched_srpms.setdefault(srpm, []).append(name)
@@ -1466,50 +1471,62 @@ def audit_module(
             )
         )
 
-    # 6. Python 3.13 import smoke test for owned site-packages modules
-    py_mods: set[str] = set()
-    py_site_re = re.compile(r"^/usr/lib(?:64)?/python3\.13/site-packages/([^/]+)")
+    # 6. Python import smoke test for owned OS (3.13) and isolated (/opt/lib/python*) site-packages
+    py_targets: dict[Path, set[str]] = {}
+    py_site_re = re.compile(
+        r"^(?:/usr/lib(?:64)?/python(3\.13)|"
+        + re.escape(optlib_str)
+        + r"/(python\d+)/lib(?:64)?/python(3\.\d+))/site-packages/([^/]+)"
+    )
     for p in owned_files:
         m = py_site_re.match(str(p))
         if not m:
             continue
-        entry = m.group(1)
+        os_ver, iso_dir, iso_ver, entry = m.groups()
         if entry in ("__pycache__",) or entry.endswith((".dist-info", ".egg-info", ".pth")):
             continue
-        mod_name = re.sub(r"\.(?:cpython-[^.]+\.)?so$|\.py$", "", entry)
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", mod_name):
-            py_mods.add(mod_name)
+        mod_name = re.sub(r"\.(?:cpython-[^.]+\.|abi3\.)?so$|\.py$", "", entry)
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", mod_name):
+            continue
+        if os_ver:
+            py_bin = Path(f"/usr/bin/python{os_ver}")
+        else:
+            py_bin = optlib / iso_dir / "bin" / f"python{iso_ver}"
+        py_targets.setdefault(py_bin, set()).add(mod_name)
 
     py_checks: dict[str, str] = {}
-    py_bin = Path("/usr/bin/python3.13")
-    if py_mods:
+    for py_bin in sorted(py_targets):
+        py_label = py_bin.name
+        is_iso = str(py_bin).startswith(optlib_str + "/")
+        key_prefix = f"{py_label}-cs:" if is_iso else ""
         if not py_bin.is_file():
-            for mod_name in sorted(py_mods):
-                py_checks[mod_name] = "skipped (python3.13 missing)"
-        else:
-            for mod_name in sorted(py_mods):
-                ir = run_cmd([str(py_bin), "-I", "-c", f"import {mod_name}"], timeout=10)
-                if ir.returncode == 0:
-                    py_checks[mod_name] = "ok"
-                else:
-                    err = (ir.stderr or ir.stdout).strip().splitlines()
-                    detail = err[-1] if err else f"exit {ir.returncode}"
-                    py_checks[mod_name] = f"FAIL: {detail}"
-                    findings.append(
-                        Finding(
-                            "module",
-                            "MOD-PY-IMPORT-FAIL",
-                            "HIGH",
-                            mod_name,
-                            f"python3.13 -I -c 'import {mod_name}' failed: {detail}",
-                        )
+            for mod_name in sorted(py_targets[py_bin]):
+                py_checks[f"{key_prefix}{mod_name}"] = f"skipped ({py_label} missing)"
+            continue
+        for mod_name in sorted(py_targets[py_bin]):
+            ir = run_cmd([str(py_bin), "-I", "-c", f"import {mod_name}"], timeout=10)
+            if ir.returncode == 0:
+                py_checks[f"{key_prefix}{mod_name}"] = "ok"
+            else:
+                err = (ir.stderr or ir.stdout).strip().splitlines()
+                detail = err[-1] if err else f"exit {ir.returncode}"
+                py_checks[f"{key_prefix}{mod_name}"] = f"FAIL: {detail}"
+                findings.append(
+                    Finding(
+                        "module",
+                        "MOD-PY-IMPORT-FAIL",
+                        "HIGH",
+                        mod_name,
+                        f"{py_bin} -I -c 'import {mod_name}' failed: {detail}",
                     )
+                )
 
     summary: dict[str, object] = {
         "module": module,
         "specs": [str(p) for p in matched_specs],
         "srpms": sorted(matched_srpms),
         "os_shadow_srpms": sorted(set(os_shadow_srpms)),
+        "filtered_srpms": sorted(set(filtered_srpms)),
         "rpm_count": len(matched_rpms),
         "elf_count": len(elfs),
         "pc_count": len(pc_files),
@@ -1532,13 +1549,17 @@ def render_module_header(summary: dict[str, object]) -> str:
         lines.append(
             f"    Co-installed: {', '.join(summary['os_shadow_srpms'])} (not audited)"  # type: ignore[arg-type]
         )
+    if summary.get("filtered_srpms"):
+        lines.append(
+            f"    Filtered out: {', '.join(summary['filtered_srpms'])} (not audited)"  # type: ignore[arg-type]
+        )
     lines.append(
         f"    Scanned:      {summary['elf_count']} ELFs, {summary['pc_count']} .pc, {summary['la_count']} .la, {summary['static_lib_count']} .a"
     )
     py_imports: dict[str, str] = summary["python_imports"]  # type: ignore[assignment]
     if py_imports:
         formatted = ", ".join(f"{k}={v}" for k, v in sorted(py_imports.items()))
-        lines.append(f"    Python 3.13:  {formatted}")
+        lines.append(f"    Python:       {formatted}")
     if "elf_deps" in summary:
         deps: list[dict[str, object]] = summary["elf_deps"]  # type: ignore[assignment]
         lines.append(f"    External deps ({len(deps)} ELFs with non-base DT_NEEDED):")
@@ -1605,9 +1626,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--scope",
+        action="append",
         choices=("all", "live", "specs", "dag", "template", "module"),
-        default="all",
-        help="Audit scope (default: all; automatically set to 'module' when --module is passed)",
+        default=None,
+        help="Audit scope; repeatable (default: all; automatically set to 'module' when --module is passed)",
     )
     parser.add_argument(
         "--module",
@@ -1633,6 +1655,11 @@ def main() -> int:
         "--show-deps",
         action="store_true",
         help="In --module mode, list non-base DT_NEEDED resolved paths and RPATH/RUNPATH per ELF",
+    )
+    parser.add_argument(
+        "--srpm",
+        default="",
+        help="In --module mode, restrict RPM audit to an exact SOURCERPM filename (e.g. python-cffi-2.1.1-11.el9.xg.src.rpm)",
     )
     parser.add_argument("--only-pkg", default="", help="Filter live/specs checks to targets matching substring")
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text")
@@ -1674,16 +1701,20 @@ def main() -> int:
     findings: list[Finding] = []
     module_summary: dict[str, object] | None = None
     module_name = args.module.strip()
+    srpm_filter = args.srpm.strip() or None
+    if srpm_filter and not module_name:
+        parser.error("--srpm requires --module NAME")
+    raw_scopes = set(args.scope) if args.scope else {"all"}
     if module_name:
-        if args.scope not in ("all", "module"):
+        if not raw_scopes.issubset({"all", "module"}):
             parser.error("--module cannot be combined with --scope other than 'module'")
-        effective_scope = "module"
-    elif args.scope == "module":
+        effective_scopes = {"module"}
+    elif "module" in raw_scopes:
         parser.error("--scope module requires --module NAME")
     else:
-        effective_scope = args.scope
+        effective_scopes = {"all"} if "all" in raw_scopes else raw_scopes
 
-    if effective_scope == "module":
+    if "module" in effective_scopes:
         mod_findings, module_summary = audit_module(
             module_name,
             optlib,
@@ -1693,17 +1724,18 @@ def main() -> int:
             args.workers,
             allowed_rpath_prefixes,
             show_deps=args.show_deps,
+            srpm_filter=srpm_filter,
         )
         findings.extend(mod_findings)
-    if effective_scope in ("all", "template"):
+    if effective_scopes & {"all", "template"}:
         findings.extend(audit_template(tpl_root, topdir))
-    if effective_scope in ("all", "live"):
+    if effective_scopes & {"all", "live"}:
         findings.extend(
             audit_live(optlib, spec_dir, only_pkg, args.workers, allowed_rpath_prefixes)
         )
-    if effective_scope in ("all", "specs"):
+    if effective_scopes & {"all", "specs"}:
         findings.extend(audit_specs(spec_dir, topdir, tpl_root, only_pkg, args.workers))
-    if effective_scope in ("all", "dag"):
+    if effective_scopes & {"all", "dag"}:
         findings.extend(audit_dag(rebuild_sh, spec_dir, topdir, tpl_root, args.workers))
 
     findings = apply_allowlist(findings, rules)

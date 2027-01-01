@@ -25,7 +25,7 @@
 # ------------------------------------------------------------------------------
 %{!?_xg_tpl_root:%global _xg_tpl_root /usr/src/packages/TEMPLATE}
 %{!?_xg_tpl_src:%global _xg_tpl_src %{_xg_tpl_root}/SOURCES}
-%{!?srcbase:%include %{_xg_tpl_src}/macros-cs.inc}
+%{!?_xg_macros_cs_loaded:%include %{_xg_tpl_src}/macros-cs.inc}
 %global _build_id_links none
 %global debug_package %{nil}
 %{!?__pathfix313:%global __pathfix313 /usr/bin/pathfix3.13.py}
@@ -73,8 +73,7 @@
     {"doclist", "README.md"},
   }
   if rpm.expand("%{?pyver}") == "" then
-    local legacy_py = rpm.expand("%{?__python3_id}")
-    print("%global pyver " .. (legacy_py ~= "" and legacy_py or "3.13") .. "\\n")
+    print("%global pyver 3.13\\n")
   end
   for _, pair in ipairs(defaults) do
     local k, v = pair[1], pair[2]
@@ -149,26 +148,7 @@
   end
 
   local python_bin = py_prefix .. "/bin/python" .. pyver
-  local sitelib = py_prefix .. "/lib/python" .. pyver .. "/site-packages"
-  local sitearch = py_prefix .. "/" .. libdir_name .. "/python" .. pyver .. "/site-packages"
-  local f = io.open(python_bin, "rb")
-  if f then
-    f:close()
-    local sc_pure = [=[ -Ic "import sysconfig; print(sysconfig.get_path('purelib', vars={'base':']=] .. py_prefix .. [=[','platbase':']=] .. py_prefix .. [=['}))" 2>/dev/null]=]
-    local p1 = io.popen(python_bin .. sc_pure)
-    if p1 then
-      local out1 = p1:read("*l")
-      p1:close()
-      if out1 and out1 ~= "" then sitelib = out1 end
-    end
-    local sc_plat = [=[ -Ic "import sysconfig; print(sysconfig.get_path('platlib', vars={'base':']=] .. py_prefix .. [=[','platbase':']=] .. py_prefix .. [=['}))" 2>/dev/null]=]
-    local p2 = io.popen(python_bin .. sc_plat)
-    if p2 then
-      local out2 = p2:read("*l")
-      p2:close()
-      if out2 and out2 ~= "" then sitearch = out2 end
-    end
-  end
+  local sitelib, sitearch = xg_py_site_paths(python_bin, py_prefix, pyver, libdir_name)
 
   local py_devel_pkg = rpm.expand("%{?py_devel_pkg}")
   if py_devel_pkg == "" then
@@ -243,9 +223,9 @@
 
   local add_prov = ""
   if is_bundled == "1" then
-    add_prov = "^" .. app_prefix .. "/.*" .. bs .. ".so$"
+    add_prov = "^" .. app_prefix .. "/.*" .. bs .. ".so(" .. bs .. "..*)?$"
   elseif is_pure ~= "1" then
-    add_prov = "^" .. sitearch .. "/.*" .. bs .. ".so$"
+    add_prov = "^" .. sitearch .. "/.*" .. bs .. ".so(" .. bs .. "..*)?$"
   end
   if add_prov ~= "" then
     append_unique_regex("__provides_exclude_from", add_prov)
@@ -286,17 +266,31 @@
   if is_pure ~= "1" or is_bundled == "1" then
     print("BuildRequires:  gcc\\n")
   end
+  local srcname_l = rpm.expand("%{srcname}"):lower()
   if use_cffi == "1" then
-    print("BuildRequires:  libffi-devel\\n")
-    if py_isolated ~= "1" then
-      print("BuildRequires:  python" .. pkgver .. "-cffi\\n")
+    if rpm.expand("%{use_iso_deps}") == "1" then
+      print("BuildRequires:  libffi" .. rpm.expand("%{_suffix}") .. "-devel\\n")
+    else
+      print("BuildRequires:  libffi-devel\\n")
+    end
+    if srcname_l ~= "cffi" then
+      if py_isolated == "1" then
+        print("BuildRequires:  python" .. pkgver .. "-cs-cffi\\n")
+      else
+        print("BuildRequires:  python" .. pkgver .. "-cffi\\n")
+      end
     end
   end
-  if use_cython == "1" and py_isolated ~= "1" then
-    print("BuildRequires:  python" .. pkgver .. "-Cython\\n")
+  if use_cython == "1" and srcname_l ~= "cython" then
+    if py_isolated == "1" then
+      print("BuildRequires:  python" .. pkgver .. "-cs-Cython\\n")
+    else
+      print("BuildRequires:  python" .. pkgver .. "-Cython\\n")
+    end
   end
   if use_rust == "1" then
-    print("BuildRequires:  rust cargo\\n")
+    -- rustc/cargo are provisioned under /usr/local/bin (not RPM packages);
+    -- availability is enforced in %py_setup_env via command -v.
   end
   if is_daemon == "1" then
     local s21 = rpm.expand("%{?SOURCE21}")
@@ -387,6 +381,18 @@ fi \
 if [ "%{use_rust}" = "1" ]; then \
   command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found in PATH" >&2; exit 1; } \
   command -v rustc >/dev/null 2>&1 || { echo "ERROR: rustc not found in PATH" >&2; exit 1; } \
+  if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then \
+    _py_scc_dir="${SCCACHE_DIR:-%{xg_cache_base}/rust/sccache}" \
+    if mkdir -p "$_py_scc_dir" 2>/dev/null && [ -w "$_py_scc_dir" ]; then \
+      export SCCACHE_DIR="$_py_scc_dir" RUSTC_WRAPPER="sccache" \
+    fi \
+  fi \
+  if [ "%{?use_crypto}" = "1" ] && [ -n "%{?crypto_base}" ]; then \
+    export OPENSSL_NO_VENDOR=1 \
+    export OPENSSL_DIR="%{?crypto_base}" \
+    export OPENSSL_LIB_DIR="%{?crypto_base}/%{_lib}" \
+    export OPENSSL_INCLUDE_DIR="%{?crypto_base}/include" \
+  fi \
   if [ -z "${RUSTFLAGS:-}" ] && [ -n "${LDFLAGS:-}" ]; then \
     _rust_links="" \
     for _lf in ${LDFLAGS}; do _rust_links="${_rust_links} -C link-arg=${_lf}"; done \

@@ -308,7 +308,7 @@ find "${BUILDROOT}" -type f -print0 | while IFS= read -r -d '' _elf; do
     exit 1
   fi
 
-  if [ -n "${EXPECTED_SELF_RPATH}" ] && { [ "${_extra_preloaded}" -eq 1 ] || grep -Fq "=> ${EXTRA_LIBDIR}/" <<< "${_ldd_out}"; }; then
+  if [ -n "${EXPECTED_SELF_RPATH}" ] && [ "${EXPECTED_SELF_RPATH}" != "/usr/lib64" ] && [ "${EXPECTED_SELF_RPATH}" != "/usr/lib" ] && [ "${EXPECTED_SELF_RPATH}" != "/lib64" ] && [ "${EXPECTED_SELF_RPATH}" != "/lib" ] && { [ "${_extra_preloaded}" -eq 1 ] || grep -Fq "=> ${EXTRA_LIBDIR}/" <<< "${_ldd_out}"; }; then
     _has_self_rpath=0
     _old_ifs="$IFS"
     IFS=:

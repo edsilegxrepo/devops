@@ -17,6 +17,11 @@
       "reason": "Known intentional 3-step mongo-boot bootstrap cycle in rebuild-stack.sh"
     },
     {
+      "rule": "DAG-CYCLE",
+      "target": "*openldap-xg.spec*cyrus-sasl-cs-xg.spec*",
+      "reason": "Known intentional 3-step openldap-boot (--without sasl) -> cyrus-sasl-cs -> openldap bootstrap cycle in rebuild-stack.sh"
+    },
+    {
       "rule": "DAG-ORDER",
       "target": "* -> git-xg.spec",
       "reason": "Bootstrap tool dependency: earlier tiers use OS git / pre-installed git before git-xg.spec rebuilds at apps tier"
@@ -30,6 +35,12 @@
       "rule": "SPEC-LEGACY-NO-TPL",
       "target": "*/SPECS/*.spec",
       "reason": "Known 21 legacy specs tracked in packaging_ISOLATION.md §9 #2"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*",
+      "message": "Resolved 'libxcb.so.*'*(transitive via *libX11.so.6*)",
+      "reason": "OS X11 stack (libX11.so.6) transitively links OS libxcb.so.1; no direct libxcb DT_NEEDED."
     },
     {
       "rule": "LIVE-OS-LEAK",
@@ -74,9 +85,93 @@
       "reason": "uwsgi-plugin-php intentionally links our /usr php-embedded-8.6 (which itself uses /opt/lib/* C libs)"
     },
     {
+      "rule": "LIVE-OS-LEAK",
+      "target": "/usr/lib64/unit/modules/php.unit.so",
+      "message": "Resolved 'libphp-8.6.so' to OS path '/lib64/libphp-8.6.so'*",
+      "reason": "unit-php intentionally links our /usr php-embedded-8.6 (which itself uses /opt/lib/* C libs)"
+    },
+    {
       "rule": "MOD-PY-IMPORT-FAIL",
       "target": "uwsgidecorators",
       "reason": "uwsgidecorators imports the embedded 'uwsgi' module injected only inside the running uwsgi daemon"
+    },
+    {
+      "rule": "MOD-PY-IMPORT-FAIL",
+      "target": "psycopg_c",
+      "message": "*should be imported before psycopg_c*",
+      "reason": "psycopg_c intentionally raises ImportError when imported before psycopg; psycopg.pq.__impl__ == 'c' is verified in python-psycopg3-xg.spec %check"
+    },
+    {
+      "rule": "LIVE-RUNPATH",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Uses DT_RUNPATH instead of DT_RPATH: $ORIGIN",
+      "reason": "Microsoft proprietary closed-source ODBC Driver 18 ships vendor DT_RUNPATH=$ORIGIN to locate its bundled libodbcinst.so.2; do not patch proprietary binary."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libodbcinst.so.2' to OS path '*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libodbcinst.so.2' instead of /opt/lib/ (direct DT_NEEDED)",
+      "reason": "Microsoft proprietary ODBC Driver 18 resolves its own bundled libodbcinst.so.2 from the same directory via DT_RUNPATH=$ORIGIN."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libkrb5.so.3' to OS path '*' instead of /opt/lib/ (direct DT_NEEDED)",
+      "reason": "Microsoft proprietary closed-source ODBC Driver 18 links OS Kerberos (krb5); cannot be relinked to krb5-cs. Run in standalone Python processes."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libgssapi_krb5.so.2' to OS path '*' instead of /opt/lib/ (direct DT_NEEDED)",
+      "reason": "Microsoft proprietary closed-source ODBC Driver 18 links OS GSSAPI/Kerberos; cannot be relinked to krb5-cs. Run in standalone Python processes."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libltdl.so.7' to OS path '*' instead of /opt/lib/ (transitive via libodbcinst.so.2)",
+      "reason": "Bundled libodbcinst.so.2 in Microsoft ODBC Driver 18 links OS libltdl.so.7."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libodbcinst.so.2",
+      "message": "Resolved 'libltdl.so.7' to OS path '*' instead of /opt/lib/ (direct DT_NEEDED)",
+      "reason": "Bundled libodbcinst.so.2 in Microsoft ODBC Driver 18 links OS libltdl.so.7."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libk5crypto.so.3' to OS path '*' instead of /opt/lib/ (transitive via libkrb5.so.3)",
+      "reason": "OS libkrb5.so.3 linked by Microsoft ODBC Driver 18 transitively pulls OS libk5crypto.so.3."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libkrb5support.so.0' to OS path '*' instead of /opt/lib/ (transitive via libkrb5.so.3)",
+      "reason": "OS libkrb5.so.3 linked by Microsoft ODBC Driver 18 transitively pulls OS libkrb5support.so.0."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libcrypto.so.*' to OS path '*' instead of /opt/lib/ (transitive via libkrb5.so.3)",
+      "reason": "OS libkrb5.so.3 linked by Microsoft ODBC Driver 18 transitively pulls OS libcrypto.so.*."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libz.so.1' to OS path '*' instead of /opt/lib/ (transitive via libkrb5.so.3 -> libcrypto.so.*)",
+      "reason": "OS libkrb5.so.3 -> libcrypto.so.* linked by Microsoft ODBC Driver 18 transitively pulls OS libz.so.1."
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "*/site-packages/mssql_python_odbc/libs/linux/rhel/*/lib/libmsodbcsql-*.so*",
+      "message": "Resolved 'libpcre2-8.so.0' to OS path '*' instead of /opt/lib/ (transitive via libkrb5.so.3 -> libkrb5support.so.0 -> libselinux.so.1)",
+      "reason": "OS libkrb5.so.3 -> libkrb5support.so.0 -> libselinux.so.1 linked by Microsoft ODBC Driver 18 transitively pulls OS libpcre2-8.so.0."
+    },
+    {
+      "rule": "LIVE-RPATH-OUTSIDE",
+      "target": "/usr/lib64/python*/site-packages/pyarrow/*.so*",
+      "message": "RPATH/RUNPATH segment outside /opt/lib/ (or $JAVA_HOME/$ORACLE_HOME): '/usr/lib64/python*/site-packages/pyarrow'",
+      "reason": "PyArrow extension modules use immutable self-RPATH (zero $ORIGIN) to locate sibling libarrow_python*.so inside site-packages/pyarrow/; all C++ deps resolve strictly under /opt/lib/."
     }
   ]
 }

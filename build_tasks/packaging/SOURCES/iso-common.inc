@@ -55,7 +55,7 @@
     for _mp in "%{buildroot}/usr" "%{buildroot}%{srcbase}"/*; do if [ -d "$_mp" ]; then _rel="${_mp#%{buildroot}}"; _rel="/${_rel#/}"; if [ -d "${_mp}/share/man" ] || [ -d "${_mp}/man" ] || [ -d "${_mp}/share/info" ] || [ -d "${_mp}/lib/perl5/man" ]; then /usr/lib/rpm/brp-compress "$_rel"; fi; fi; done \
     %{?__brp_strip_lto} \
     %{?__brp_strip_static_archive} \
-    %{?__brp_python_bytecompile} \
+    %{?py_auto_byte_compile:%{?__brp_python_bytecompile}} \
     %{?__brp_python_hardlink} \
     %{?__brp_mangle_shebangs} \
     %{?__brp_check_rpaths} \

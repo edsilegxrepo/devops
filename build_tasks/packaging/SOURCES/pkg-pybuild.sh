@@ -129,6 +129,12 @@ case "$SUBCMD" in
     [ -n "$PYTHON_BIN" ] && [ -n "$WHEEL_DIR" ] || usage 1
     _require_python313 "$PYTHON_BIN"
 
+    # Ensure bare subdirectory names (e.g. "psycopg") are treated as local paths by pip wheel
+    case "$SRC_DIR" in
+      /*|./*|../*|.|..) ;;
+      *) SRC_DIR="./${SRC_DIR}" ;;
+    esac
+
     _safe_rm_dir "$WHEEL_DIR" "--wheel-dir"
     mkdir -p -- "$WHEEL_DIR"
 
@@ -371,7 +377,7 @@ PYSTRIP
 
     # 5. Generate deterministic %files manifest covering post-%install bytecompilation cleanly
     "$PYTHON_BIN" - "$PYTHON_BIN" "$BUILDROOT" "$PREFIX" "$IS_PURE" "$IS_BUNDLED" "$PY_ISOLATED" "$PKG_OWNER" "$PKG_GROUP" "$FILES_OUT" << 'PYMANI'
-import os, sys, sysconfig
+import glob, os, sys, sysconfig
 from pathlib import Path
 
 py_bin, buildroot, prefix, is_pure, is_bundled, py_isolated, pkg_owner, pkg_group, files_out = sys.argv[1:10]
@@ -422,12 +428,22 @@ if custom_owner:
 for root_dir in ([site_br] + ([alt_br] if (is_pure == "0" and alt_sitedir != sitedir and alt_br.exists()) else [])):
     base_dir = sitedir if root_dir == site_br else alt_sitedir
     for entry in sorted(root_dir.iterdir()):
+        # Skip shared top-level __pycache__/; each .py emits its own explicit .pyc entries below.
+        if entry.name == "__pycache__":
+            continue
         rel_rpm = f"{base_dir}/{entry.name}"
         if entry.is_dir():
             # Owning the top-level directory cleanly covers __pycache__/*.pyc created later by brp-python-bytecompile
             out_lines.append(f"{rel_rpm}/")
         elif entry.name.endswith(".py"):
-            out_lines.append(f"%pycached {rel_rpm}")
+            out_lines.append(rel_rpm)
+            # Emit explicit .pyc entries instead of %pycached: RPM 4.16 (EL9) rejects
+            # %pycached's {,.opt-?}.pyc brace expansion inside -f file manifests.
+            pycache_dir = root_dir / "__pycache__"
+            tag = sys.implementation.cache_tag
+            if pycache_dir.is_dir() and tag:
+                for pyc in sorted(pycache_dir.glob(f"{glob.escape(entry.stem)}.{tag}*.pyc")):
+                    out_lines.append(f"{base_dir}/__pycache__/{pyc.name}")
         else:
             out_lines.append(rel_rpm)
 
