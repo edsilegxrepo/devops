@@ -292,7 +292,7 @@ Even when a library's own ELF is clean, stale build metadata can leak OS librari
 
 - **Trust store:** `/opt/lib/curl` uses `--with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt`. Verify equivalent wiring for `aws-lc`, Python (`SSL_CERT_FILE` / `certifi`), and PHP (`openssl.cafile` / `curl.cainfo`).
 - **Crypto policies:** `/etc/crypto-policies/` does **not** govern `aws-lc`; manage TLS versions and ciphers explicitly in `nginx`, `haproxy`, `httpd`, and runtime configs.
-- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**658 default / 1290 with `--all-python` across 21 tiers**).
+- **CVE ownership:** OS `dnf update` does **not** patch `/opt/lib`. Track advisories and execute rebuilds via `/usr/src/packages/TEMPLATE/SOURCES/bootstrap/rebuild-stack.sh` (**707 default / 1347 with `--all-python` across 25 tiers**).
 
 ```mermaid
 flowchart LR
@@ -303,7 +303,7 @@ flowchart LR
     T4 --> T5["Runtimes & Apps\nperl5 (5.44), python313+,\nphp-core + php-l1..l4 (85 RPMs),\nnginx, haproxy, freeradius, httpd"]
 ```
 
-*(Note: `rebuild-stack.sh` orders the full 676 default / 1308 `--all-python` steps across `tier0`–`tier9`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
+*(Note: `rebuild-stack.sh` orders the full 707 default / 1347 `--all-python` steps across `tier0`–`tier9`, `brotli-boot`, `zxing-cpp-boot`, `boost-boot`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, and `php-l1`–`php-l4`.)*
 
 ---
 
@@ -335,7 +335,7 @@ Installs `macros.cs-template` to `/etc/rpm/macros.cs-template` (defining `%{_xg_
 
 Path: [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh)
 
-Orchestrates **676 ordered steps** by default (**1308** with `--all-python`, expanding `py-core` and dedicated `py-apps` Python packages from `3.13.18` OS + `3.15.3` isolated to all 6 `3.13`/`3.14`/`3.15` × OS/isolated combinations) across 22 tiers (`tier0`–`tier9`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, `php-l1`–`php-l4`). Uses timestamp markers to install only the RPMs built by each step, logs per-spec output to `${LOG_DIR:-/tmp/xg-rebuild-logs}`, and automatically runs `build_integrity_checks.py --module <srpm> --fail-on high` after each install by default (skipping `*-boot` and OS `--without isolated` PHP passes).
+Orchestrates **707 ordered steps** by default (**1347** with `--all-python`, expanding `py-core` and dedicated `py-apps` Python packages from `3.13.18` OS + `3.15.3` isolated to all 6 `3.13`/`3.14`/`3.15` × OS/isolated combinations) across 25 tiers (`tier0`–`tier9`, `brotli-boot`, `zxing-cpp-boot`, `boost-boot`, `openldap-boot`, `mongo-boot`/`mongo`, `apps`, `py-core`, `py-apps`, `php-core`, `post-php`, `php-l1`–`php-l4`). Uses timestamp markers to install only the RPMs built by each step, logs per-spec output to `${LOG_DIR:-/tmp/xg-rebuild-logs}`, and automatically runs `build_integrity_checks.py --module <srpm> --fail-on high` after each install by default (skipping `*-boot` and OS `--without isolated` PHP passes).
 
 | Option | Behavior |
 | :--- | :--- |
@@ -435,7 +435,7 @@ General `aws-lc` gaps: removed/stubbed `ENGINE`, `OSSL_PROVIDER`, MD4, Blowfish,
 | File | Role |
 | :--- | :--- |
 | [`SOURCES/bootstrap/install.sh`](./SOURCES/bootstrap/install.sh) | One-time host prerequisite installer (`macros.cs-template` → `/etc/rpm/macros.cs-template`; optional `--with-sccache`; removes stale `/etc/rpm/includes/macros-cs.inc` and warns on leftover references) |
-| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 676-step (1308 w/ `--all-python`) / 22-tier rebuild & install orchestrator with automatic post-install integrity checks (`--no-check` to skip) |
+| [`SOURCES/bootstrap/rebuild-stack.sh`](./SOURCES/bootstrap/rebuild-stack.sh) | Dependency-ordered 707-step (1347 w/ `--all-python`) / 25-tier rebuild & install orchestrator with automatic post-install integrity checks (`--no-check` to skip) |
 | [`SOURCES/control/build_integrity_checks.py`](./SOURCES/control/build_integrity_checks.py) | Read-only Python 3.13+ fleet auditor (`--scope live\|specs\|dag\|template\|module\|all`, `--module --show-deps`, `--format text\|json\|markdown`, `--fail-on`) |
 | [`SOURCES/control/allowlist.json`](./SOURCES/control/allowlist.json) | Explicit documented exception list for `build_integrity_checks.py` |
 | [`SOURCES/macros-cs.inc`](./SOURCES/macros-cs.inc) | Base isolation macros (`_suffix`, `srcbase`, `with_symlink`, `iso_ld_hardening`) and shared deferred `%{xg_enable_dts}` helper |

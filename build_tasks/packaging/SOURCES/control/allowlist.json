@@ -28,8 +28,18 @@
     },
     {
       "rule": "DAG-CYCLE",
-      "target": "*git-xg.spec*curl-xg.spec*",
+      "target": "*git-xg.spec*",
       "reason": "Bootstrap cycle via OS git / pre-installed git used only at build time in earlier tiers"
+    },
+    {
+      "rule": "DAG-ORDER",
+      "target": "* -> cmake-xg.spec",
+      "reason": "Bootstrap tool dependency: earlier tiers use OS cmake / pre-installed cmake before cmake-xg.spec rebuilds at tier3"
+    },
+    {
+      "rule": "DAG-CYCLE",
+      "target": "*cmake-xg.spec*",
+      "reason": "Bootstrap cycle via OS cmake / pre-installed cmake used only at build time in earlier tiers"
     },
     {
       "rule": "SPEC-LEGACY-NO-TPL",
@@ -77,6 +87,12 @@
       "target": "*",
       "message": "Resolved 'liblz4.so.*'*(transitive via *libsystemd.so.0*)",
       "reason": "OS libsystemd.so.0 links OS liblz4"
+    },
+    {
+      "rule": "LIVE-OS-LEAK",
+      "target": "/usr/lib64/pgsql/*sepgsql.so",
+      "message": "Resolved 'libpcre2-8.so.*'*(transitive via *libselinux.so.1*)",
+      "reason": "OS libselinux.so.1 links OS libpcre2-8; sepgsql.so has no direct libpcre2-8 DT_NEEDED"
     },
     {
       "rule": "LIVE-OS-LEAK",

@@ -199,6 +199,7 @@ is_py_pkg_spec() {
     python-pyarrow-xg.spec|python-lz4-xg.spec|python-oauthlib-xg.spec|\
     python-et_xmlfile-xg.spec|python-openpyxl-xg.spec|python-pybreaker-xg.spec|\
     python-krb5-xg.spec|python-requests-kerberos-xg.spec|\
+    python-clang-xg.spec|python-pygit2-xg.spec|python-pip-xg.spec|\
     python-databricks-sql-connector-xg.spec)
       return 0 ;;
     *) return 1 ;;
@@ -244,6 +245,8 @@ check_py_devel_prereqs() {
 # specs containing `%bcond_with isolated`.
 STEPS=(
   # --- Tier 0: Base isolated libs (no internal *xg.spec deps) ---
+  "tier0|re2c-xg.spec||"
+  "tier0|ninja-build-xg.spec||"
   "tier0|zlib-ng-xg.spec||"
   "tier0|abseil-cpp-xg.spec||"
   "tier0|gflags-xg.spec||"
@@ -262,6 +265,7 @@ STEPS=(
   "tier0|attr-xg.spec||"
   "tier0|argon2-xg.spec||"
   "tier0|rhash-xg.spec||"
+  "tier0|libuv-xg.spec||"
   "tier0|librsync-xg.spec||"
   "tier0|gdbm-xg.spec||"
   "tier0|openpgm-xg.spec||"
@@ -269,7 +273,8 @@ STEPS=(
   "tier0|expat-xg.spec||"
   "tier0|aws-lc-xg.spec||"
   "tier0|apr-cs-xg.spec||"
-  "tier0|brotli-xg.spec||"
+  # --- brotli bootstrap (python bindings need py-core; freetype needs brotli-cs-devel) ---
+  "brotli-boot|brotli-xg.spec|--without python|"
   "tier0|snappy-xg.spec||"
   "tier0|zstd-xg.spec||"
   "tier0|xz-xg.spec||"
@@ -327,10 +332,10 @@ STEPS=(
   "tier0|json-c-xg.spec||"
   "tier0|jsoncpp-xg.spec||"
   "tier0|giflib-xg.spec||"
-  "tier0|gumbo-parser-xg.spec||"
   "tier0|freeglut-xg.spec||"
   "tier0|fmt-xg.spec||"
-  "tier0|zxing-cpp-xg.spec||"
+  # --- zxing-cpp bootstrap (python bindings need pybind11 from py-apps; mupdf needs zxing-cpp-cs-devel) ---
+  "zxing-cpp-boot|zxing-cpp-xg.spec|--without python|"
   "tier0|cjson-xg.spec||"
   "tier0|sexpp-xg.spec||"
 
@@ -347,7 +352,11 @@ STEPS=(
   "py-core|python-packaging-xg.spec||"
   "py-core|python-wheel-xg.spec||"
   "py-core|python-setuptools-xg.spec||"
+  "py-core|python-pip-xg.spec|pyver=3.13 --without isolated||-ba"
   "py-core|Cython-xg.spec||"
+  "py-core|python-clang-xg.spec||"
+  "tier1|brotli-xg.spec||"
+  "tier1|gumbo-parser-xg.spec||"
 
   "tier1|meson-xg.spec||"
   "tier1|fribidi-xg.spec||"
@@ -357,6 +366,7 @@ STEPS=(
   "tier1|krb5-cs-xg.spec||"
   "tier1|acl-xg.spec||"
   "tier1|pixman-xg.spec||"
+  "tier1|elfutils-xg.spec||"
   "tier1|glib2-xg.spec||"
   "tier1|libcomps-xg.spec||"
   "tier1|libksba-xg.spec||"
@@ -396,7 +406,8 @@ STEPS=(
   "tier1|glog-xg.spec||"
   "tier1|re2-xg.spec||"
   "tier1|grpc-xg.spec||"
-  "tier1|boost-xg.spec||"
+  # --- boost bootstrap (python/numpy bindings need numpy-xg.spec from py-apps) ---
+  "boost-boot|boost-xg.spec|--without python|"
 
   # --- Tier 2: Font/text, memcached, tiff, nghttp2, rpm ---
   "tier2|libxslt-xg.spec||"
@@ -422,6 +433,7 @@ STEPS=(
   # --- Tier 3: Cairo, curl-cs, lcms2, libraqm, openjph ---
   "tier3|cairo-xg.spec||"
   "tier3|curl-xg.spec||"
+  "tier3|cmake-xg.spec||"
   "tier3|lcms2-xg.spec||"
   "tier3|libraqm-xg.spec||"
   "tier3|openjph-xg.spec||"
@@ -444,7 +456,6 @@ STEPS=(
   "tier4|openldap-xg.spec||"
   "tier4|mysql-xg.spec||"
   "tier4|librabbitmq-xg.spec||"
-  "tier4|qpid-proton-xg.spec||"
   "tier4|libgit2-xg.spec||"
   "tier4|memcached-xg.spec||"
   "tier4|libmemcached-xg.spec||"
@@ -490,6 +501,7 @@ STEPS=(
   "apps|createrepo_c-xg.spec||"
   "apps|apt-xg.spec||"
   "apps|lintian-xg.spec||"
+  "apps|poppler-data-xg.spec||"
   "apps|poppler-xg.spec||"
   "apps|mupdf-xg.spec||"
   "apps|pngquant-xg.spec||"
@@ -498,6 +510,14 @@ STEPS=(
   "apps|freeradius-xg.spec||"
   "apps|redis-xg.spec||"
   "apps|proxysql-xg.spec||"
+  "apps|postgresql-xg.spec||"
+  "apps|pg_back-xg.spec||"
+  "apps|pgbouncer-xg.spec||"
+  "apps|pgcenter-xg.spec||"
+  "apps|pgmetrics-xg.spec||"
+  "apps|sling-cli-xg.spec||"
+  "apps|libduckdb-static-xg.spec||"
+  "apps|usql-xg.spec||"
   "apps|pgpdump-xg.spec||"
   "apps|sequoia-xg.spec||"
   "apps|docker-compose-xg.spec||"
@@ -506,10 +526,17 @@ STEPS=(
   "apps|glauth-xg.spec||"
   "apps|minisign-xg.spec||"
   "apps|broot-xg.spec||"
+  "apps|kaf-xg.spec||"
   "apps|nginx-xg.spec||"
   "apps|git-xg.spec||"
   "apps|mutt-xg.spec||"
+  "apps|uasm-xg.spec||"
   "apps|7zip-xg.spec||"
+  "apps|go-shareenum-xg.spec||"
+  "apps|hashgen-xg.spec||"
+  "apps|ugrep-xg.spec||"
+  "apps|pdfgrep-xg.spec||"
+  "apps|winrm-cli-xg.spec||"
   "apps|lzip-tools-xg.spec||"
   "apps|tmux-xg.spec||"
   "apps|tomcat-native-xg.spec||"
@@ -533,11 +560,14 @@ STEPS=(
   "py-apps|python-psutil-xg.spec||"
   "py-apps|python-pycparser-xg.spec||"
   "py-apps|python-cffi-xg.spec||"
+  "py-apps|qpid-proton-xg.spec||"
+  "py-apps|python-pygit2-xg.spec||"
   "py-apps|python-pynacl-xg.spec||"
   "py-apps|python-cryptography-vectors-xg.spec||"
   "py-apps|python-cryptography-xg.spec||"
   "py-apps|python-gunicorn-xg.spec||"
   "py-apps|pybind11-xg.spec||"
+  "py-apps|zxing-cpp-xg.spec||"
   "py-apps|pyOpenSSL-xg.spec||"
   "py-apps|python-bcrypt-xg.spec||"
   "py-apps|python-bracex-xg.spec||"
@@ -673,6 +703,7 @@ STEPS=(
   "py-apps|python-snowflake-xg.spec||"
   "py-apps|python-thrift-xg.spec||"
   "py-apps|numpy-xg.spec||"
+  "py-apps|boost-xg.spec||"
   "py-apps|python-pandas-xg.spec||"
   "py-apps|python-pyarrow-xg.spec||"
   "py-apps|python-lz4-xg.spec||"
@@ -686,6 +717,8 @@ STEPS=(
   "apps|samba-xg.spec||"
   "apps|openssh-xg.spec||"
   "apps|dar-xg.spec||"
+  "apps|pgbackrest-xg.spec||"
+  "apps|pg_activity-xg.spec||"
 
   # --- PHP core ---
   "php-core|php86-xg.spec||"
@@ -812,8 +845,8 @@ is_modified_spec() {
     blake3-xg.spec|xxhash-xg.spec|ccache-xg.spec|libb2-xg.spec|blake2-xg.spec|\
     c-ares-xg.spec|libidn2-xg.spec|libpsl-xg.spec|libtool-xg.spec|bzip2-xg.spec|lzo-xg.spec|lzlib-xg.spec|lzip-xg.spec|lzip-tools-xg.spec|tokyocabinet-xg.spec|qdbm-xg.spec|libntlm-xg.spec|gsasl-xg.spec|\
     json-c-xg.spec|jsoncpp-xg.spec|giflib-xg.spec|gumbo-parser-xg.spec|freeglut-xg.spec|fmt-xg.spec|zxing-cpp-xg.spec|cjson-xg.spec|sexpp-xg.spec|botan3-xg.spec|xmlsec1-xg.spec|qpdf-xg.spec|abseil-cpp-xg.spec|gflags-xg.spec|utf8proc-xg.spec|simdjson-xg.spec|rapidjson-xg.spec|xsimd-xg.spec|glog-xg.spec|re2-xg.spec|grpc-xg.spec|boost-xg.spec|thrift-xg.spec|libarrow-xg.spec|liborc-xg.spec|protobuf-xg.spec|protobuf-c-xg.spec|leptonica-xg.spec|tesseract-xg.spec|pngquant-xg.spec|rnp-xg.spec|lasso-xg.spec|\
-    libassuan-xg.spec|libksba-xg.spec|libmd-xg.spec|libcbor-xg.spec|libsigsegv-xg.spec|libthreadar-xg.spec|libnl3-xg.spec|attr-xg.spec|acl-xg.spec|argon2-xg.spec|rhash-xg.spec|librsync-xg.spec|e2fsprogs-xg.spec|libssh-xg.spec|dar-xg.spec|broot-xg.spec|gdbm-xg.spec|gearmand-xg.spec|7zip-xg.spec|tmux-xg.spec|rsync-xg.spec|openssh-xg.spec|minisign-xg.spec|libfido2-xg.spec|cjose-cs-xg.spec|p11-kit-xg.spec|pinentry-xg.spec|softhsm-xg.spec|nss-xg.spec|gnupg2-xg.spec|libsecret-xg.spec|\
-    libmicrohttpd-xg.spec|libwebsockets-xg.spec|mosquitto-xg.spec|php-pear-xg.spec|php-pecl-rnp-xg.spec|\
+    libassuan-xg.spec|libksba-xg.spec|libmd-xg.spec|libcbor-xg.spec|libsigsegv-xg.spec|libthreadar-xg.spec|libnl3-xg.spec|attr-xg.spec|acl-xg.spec|argon2-xg.spec|rhash-xg.spec|libuv-xg.spec|librsync-xg.spec|e2fsprogs-xg.spec|libssh-xg.spec|dar-xg.spec|broot-xg.spec|kaf-xg.spec|postgresql-xg.spec|pg_activity-xg.spec|pg_back-xg.spec|pgbackrest-xg.spec|pgbouncer-xg.spec|pgcenter-xg.spec|pgmetrics-xg.spec|sling-cli-xg.spec|libduckdb-static-xg.spec|usql-xg.spec|gdbm-xg.spec|gearmand-xg.spec|uasm-xg.spec|7zip-xg.spec|go-shareenum-xg.spec|hashgen-xg.spec|ugrep-xg.spec|pdfgrep-xg.spec|winrm-cli-xg.spec|tmux-xg.spec|rsync-xg.spec|openssh-xg.spec|minisign-xg.spec|libfido2-xg.spec|cjose-cs-xg.spec|p11-kit-xg.spec|pinentry-xg.spec|softhsm-xg.spec|nss-xg.spec|gnupg2-xg.spec|libsecret-xg.spec|\
+    libmicrohttpd-xg.spec|libwebsockets-xg.spec|cmake-xg.spec|re2c-xg.spec|ninja-build-xg.spec|mosquitto-xg.spec|php-pear-xg.spec|php-pecl-rnp-xg.spec|\
     icu-xg.spec|rust-rav1e-xg.spec|\
     zlib-ng-xg.spec|xcb-proto-xg.spec|libxcb-xg.spec|liblerc-xg.spec|libunistring-xg.spec|gmp-xg.spec|liburing-xg.spec|numactl-xg.spec|fuse3-xg.spec|libtommath-xg.spec|libtomcrypt-xg.spec|ocilib-xg.spec|odpi-xg.spec|meson-xg.spec|\
     graphite2-xg.spec|libffi-xg.spec|libgpg-error-xg.spec|libgcrypt-xg.spec|\
@@ -828,7 +861,7 @@ is_modified_spec() {
     perl-xg.spec|\
     php-pecl-rpminfo-xg.spec|php-pecl-memcache-xg.spec|php-pecl-grpc-xg.spec|\
     php-pecl-memcached-xg.spec|\
-    uriparser-xg.spec|lizard-xg.spec|gpgme-xg.spec|poppler-xg.spec|\
+    uriparser-xg.spec|lizard-xg.spec|gpgme-xg.spec|poppler-data-xg.spec|poppler-xg.spec|\
     createrepo_c-xg.spec|haproxy-xg.spec|memcached-xg.spec|freeradius-xg.spec|\
     git-xg.spec|zchunk-xg.spec|\
     jansson-xg.spec|hiredis-xg.spec|libmaxminddb-xg.spec|librdkafka-xg.spec|\
@@ -889,6 +922,7 @@ is_modified_spec() {
     python-pyarrow-xg.spec|python-lz4-xg.spec|python-oauthlib-xg.spec|\
     python-et_xmlfile-xg.spec|python-openpyxl-xg.spec|python-pybreaker-xg.spec|\
     python-krb5-xg.spec|python-requests-kerberos-xg.spec|\
+    python-clang-xg.spec|python-pygit2-xg.spec|python-pip-xg.spec|\
     python-databricks-sql-connector-xg.spec)
       return 0 ;;
     *)
@@ -904,7 +938,7 @@ in_scope() {
     php)      [[ "$tier" == php-* ]] ;;
     perl)     [[ "$spec" == "perl-xg.spec" || "$spec" == "mod_perl-xg.spec" || "$spec" == perl-*-xg.spec ]] ;;
     python)   is_python_spec "$spec" ;;
-    modified) [[ "$tier" != "mongo-boot" && "$tier" != "openldap-boot" ]] && is_modified_spec "$spec" ;;
+    modified) [[ "$tier" != *-boot ]] && is_modified_spec "$spec" ;;
   esac
 }
 
@@ -1010,7 +1044,7 @@ for entry in "${STEPS[@]}"; do
     echo "    CMD: rpmbuild $rb_mode${bargs[*]:+ ${bargs[*]}} $path"
     if [[ "$DO_INSTALL" -eq 1 ]]; then
       echo "    INS: sudo rpm -Uvh --oldpackage --replacepkgs --replacefiles <newly built ${install_glob:-*.rpm}>"
-      if [[ "$DO_CHECK" -eq 1 && "$tier" != "mongo-boot" && "$tier" != "openldap-boot" && ! ( "$tier" == php-* && " ${bargs[*]:-} " == *" --without isolated "* ) ]]; then
+      if [[ "$DO_CHECK" -eq 1 && "$tier" != *-boot && ! ( "$tier" == php-* && " ${bargs[*]:-} " == *" --without isolated "* ) ]]; then
         echo "    CHK: $CHECK_TOOL --module <built-mod> --srpm <built-srpm.src.rpm> --fail-on $CHECK_FAIL_ON"
       fi
     fi
@@ -1085,7 +1119,7 @@ for entry in "${STEPS[@]}"; do
     fi
 
     # Automatic post-install build integrity check (--module <srpm> --srpm <exact.src.rpm>)
-    if [[ "$DO_CHECK" -eq 1 && "$tier" != "mongo-boot" && "$tier" != "openldap-boot" && ! ( "$tier" == php-* && " ${bargs[*]:-} " == *" --without isolated "* ) ]]; then
+    if [[ "$DO_CHECK" -eq 1 && "$tier" != *-boot && ! ( "$tier" == php-* && " ${bargs[*]:-} " == *" --without isolated "* ) ]]; then
       check_mod=""
       check_srpm=""
       for _rpm in "${rpms[@]}"; do

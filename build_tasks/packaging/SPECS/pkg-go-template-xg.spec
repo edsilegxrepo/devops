@@ -18,6 +18,7 @@
 #                            1 = static CGO musl via Zig (e.g. SQLite / C libs)
 #        use_sqlite:         1 = build embedded SQLite amalgamation via Zig
 #        use_bundled_c_lib:  1 = build bundled autotools C lib (e.g. libxcrypt) via Zig
+#        use_odbc:           1 = build bundled static unixODBC via Zig (Linux by default)
 #        is_daemon:          1 = enable systemd service/sysusers/tmpfiles/.env + deb hooks
 #   3. Replace all <placeholder> tags and place SOURCES/<name>-<version>-<git_hash>-src.zip
 #
@@ -38,10 +39,11 @@
 #
 # TECHNICAL ARCHITECTURE:
 #   - Shared lifecycle macros (%%pkg_*) come from pkg-common.inc; Go build/patch
-#     macros (%%go_build_target, %%go_run_tests, %%go_vendor_local_mod,
-#     %%go_update_tree, %%go_lint_checks, %%go_security_audit) come from go-toolchain.inc.
-#   - %%build executes dependency updates by default (%%{go_update_tree}, or
-#     %%{go_update_tree_tests} with --with testsuite); pass --without update_deps to skip.
+#     macros (%%go_update_deps, %%go_build_target, %%go_run_tests, %%go_cgo_vet,
+#     %%go_cgo_test, %%go_build_odbc, %%go_vendor_local_mod, %%go_lint_checks,
+#     %%go_security_audit) come from go-toolchain.inc.
+#   - %%build executes dependency updates by default (%%go_update_deps -> %%{go_update_tree},
+#     or %%{go_update_tree_tests} with --with testsuite); pass --without update_deps to skip.
 #   - %%check executes binary wellness validation via pkg-verify.sh by default;
 #     linting, security audit, and unit tests are opt-in via --with flags.
 # ==============================================================================
@@ -60,6 +62,7 @@
 %{!?go_cgo_pie:%global go_cgo_pie               1}
 %{!?use_sqlite:%global use_sqlite               0}
 %{!?use_bundled_c_lib:%global use_bundled_c_lib 0}
+%{!?use_odbc:%global use_odbc                   0}
 %{!?enable_archive:%global enable_archive       1}
 %{!?enable_deb:%global enable_deb               1}
 %{!?enable_windows:%global enable_windows       1}
@@ -117,6 +120,9 @@ Source1:        sqlite-amalgamation-%{sqlitever}.zip
 %if %{use_bundled_c_lib}
 Source2:        %{clib_archive}
 %endif
+%if %{use_odbc}
+Source3:        %{odbc_archive}
+%endif
 
 %if %{is_daemon}
 Source20:       %{name}.service
@@ -145,27 +151,16 @@ unzip -q %{SOURCE1} -d ../%{sqlitedir}
 tar -xf %{SOURCE2} -C ..
 %endif
 
+%if %{use_odbc}
+[ -n "%{odbc_dir}" ] && rm -rf -- "../%{odbc_dir}"
+tar -xf %{SOURCE3} -C ..
+%endif
+
 
 %build
 export GOPROXY="%{go_proxy}"
 
-%if %{with update_deps}
-%if %{with testsuite}
-%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
-(export GOOS=linux; %{go_update_tree_tests})
-%endif
-%if %{enable_windows} && %{with windows}
-(export GOOS=windows; %{go_update_tree_tests})
-%endif
-%else
-%if %{with rpm} || (%{enable_archive} && %{with archive}) || (%{enable_deb} && %{with deb})
-(export GOOS=linux; %{go_update_tree})
-%endif
-%if %{enable_windows} && %{with windows}
-(export GOOS=windows; %{go_update_tree})
-%endif
-%endif
-%endif
+%go_update_deps
 
 %if %{with audit}
 %go_security_audit

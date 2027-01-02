@@ -47,6 +47,8 @@
 #   --conffile <src>[:<dst>[:<m>]]: Installs config (with mode) & registers in conffiles
 #   --dir <path>[:<mode>]    : Creates empty directory with mode (default: 0755)
 #   --doc <file...>          : Installs documentation to usr/share/doc/<name>/
+#   --license <spdx>         : Optional SPDX ID to emit DEP-5 copyright referencing /usr/share/common-licenses/
+#   --copyright <text>       : Optional Copyright line for generated DEP-5 copyright (used with --license)
 #   --changelog <file>       : Compresses and installs changelog to doc dir
 #   --data <src>:<dest>      : Installs arbitrary file or directory recursively
 #   --service <file>         : Installs systemd unit to usr/lib/systemd/system/
@@ -105,6 +107,8 @@ PRERM=""
 POSTRM=""
 LINTIAN_MODE="auto"
 LINTIAN_SUPPRESS=""
+LICENSE_SPDX=""
+COPYRIGHT_TEXT=""
 
 BINARIES=()
 CONFFILES=()
@@ -219,6 +223,10 @@ while [ $# -gt 0 ]; do
       _require_arg "$1" "$#"
       [ -n "$2" ] && LINTIAN_SUPPRESS="${LINTIAN_SUPPRESS:+${LINTIAN_SUPPRESS},}$2"
       shift 2 ;;
+    --license)
+      _require_arg "$1" "$#"; LICENSE_SPDX="$2"; shift 2 ;;
+    --copyright)
+      _require_arg "$1" "$#"; COPYRIGHT_TEXT="$2"; shift 2 ;;
     --out)
       _require_arg "$1" "$#"; OUTPUT="$2"; shift 2 ;;
     --bin)
@@ -631,18 +639,90 @@ for m in "${MANPAGES[@]}"; do
   fi
 done
 
-# 9. Install documentation (map LICENSE/COPYING -> copyright per Debian Policy §12.5)
+# 9. Install documentation (map LICENSE/COPYING/COPYRIGHT -> copyright per Debian Policy §12.5)
+_deb_emit_dep5_copyright() {
+  local spdx="$1" dest="$2"
+  local common_name="" blurb=""
+  local copy_line="${COPYRIGHT_TEXT:-Copyright (c) ${NAME} contributors}"
+  local source_line="${HOMEPAGE:-https://example.invalid/${NAME}}"
+  case "$spdx" in
+    Apache-2.0)
+      common_name="Apache-2.0"
+      blurb="Licensed under the Apache License, Version 2.0."
+      ;;
+    GPL-2.0-only|GPL-2.0)
+      common_name="GPL-2"
+      blurb="This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License version 2 as published by the Free Software Foundation."
+      ;;
+    GPL-2.0-or-later|GPL-2.0+)
+      common_name="GPL-2"
+      blurb="This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version."
+      ;;
+    GPL-3.0-only|GPL-3.0)
+      common_name="GPL-3"
+      blurb="This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License version 3 as published by the Free Software Foundation."
+      ;;
+    GPL-3.0-or-later|GPL-3.0+)
+      common_name="GPL-3"
+      blurb="This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 3 of the License, or (at your option) any later version."
+      ;;
+    LGPL-2.1-only|LGPL-2.1)
+      common_name="LGPL-2.1"
+      blurb="This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License version 2.1 as published by the Free Software Foundation."
+      ;;
+    LGPL-2.1-or-later|LGPL-2.1+)
+      common_name="LGPL-2.1"
+      blurb="This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation; either version 2.1 of the License, or (at your option) any later version."
+      ;;
+    LGPL-3.0-only|LGPL-3.0)
+      common_name="LGPL-3"
+      blurb="This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License version 3 as published by the Free Software Foundation."
+      ;;
+    LGPL-3.0-or-later|LGPL-3.0+)
+      common_name="LGPL-3"
+      blurb="This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation; either version 3 of the License, or (at your option) any later version."
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  cat << EOF > "$dest"
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ${NAME}
+Source: ${source_line}
+
+Files: *
+Copyright: ${copy_line}
+License: ${spdx}
+
+License: ${spdx}
+ ${blurb}
+ .
+ On Debian systems, the complete text of this license can be found in
+ '/usr/share/common-licenses/${common_name}'.
+EOF
+  chmod 0644 "$dest"
+  return 0
+}
+
 HAS_COPYRIGHT=0
 for d in "${DOCS[@]}"; do
   [ "$(basename "$d")" = "copyright" ] && HAS_COPYRIGHT=1
 done
+if [ "$HAS_COPYRIGHT" -eq 0 ] && [ -n "$LICENSE_SPDX" ]; then
+  if _deb_emit_dep5_copyright "$LICENSE_SPDX" "${STAGING_DIR}/usr/share/doc/${NAME}/copyright"; then
+    HAS_COPYRIGHT=1
+  fi
+fi
 for d in "${DOCS[@]}"; do
   if [ -f "$d" ]; then
     base_d="$(basename "$d")"
-    if [ "$HAS_COPYRIGHT" -eq 0 ] && [[ "$base_d" =~ ^(LICENSE|COPYING)(\..*)?$ ]]; then
-      cp -af "$d" "${STAGING_DIR}/usr/share/doc/${NAME}/copyright"
-      chmod 0644 "${STAGING_DIR}/usr/share/doc/${NAME}/copyright"
-      HAS_COPYRIGHT=1
+    if [[ "$base_d" =~ ^(LICENSE|COPYING|COPYRIGHT)(\..*)?$ ]]; then
+      if [ "$HAS_COPYRIGHT" -eq 0 ]; then
+        cp -af "$d" "${STAGING_DIR}/usr/share/doc/${NAME}/copyright"
+        chmod 0644 "${STAGING_DIR}/usr/share/doc/${NAME}/copyright"
+        HAS_COPYRIGHT=1
+      fi
     else
       cp -af "$d" "${STAGING_DIR}/usr/share/doc/${NAME}/"
       chmod 0644 "${STAGING_DIR}/usr/share/doc/${NAME}/${base_d}"

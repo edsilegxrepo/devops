@@ -156,7 +156,10 @@
     -DSQLITE_ENABLE_GEOPOLY=1 \\\
     -DSQLITE_ENABLE_MATH_FUNCTIONS=1 \\\
     -DSQLITE_ENABLE_PREUPDATE_HOOK=1 \\\
-    -DSQLITE_ENABLE_SESSION=1}
+    -DSQLITE_ENABLE_SESSION=1 \\\
+    -DSQLITE_ENABLE_API_ARMOR \\\
+    -DSQLITE_INTROSPECTION_PRAGMAS \\\
+    -DSQLITE_ENABLE_STAT4}
 
 # ------------------------------------------------------------------------------
 # 6. DRY Spec Lifecycle Macros (BuildRequires, Staging, Install, Check, Daemon)
@@ -275,6 +278,12 @@ if [ -d staging_completions ]; then \
   if [ -f "staging_completions/%{bin_name}.bash" ]; then set -- "$@" --completion-bash "staging_completions/%{bin_name}.bash"; fi \
   if [ -f "staging_completions/_%{bin_name}" ]; then set -- "$@" --completion-zsh "staging_completions/_%{bin_name}"; fi \
   if [ -f "staging_completions/%{bin_name}.fish" ]; then set -- "$@" --completion-fish "staging_completions/%{bin_name}.fish"; fi \
+fi \
+if [ -n "%{?deb_license}" ]; then \
+  set -- "$@" --license "%{deb_license}" \
+fi \
+if [ -n "%{?deb_copyright}" ]; then \
+  set -- "$@" --copyright "%{deb_copyright}" \
 fi \
 if [ -n "%{?deb_lintian_suppress}" ]; then \
   set -- "$@" --lintian-suppress "%{deb_lintian_suppress}" \
